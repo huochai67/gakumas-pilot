@@ -101,6 +101,29 @@ export interface ExamSolveResult {
   raw: unknown;
 }
 
+export interface RunEntryDto {
+  runId: string;
+  modifiedMs: number;
+  stepsBytes: number;
+  stepCount: number;
+  hasBundle: boolean;
+}
+
+export interface RunStepEntry {
+  seq?: number;
+  tsMs?: number;
+  runId?: string;
+  source?: string;
+  method?: string;
+  params?: unknown;
+  ok?: boolean;
+  elapsedMs?: number;
+  screen?: string;
+  topLayer?: string;
+  errorCode?: string | null;
+  summary?: string;
+}
+
 export const api = {
   getStatus: () => invoke<RunStatusDto>("get_status"),
   connectBridge: () => invoke<unknown>("connect_bridge"),
@@ -126,4 +149,7 @@ export const api = {
   getExamSession: () => invoke<ExamSessionSummary>("get_exam_session"),
   solveLiveExam: (mode?: string, budgetMs?: number) =>
     invoke<ExamSolveResult>("solve_live_exam", { mode, budgetMs }),
+  listRuns: (limit?: number) => invoke<RunEntryDto[]>("list_runs", { limit }),
+  readRunSteps: (runId: string, tail?: number) =>
+    invoke<RunStepEntry[]>("read_run_steps", { runId, tail }),
 };

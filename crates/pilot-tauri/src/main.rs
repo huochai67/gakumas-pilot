@@ -217,6 +217,100 @@ async fn solve_live_exam(
     serde_json::to_value(res).map_err(|e| e.to_string())
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RunEntryDto {
+    run_id: String,
+    modified_ms: u64,
+    steps_bytes: u64,
+    step_count: usize,
+    has_bundle: bool,
+}
+
+#[tauri::command]
+async fn list_runs(state: State<'_, AppState>, limit: Option<usize>) -> Result<Vec<RunEntryDto>, String> {
+    let dir = &state.engine.config().runs_dir;
+    if !dir.exists() {
+        return Ok(Vec::new());
+    }
+    let mut entries = Vec::new();
+    let rd = std::fs::read_dir(dir).map_err(|e| e.to_string())?;
+    for ent in rd.flatten() {
+        let path = ent.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(run_id) = path.file_name().and_then(|s| s.to_str()).map(str::to_string) else {
+            continue;
+        };
+        let steps_path = path.join("steps.jsonl");
+        let meta = std::fs::metadata(&steps_path)
+            .or_else(|_| std::fs::metadata(&path))
+            .ok();
+        let modified_ms = meta
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let steps_bytes = std::fs::metadata(&steps_path).map(|m| m.len()).unwrap_or(0);
+        let step_count = if steps_bytes > 0 && steps_bytes < 8 * 1024 * 1024 {
+            std::fs::read(&steps_path)
+                .map(|b| b.iter().filter(|&&c| c == b'\n').count())
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let has_bundle = std::fs::read_dir(&path)
+            .ok()
+            .map(|mut r| {
+                r.any(|f| {
+                    f.ok()
+                        .and_then(|x| x.file_name().to_str().map(|n| n.ends_with(".json")))
+                        .unwrap_or(false)
+                })
+            })
+            .unwrap_or(false);
+        entries.push(RunEntryDto {
+            run_id,
+            modified_ms,
+            steps_bytes,
+            step_count,
+            has_bundle,
+        });
+    }
+    entries.sort_by(|a, b| b.modified_ms.cmp(&a.modified_ms));
+    entries.truncate(limit.unwrap_or(40).clamp(1, 200));
+    Ok(entries)
+}
+
+#[tauri::command]
+async fn read_run_steps(
+    state: State<'_, AppState>,
+    run_id: String,
+    tail: Option<usize>,
+) -> Result<Vec<Value>, String> {
+    if run_id.contains("..") || run_id.contains('/') || run_id.contains('\\') {
+        return Err("invalid run_id".into());
+    }
+    let steps_path = state.engine.config().runs_dir.join(&run_id).join("steps.jsonl");
+    if !steps_path.exists() {
+        return Ok(Vec::new());
+    }
+    let content = std::fs::read_to_string(&steps_path).map_err(|e| e.to_string())?;
+    let max_lines = tail.unwrap_or(120).clamp(10, 500);
+    let lines: Vec<&str> = content.lines().filter(|l| !l.trim().is_empty()).collect();
+    let start = lines.len().saturating_sub(max_lines);
+    let mut out = Vec::with_capacity(lines.len() - start);
+    for line in &lines[start..] {
+        if let Ok(v) = serde_json::from_str::<Value>(line) {
+            out.push(v);
+        }
+    }
+    out.reverse();
+    Ok(out)
+}
+
 fn safe_script_join(base: &Path, rel: &str) -> Result<PathBuf, String> {
     let cleaned = rel.replace('\\', "/");
     if cleaned.starts_with('/') || cleaned.contains("..") {
@@ -514,6 +608,8 @@ fn main() {
             save_config,
             get_exam_session,
             solve_live_exam,
+            list_runs,
+            read_run_steps,
         ])
         .run(tauri::generate_context!())
         .expect("error while running gakumas-pilot tauri app");

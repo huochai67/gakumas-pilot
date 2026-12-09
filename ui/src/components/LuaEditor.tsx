@@ -1,7 +1,7 @@
 import { useEffect, useRef } from "react";
 import { basicSetup } from "codemirror";
 import { EditorState } from "@codemirror/state";
-import { EditorView } from "@codemirror/view";
+import { EditorView, keymap } from "@codemirror/view";
 import { StreamLanguage } from "@codemirror/language";
 import { lua } from "@codemirror/legacy-modes/mode/lua";
 import { oneDark } from "@codemirror/theme-one-dark";
@@ -9,13 +9,16 @@ import { oneDark } from "@codemirror/theme-one-dark";
 interface LuaEditorProps {
   value: string;
   onChange: (next: string) => void;
+  onSave?: () => void;
 }
 
-export function LuaEditor({ value, onChange }: LuaEditorProps) {
+export function LuaEditor({ value, onChange, onSave }: LuaEditorProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const viewRef = useRef<EditorView | null>(null);
   const onChangeRef = useRef(onChange);
+  const onSaveRef = useRef(onSave);
   onChangeRef.current = onChange;
+  onSaveRef.current = onSave;
 
   useEffect(() => {
     if (!hostRef.current) return;
@@ -25,6 +28,15 @@ export function LuaEditor({ value, onChange }: LuaEditorProps) {
         basicSetup,
         StreamLanguage.define(lua),
         oneDark,
+        keymap.of([
+          {
+            key: "Mod-s",
+            run: () => {
+              onSaveRef.current?.();
+              return true;
+            },
+          },
+        ]),
         EditorView.updateListener.of((update) => {
           if (update.docChanged) {
             onChangeRef.current(update.state.doc.toString());
@@ -51,5 +63,10 @@ export function LuaEditor({ value, onChange }: LuaEditorProps) {
     }
   }, [value]);
 
-  return <div ref={hostRef} className="h-full w-full overflow-hidden rounded-lg border border-zinc-800" />;
+  return (
+    <div
+      ref={hostRef}
+      className="h-full w-full overflow-hidden rounded-xl border border-white/[0.08] bg-[#0b0e14] shadow-inner"
+    />
+  );
 }

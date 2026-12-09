@@ -1,7 +1,59 @@
 @import "tailwindcss";
 
+@layer base {
+  :root {
+    color-scheme: dark;
+  }
+
+  body {
+    background-color: #080a0f;
+    color: #e6e9f2;
+    font-family: "Inter", "Segoe UI Variable", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
+    overflow: hidden;
+  }
+}
+
+/* Subtle stage ambiance */
+.app-bg {
+  background:
+    radial-gradient(640px 380px at 14% -8%, rgba(244, 63, 94, 0.12), transparent 65%),
+    radial-gradient(560px 340px at 88% -6%, rgba(99, 102, 241, 0.11), transparent 65%),
+    linear-gradient(180deg, #090c12 0%, #07090d 100%);
+}
+
+/* Custom thin dark scrollbars */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(148, 163, 184, 0.22) transparent;
+}
+*::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+*::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.22);
+  border-radius: 9999px;
+}
+*::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.38);
+}
+
+/* CodeMirror polish */
 .cm-editor {
   height: 100%;
   font-size: 13px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  line-height: 1.55;
+  background-color: #0b0e14 !important;
+  font-family: "JetBrains Mono", "Cascadia Code", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+.cm-gutters {
+  background-color: #0d1118 !important;
+  border-right: 1px solid rgba(255, 255, 255, 0.06) !important;
+}
+.cm-activeLineGutter,
+.cm-activeLine {
+  background-color: rgba(244, 63, 94, 0.06) !important;
 }
