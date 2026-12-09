@@ -12,6 +12,40 @@ local function count_receivable(category)
   return n
 end
 
+--- Locate a MissionTop tab button path dynamically by its child ButtonText label (e.g. "デイリー", "ウィークリー").
+local function find_mission_tab_path(label)
+  local l = pilot.read.layout()
+  for _, n in ipairs((l and l.nodes) or {}) do
+    if n.active and n.text and tostring(n.text):find(label, 1, true) then
+      local p = tostring(n.path or "")
+      if p:find("CampusSimpleTabButtonGroup", 1, true) then
+        local btn_path = p:match("^(.-)/ScaleRoot/") or p:match("^(.-)/ButtonText$")
+        if btn_path and btn_path ~= "" then
+          return btn_path
+        end
+      end
+    end
+  end
+  return nil
+end
+
+local function click_mission_tab(label)
+  local tab_path = find_mission_tab_path(label)
+  if not tab_path then
+    pilot.warn("Mission tab not found for label: " .. tostring(label))
+    return false
+  end
+  pilot.log("Switching mission tab -> " .. tostring(label) .. " (" .. tab_path .. ")")
+  local r = pilot.act.click_path({ path = tab_path })
+  local msg = tostring(r and r.message or "")
+  if not msg:find("clicked") then
+    pilot.act.invoke_callback({ path = tab_path })
+  end
+  pilot.sleep(700)
+  pilot.wait.loading_done(10000)
+  return true
+end
+
 return {
   id = "daily.missions",
   name = "一键领取每日/每周任务奖励",
@@ -27,25 +61,21 @@ return {
     pilot.sleep(800)
 
     if daily_rec > 0 then
+      click_mission_tab("デイリー")
       pilot.act.mission_receive()
       pilot.sleep(1000)
       pilot.wait.loading_done(10000)
       common.close_modals(4)
-      pilot.sleep(800)
+      pilot.sleep(700)
     end
 
     if weekly_rec > 0 then
-      local tabs = pilot.read.find({ pattern = "CampusSimpleTabButton" })
-      for _, m in ipairs((tabs and tabs.matches) or {}) do
-        if m.text and m.text:find("ウィークリー") then
-          pilot.act.invoke_callback({ path = m.path })
-          pilot.sleep(600)
-          pilot.act.mission_receive()
-          pilot.sleep(800)
-          pilot.wait.loading_done(10000)
-          common.close_modals(4)
-          break
-        end
+      if click_mission_tab("ウィークリー") then
+        pilot.act.mission_receive()
+        pilot.sleep(1000)
+        pilot.wait.loading_done(10000)
+        common.close_modals(4)
+        pilot.sleep(600)
       end
     end
 
