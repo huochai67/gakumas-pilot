@@ -868,14 +868,50 @@ namespace GakumasPilotBridge
                 }
 
                 string originId = "";
+                string triggerId = "";
+                string statusEnchantId = "";
+                bool isCountLimited = false;
+                bool fromItem = false;
+                int uses = iconValue;
+                int turnCount = 0;
+                var effectIds = new List<object>();
+
                 try
                 {
-                    object concrete = eff;
                     if (cls == "TriggerEffectStatusEffect")
-                        concrete = eff.Cast<TriggerEffectStatusEffect>();
+                    {
+                        var te = eff.Cast<TriggerEffectStatusEffect>();
+                        try { originId = te.StartEnchantOriginId ?? ""; } catch { }
+                        try { statusEnchantId = te.StatusEnchantId ?? ""; } catch { }
+                        try { triggerId = te.Trigger?.Id ?? ""; } catch { }
+                        try { isCountLimited = te.IsCountLimited; } catch { }
+                        try { uses = te.Count; } catch { }
+                        try { turnCount = te.TurnCount; } catch { }
+                        try { fromItem = te.IsItemDirectEnchant || te.TriggerItem != null; } catch { }
+                        try
+                        {
+                            var el = te.EffectList;
+                            if (el != null)
+                            {
+                                for (int ei = 0; ei < el.Count && ei < 32; ei++)
+                                {
+                                    var pe = el[ei];
+                                    if (pe != null && !string.IsNullOrEmpty(pe.Id))
+                                        effectIds.Add(new { id = pe.Id });
+                                }
+                            }
+                        }
+                        catch { }
+                    }
                     else if (cls == "ProduceStatusEffect")
-                        concrete = eff.Cast<ProduceStatusEffect>();
-                    originId = PresenterUtil.Member(concrete, "StartEnchantOriginId") as string ?? "";
+                    {
+                        var ps = eff.Cast<ProduceStatusEffect>();
+                        originId = PresenterUtil.Member(ps, "StartEnchantOriginId") as string ?? "";
+                    }
+                    else
+                    {
+                        originId = PresenterUtil.Member(eff, "StartEnchantOriginId") as string ?? "";
+                    }
                 }
                 catch { }
 
@@ -885,9 +921,16 @@ namespace GakumasPilotBridge
                     name,
                     turn,
                     iconValue,
+                    uses,
+                    turnCount,
                     isTurnLimited = turnLimited,
+                    isCountLimited,
+                    fromItem,
                     className = cls,
-                    originId
+                    originId,
+                    triggerId,
+                    statusEnchantId,
+                    effects = effectIds
                 });
             }
         }

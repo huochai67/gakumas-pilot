@@ -108,14 +108,16 @@ function M.run(ctx)
 
             local action = dec and dec.action or { "end" }
             local op = action[1]
+            local drift = (type(dec.raw) == "table" and dec.raw.driftReason) and (" drift=" .. tostring(dec.raw.driftReason)) or ""
             pilot.log(string.format(
-                "[exam] decision=%s source=%s locked=%s exp=%s (%.1fms, rollouts=%d)",
+                "[exam] decision=%s source=%s locked=%s exp=%s (%.1fms, rollouts=%d)%s",
                 format_action(action),
                 tostring(dec.source or "?"),
                 tostring(dec.seedLocked or false),
                 type(dec.expectedScore) == "number" and string.format("%.0f", dec.expectedScore) or "-",
                 type(dec.elapsedMs) == "number" and dec.elapsedMs or 0,
-                type(dec.rollouts) == "number" and dec.rollouts or 0
+                type(dec.rollouts) == "number" and dec.rollouts or 0,
+                drift
             ))
 
             if op == "play" then

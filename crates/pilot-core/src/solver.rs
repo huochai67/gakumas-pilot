@@ -1,3 +1,4 @@
+use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use engine_bench::policy::{decide_action, ObsTracker, PimcConfig};
@@ -85,12 +86,29 @@ pub struct ExamSolveResult {
     pub raw: Value,
 }
 
+#[derive(Debug, Clone)]
+struct PlannedMove {
+    expected_turn: i32,
+    expected_hand: Vec<(String, i64)>,
+    action_code: i32,
+    /// When `action_code <= -2`, the exact drink ID in the solved engine so we can resolve
+    /// the current live UI drink slot dynamically even after earlier drinks are consumed.
+    drink_id: Option<String>,
+    /// Pre-planned secondary card-selection choices (`selectOverlay`) triggered by this move.
+    selects: VecDeque<Vec<usize>>,
+}
+
 #[derive(Default)]
 struct ExamSessionState {
     session_key: Option<String>,
     mode: String,
     tracker: ObsTracker,
     loadout: Option<Value>,
+    /// Cached full-exam optimal plan from one-shot `open-gnrpa` solve (replayed in 0ms/step
+    /// as long as live turn & hand match; automatically re-captured & re-solved on drift).
+    open_plan: VecDeque<PlannedMove>,
+    /// Pre-planned `selectOverlay` choices belonging to the move that was just executed.
+    pending_selects: VecDeque<Vec<usize>>,
     rng: u32,
     step_count: usize,
     last_turn: i32,
@@ -337,9 +355,11 @@ fn step_live_exam_blocking(
     }
 
     // Direct open-information GNRPA using exact live memory `randomState` & ordered `deck`:
-    // 1) Always used when `mode == "open-gnrpa" | "gnrpa" | "auto"` (and not in a Select overlay).
-    // 2) Also used automatically for Lessons (where `turnTargets` is empty so blind 3-attribute
-    //    audition seed-scanning cannot lock a seed anyway — avoids wasting scan budget!).
+    // 1) Solves the ENTIRE remaining exam in one shot (`gnrpa_solve_board_filtered`) and caches
+    //    the verified `(actions, selects)` plan queue for 0ms/step replay without cross-turn sync.
+    // 2) Automatically re-captures live memory & re-solves only when the queue empties or when
+    //    live `(turn, hand)` / playability drifts from the cached plan.
+    // 3) Used whenever `mode == "open-gnrpa" | "gnrpa" | "auto"`, or automatically for Lessons.
     let select_active = exam_state
         .pointer("/selectOverlay/active")
         .and_then(Value::as_bool)
@@ -353,12 +373,114 @@ fn step_live_exam_blocking(
         .get("deck")
         .and_then(Value::as_array)
         .is_some();
-    let use_open_gnrpa = !select_active
-        && has_live_deck
+    let open_gnrpa_enabled = has_live_deck
         && (matches!(opts.mode.as_str(), "open-gnrpa" | "gnrpa" | "auto")
             || (opts.mode == "seedlock-fast" && is_lesson_no_targets));
 
-    if use_open_gnrpa {
+    // 1a) If a secondary card-selection modal (`selectOverlay`) popped up right after a cached
+    //     `open-gnrpa` action, consume the solver's pre-planned `selects` directly in 0ms!
+    if open_gnrpa_enabled && select_active {
+        if let Some(picked) = try_pop_valid_planned_select(&mut sess.pending_selects, &exam_state) {
+            let action = json!(["select", picked]);
+            let meta = json!({
+                "mode": "plan-select",
+                "remainingPlannedMoves": sess.open_plan.len(),
+                "remainingSelects": sess.pending_selects.len(),
+            });
+            sess.step_count += 1;
+            sess.last_turn = current_turn;
+            sess.last_action = action.clone();
+            sess.last_source = "open-gnrpa:plan-select".into();
+            sess.last_elapsed_ms = 0.0;
+            sess.last_rollouts = 0;
+            sess.seed_locked = true;
+            sess.last_meta = meta.clone();
+            return Ok(ExamSolveResult {
+                mode: "open-gnrpa".into(),
+                source: "open-gnrpa:plan-select".into(),
+                action,
+                expected_score: sess.expected_score,
+                elapsed_ms: 0.0,
+                rollouts: 0,
+                seed_locked: true,
+                raw: meta,
+            });
+        }
+        // Unplanned select overlay: invalidate stale plan so the next normal turn re-solves cleanly.
+        sess.open_plan.clear();
+        sess.pending_selects.clear();
+    }
+
+    if open_gnrpa_enabled && !select_active {
+        let mut drift_reason: Option<String> = None;
+
+        // 1b) Fast-path: replay next move from the cached full-exam optimal sequence (0ms!).
+        if let Some(next) = sess.open_plan.front() {
+            let live_sig = live_hand_signature(&exam_state);
+            let turn_ok = next.expected_turn == current_turn;
+            let hand_ok = next.expected_hand == live_sig;
+            if turn_ok && hand_ok {
+                if let Some(cand_action) =
+                    resolve_planned_move_action(next, &exam_state)
+                {
+                    match validate_action_against_live(&cand_action, &exam_state) {
+                        Ok(action) => {
+                            let popped = sess.open_plan.pop_front().unwrap();
+                            sess.pending_selects = popped.selects;
+                            let meta = json!({
+                                "mode": "plan-cache",
+                                "planScore": sess.expected_score,
+                                "remainingPlannedMoves": sess.open_plan.len(),
+                            });
+                            sess.step_count += 1;
+                            sess.last_turn = current_turn;
+                            sess.last_action = action.clone();
+                            sess.last_source = "open-gnrpa:plan-cache".into();
+                            sess.last_elapsed_ms = 0.0;
+                            sess.last_rollouts = 0;
+                            sess.seed_locked = true;
+                            sess.last_meta = meta.clone();
+                            return Ok(ExamSolveResult {
+                                mode: "open-gnrpa".into(),
+                                source: "open-gnrpa:plan-cache".into(),
+                                action,
+                                expected_score: sess.expected_score,
+                                elapsed_ms: 0.0,
+                                rollouts: 0,
+                                seed_locked: true,
+                                raw: meta,
+                            });
+                        }
+                        Err(e) => {
+                            drift_reason = Some(format!("illegal cached action: {e}"));
+                        }
+                    }
+                } else {
+                    drift_reason = Some(format!(
+                        "missing drink {:?} for cached move",
+                        next.drink_id
+                    ));
+                }
+            } else if !turn_ok {
+                drift_reason = Some(format!(
+                    "turn mismatch (planned={} live={})",
+                    next.expected_turn, current_turn
+                ));
+            } else {
+                drift_reason = Some(format!(
+                    "hand mismatch (planned_len={} live_len={})",
+                    next.expected_hand.len(),
+                    live_sig.len()
+                ));
+            }
+            // Plan drifted from live game state -> drop cache and immediately re-capture & re-solve!
+            sess.open_plan.clear();
+            sess.pending_selects.clear();
+        } else {
+            sess.pending_selects.clear();
+        }
+
+        // 1c) One-shot full-board capture & solve: fills `sess.open_plan` for the entire rest of the exam.
         if let Ok((board_opts, drink_slot_map)) = build_open_board_from_live(&idx, &exam_state) {
             let bytes = serde_json::to_vec(&board_opts)?;
             if let Ok(board) = Engine::from_json(Arc::clone(&idx.master), &bytes) {
@@ -377,28 +499,45 @@ fn step_live_exam_blocking(
                         Some(&root_filter)
                     },
                 );
-                let raw: Value = serde_json::to_value(&cell)?;
-                let first_code = raw
-                    .get("actions")
-                    .and_then(Value::as_array)
-                    .and_then(|a| a.first())
-                    .and_then(Value::as_i64)
-                    .unwrap_or(-1);
-                let cand_action = if first_code <= -2 {
-                    let eng_idx = (-2 - first_code) as usize;
-                    let live_slot = drink_slot_map.get(eng_idx).copied().unwrap_or(eng_idx);
-                    json!(["drink", live_slot])
+                let mut raw: Value = serde_json::to_value(&cell)?;
+                let mut plan = build_planned_queue(&board, &raw);
+                let first_planned = plan.pop_front();
+
+                let cand_action = if let Some(ref fm) = first_planned {
+                    resolve_planned_move_action(fm, &exam_state).unwrap_or_else(|| {
+                        decode_open_action_code(fm.action_code as i64, &drink_slot_map)
+                    })
                 } else {
-                    native_code_to_action(first_code)
+                    let first_code = raw
+                        .get("actions")
+                        .and_then(Value::as_array)
+                        .and_then(|a| a.first())
+                        .and_then(Value::as_i64)
+                        .unwrap_or(-1);
+                    decode_open_action_code(first_code, &drink_slot_map)
                 };
+
                 if let Ok(action) = validate_action_against_live(&cand_action, &exam_state) {
                     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
                     let expected_score = extract_expected_score(&raw);
                     let rollouts = raw.get("rollouts").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    let source = if let Some(ref reason) = drift_reason {
+                        if let Some(obj) = raw.as_object_mut() {
+                            obj.insert("driftReason".into(), Value::String(reason.clone()));
+                        }
+                        "open-gnrpa:plan-replan"
+                    } else {
+                        "open-gnrpa:plan-solve"
+                    };
+
+                    sess.open_plan = plan;
+                    sess.pending_selects = first_planned
+                        .map(|fm| fm.selects)
+                        .unwrap_or_default();
                     sess.step_count += 1;
                     sess.last_turn = current_turn;
                     sess.last_action = action.clone();
-                    sess.last_source = "open-gnrpa".into();
+                    sess.last_source = source.into();
                     sess.expected_score = expected_score;
                     sess.last_elapsed_ms = elapsed_ms;
                     sess.total_compute_ms += elapsed_ms;
@@ -407,7 +546,7 @@ fn step_live_exam_blocking(
                     sess.last_meta = raw.clone();
                     return Ok(ExamSolveResult {
                         mode: "open-gnrpa".into(),
-                        source: "open-gnrpa".into(),
+                        source: source.into(),
                         action,
                         expected_score,
                         elapsed_ms,
@@ -625,7 +764,9 @@ fn live_card_to_engine(c: &Value) -> Value {
 }
 
 fn map_stance_type_num(st: &str) -> i32 {
-    if st.contains("Concentration") {
+    if st.contains("OverPreservation") {
+        4
+    } else if st.contains("Concentration") {
         1
     } else if st.contains("Preservation") {
         2
@@ -636,12 +777,322 @@ fn map_stance_type_num(st: &str) -> i32 {
     }
 }
 
+fn live_hand_signature(exam: &Value) -> Vec<(String, i64)> {
+    exam.get("hand")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|c| {
+                    (
+                        c.get("id").and_then(Value::as_str).unwrap_or("").to_string(),
+                        c.get("upgradeCount").and_then(Value::as_i64).unwrap_or(0),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn decode_open_action_code(code: i64, drink_slot_map: &[usize]) -> Value {
+    if code <= -2 {
+        let eng_idx = (-2 - code) as usize;
+        let live_slot = drink_slot_map.get(eng_idx).copied().unwrap_or(eng_idx);
+        json!(["drink", live_slot])
+    } else {
+        native_code_to_action(code)
+    }
+}
+
+fn resolve_planned_move_action(pm: &PlannedMove, exam: &Value) -> Option<Value> {
+    if pm.action_code == -1 {
+        Some(json!(["end"]))
+    } else if pm.action_code >= 0 {
+        Some(json!(["play", pm.action_code]))
+    } else if let Some(ref want_id) = pm.drink_id {
+        let drinks = exam.get("drinks").and_then(Value::as_array)?;
+        drinks
+            .iter()
+            .enumerate()
+            .find(|(_, d)| {
+                d.get("id").and_then(Value::as_str) == Some(want_id.as_str())
+                    && d.get("canUse").and_then(Value::as_bool) != Some(false)
+            })
+            .map(|(slot, _)| json!(["drink", slot]))
+    } else {
+        None
+    }
+}
+
+fn try_pop_valid_planned_select(
+    pending: &mut VecDeque<Vec<usize>>,
+    exam: &Value,
+) -> Option<Vec<usize>> {
+    let picked = pending.pop_front()?;
+    let sel = exam.get("selectOverlay")?;
+    let n_cards = sel
+        .get("cards")
+        .and_then(Value::as_array)
+        .map(|a| a.len())
+        .unwrap_or(0);
+    let min_k = sel.get("min").and_then(Value::as_u64).unwrap_or(1) as usize;
+    let max_k = sel
+        .get("max")
+        .and_then(Value::as_u64)
+        .unwrap_or(min_k as u64) as usize;
+    if picked.len() < min_k || picked.len() > max_k {
+        return None;
+    }
+    let mut seen = HashSet::new();
+    for &idx in &picked {
+        if idx >= n_cards || !seen.insert(idx) {
+            return None;
+        }
+    }
+    Some(picked)
+}
+
+/// Replays the solved `(actions, selects)` sequence on a local clone of `board` to build a
+/// verified per-step queue (`expected_turn`, `expected_hand`, `action_code`, `drink_id`, `selects`)
+/// for 0ms replay across turns without cross-turn state sync.
+fn build_planned_queue(board: &Engine, raw: &Value) -> VecDeque<PlannedMove> {
+    let mut queue = VecDeque::new();
+    let Some(actions) = raw.get("actions").and_then(Value::as_array) else {
+        return queue;
+    };
+    let selects_all = raw.get("selects").and_then(Value::as_array);
+    let mut sim = board.clone();
+
+    for (k, act_v) in actions.iter().enumerate() {
+        let Some(code_i64) = act_v.as_i64() else {
+            break;
+        };
+        let code = code_i64 as i32;
+        let expected_turn = sim.turn;
+        let expected_hand: Vec<(String, i64)> = sim
+            .pools
+            .hand
+            .iter()
+            .map(|&c| {
+                let card = sim.card(c);
+                (card.id().to_string(), card.upgrade_count() as i64)
+            })
+            .collect();
+        let drink_id = if code <= -2 {
+            let eng_idx = (-2 - code) as usize;
+            sim.drinks.get(eng_idx).map(|d| d.id().to_string())
+        } else {
+            None
+        };
+        let sels_vec: Vec<Vec<usize>> = selects_all
+            .and_then(|arr| arr.get(k))
+            .and_then(Value::as_array)
+            .map(|per_step| {
+                per_step
+                    .iter()
+                    .filter_map(|sel| {
+                        sel.as_array().map(|idxs| {
+                            idxs.iter()
+                                .filter_map(|v| v.as_u64().map(|u| u as usize))
+                                .collect()
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        queue.push_back(PlannedMove {
+            expected_turn,
+            expected_hand,
+            action_code: code,
+            drink_id,
+            selects: sels_vec.iter().cloned().collect(),
+        });
+
+        // Advance local simulator so the next queued step captures its exact predicted turn & hand.
+        if sim.step_with_selects(code, sels_vec).is_err() || sim.is_finished() {
+            break;
+        }
+    }
+    queue
+}
+
+fn short_enum(raw: &str) -> &str {
+    raw.rsplit('_').next().unwrap_or(raw)
+}
+
+fn compile_gimmick_group_from_master(
+    master: &engine_core::Master,
+    gimmick_id: &str,
+) -> Vec<Value> {
+    if gimmick_id.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for row in master.table("ProduceExamGimmickEffectGroup") {
+        if engine_core::s(&row["id"]) != gimmick_id {
+            continue;
+        }
+        let start_turn = engine_core::n(&row["startTurn"]);
+        let cond_type = short_enum(engine_core::s(&row["fieldStatusType"]));
+        let cond_val = engine_core::n(&row["fieldStatusValue"]);
+        let check_type = short_enum(engine_core::s(&row["fieldStatusCheckType"]));
+
+        let condition = if !cond_type.is_empty() && cond_type != "Unknown" {
+            let presence = matches!(
+                cond_type,
+                "ParameterBuff"
+                    | "StaminaConsumptionDown"
+                    | "ConcentrationUp"
+                    | "PreservationUp"
+                    | "FullPowerUp"
+                    | "OverPreservationUp"
+                    | "PlayCardLesson"
+                    | "PlayCardSkill"
+            );
+            let v = if presence { cond_val.max(1) } else { cond_val };
+            Some(json!({
+                "kind": cond_type,
+                "value": v,
+                "check": check_type,
+            }))
+        } else {
+            None
+        };
+
+        let eff_id = engine_core::s(&row["produceExamEffectId"]);
+        if eff_id.is_empty() || master.effect(eff_id).is_null() {
+            continue;
+        }
+        out.push(json!({
+            "when": "turnStart",
+            "turn": start_turn,
+            "condition": condition,
+            "actions": [{ "op": "effect", "id": eff_id }],
+        }));
+    }
+    out
+}
+
+fn build_turn_gimmicks_from_live(
+    idx: &engine_bench::BenchMasterIndex,
+    exam: &Value,
+    is_lesson: bool,
+) -> Vec<Value> {
+    let mut group_ids: Vec<String> = Vec::new();
+    if let Some(arr) = exam.get("gimmicks").and_then(Value::as_array) {
+        for g in arr {
+            if let Some(gid) = g.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                if !group_ids.iter().any(|x| x == gid) {
+                    group_ids.push(gid.to_string());
+                }
+            }
+        }
+    }
+    if group_ids.is_empty() && !is_lesson {
+        let prod_id = exam.get("produceId").and_then(Value::as_str).unwrap_or("");
+        let idol_id = exam.get("idolCardId").and_then(Value::as_str).unwrap_or("");
+        let step_type = exam.get("stepType").and_then(Value::as_str).unwrap_or("");
+        let step_enum = if step_type.contains("Final") {
+            "ProduceStepType_AuditionFinal"
+        } else if step_type.contains("Mid2") {
+            "ProduceStepType_AuditionMid2"
+        } else {
+            "ProduceStepType_AuditionMid1"
+        };
+        if let Some(aud) = idx.resolve_audition(prod_id, idol_id, step_enum, None) {
+            let gid = engine_core::s(&aud["produceExamGimmickEffectGroupId"]);
+            if !gid.is_empty() {
+                group_ids.push(gid.to_string());
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for gid in group_ids {
+        out.extend(compile_gimmick_group_from_master(&idx.master, &gid));
+    }
+    out
+}
+
+/// Maps live `exam["statusEffects"]` into `baseline.Statuses` entries matching
+/// `engine-core/src/bootstrap.rs` (restoring timed/buff statuses without disabling item passive hydration).
+fn build_baseline_statuses_from_live(exam: &Value) -> Vec<Value> {
+    let mut out = Vec::new();
+    let Some(arr) = exam.get("statusEffects").and_then(Value::as_array) else {
+        return out;
+    };
+    for se in arr {
+        let raw_ty = se.get("type").and_then(Value::as_str).unwrap_or("");
+        let ty = short_enum(raw_ty);
+        let cls = se.get("className").and_then(Value::as_str).unwrap_or("");
+        let turn = se.get("turn").and_then(Value::as_i64).unwrap_or(0);
+        let turn_limited = se
+            .get("isTurnLimited")
+            .and_then(Value::as_bool)
+            .unwrap_or(turn > 0);
+        let turns = if turn_limited && turn > 0 { turn } else { 999 };
+        let icon = se.get("iconValue").and_then(Value::as_i64).unwrap_or(0);
+
+        let mapped: Option<(&str, i64)> = match ty {
+            "LessonParameterMultiple" => Some(("lessonParameterMultiple", icon.max(1))),
+            "LessonParameterMultipleDown" => Some(("lessonMultipleDown", icon.max(1))),
+            "ParameterBuff" => Some(("parameterBuff", icon)),
+            "ParameterBuffMultiplePerTurn" => Some(("parameterBuffPerTurn", 0)),
+            "AntiDebuff" => Some(("antiDebuff", icon.max(1))),
+            "FullPowerPointAdditive" => Some(("fullPowerPointAdditive", icon)),
+            "FullPowerPointAdditiveFix" => Some(("fullPowerPointAddFix", icon)),
+            "LessonBuffAdditive" => Some(("lessonBuffAdditive", icon)),
+            "LessonBuffAdditiveFix" => Some(("lessonBuffAddFix", icon)),
+            "ReviewAdditive" => Some(("reviewAdditive", icon)),
+            "AggressiveAdditive" => Some(("aggressiveAddMultiple", icon)),
+            "EnthusiasticAdditive" => Some(("enthusiasticAddFix", icon)),
+            "BuffConsumptionAdd" => Some(("buffConsumptionAdd", icon)),
+            "BuffConsumptionDown" => Some(("buffConsumptionDown", icon)),
+            "StaminaConsumptionAdd" => Some(("staminaConsumptionAdd", icon)),
+            "StaminaConsumptionAddFix" => Some(("staminaConsumptionAddFix", icon)),
+            "StaminaConsumptionDown" => Some(("staminaConsumptionDown", icon)),
+            "StaminaConsumptionDownFix" => Some(("staminaConsumptionDownFix", icon)),
+            "ParameterBuffAdditive" => Some(("parameterBuffAdditive", icon)),
+            "ParameterBuffAdditiveFix" => Some(("parameterBuffAddFix", icon)),
+            "BlockAddDown" => Some(("blockAddDown", icon)),
+            "StartTurnCardDrawDown" => Some(("drawDown", icon)),
+            "BlockRestriction" => Some(("blockRestriction", icon)),
+            "Slump" => Some(("slump", 0)),
+            _ if cls == "EnthusiasticStatusEffect" => Some(("zeal", icon.max(1))),
+            _ if cls == "MetamorphoseStatusEffect" && turn > 0 => Some(("metamorphoseBefore", 0)),
+            _ if cls == "MetamorphoseStatusEffect" && turn == -1 => Some(("metamorphoseAfter", 0)),
+            _ => None,
+        };
+        if let Some((kind, value)) = mapped {
+            out.push(json!({
+                "id": kind,
+                "kind": kind,
+                "value": value,
+                "turns": turns,
+            }));
+        }
+    }
+    out
+}
+
 fn build_live_root_filter(exam: &Value, drink_slot_map: &[usize]) -> Vec<i32> {
     let mut codes = Vec::new();
-    if let Some(hand) = exam.get("hand").and_then(Value::as_array) {
-        for (i, c) in hand.iter().enumerate() {
-            if c.get("playable").and_then(Value::as_bool) != Some(false) {
-                codes.push(i as i32);
+    let plays = exam.get("turnCardPlayCount").and_then(Value::as_i64).unwrap_or(0);
+    let playable_add = exam
+        .get("playableValueAddCount")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let play_ended = exam
+        .get("isTurnCardPlayEnd")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || (1 + playable_add - plays) <= 0;
+
+    if !play_ended {
+        if let Some(hand) = exam.get("hand").and_then(Value::as_array) {
+            for (i, c) in hand.iter().enumerate() {
+                if c.get("playable").and_then(Value::as_bool) != Some(false) {
+                    codes.push(i as i32);
+                }
             }
         }
     }
@@ -782,13 +1233,18 @@ fn build_open_board_from_live(
         }
     }
 
-    // Resolve P-item passives from live `items` via Master.
+    // Resolve P-item passives from live `items` via Master (skipping items whose fireLimit is exhausted).
     let mut items: Vec<Value> = Vec::new();
     if let Some(arr) = exam.get("items").and_then(Value::as_array) {
         for it in arr {
             let Some(pid) = it.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
                 continue;
             };
+            let fire_count = it.get("fireCount").and_then(Value::as_i64).unwrap_or(0);
+            let fire_limit = it.get("fireLimit").and_then(Value::as_i64).unwrap_or(0);
+            if fire_limit > 0 && fire_count >= fire_limit {
+                continue;
+            }
             let effs: Vec<Value> = idx
                 .master
                 .item_effects(pid)
@@ -926,33 +1382,67 @@ fn build_open_board_from_live(
         obj.insert("judgeParameterVisual".into(), Value::from(score_vi));
     }
 
-    Ok((
-        json!({
-            "planType": plan_type,
-            "rules": Value::Object(rules_map),
-            "randomState": rng_state,
-            "limitTurn": limit,
-            "limitBorder": limit_border,
-            "drawPerTurn": draw_per_turn,
-            "playPerTurn": if playable_rem == 0 { 0 } else { 1 },
-            "turnEndStaminaRecovery": turn_end_rec,
-            "handLimit": hand_limit,
-            "stamina": stamina,
-            "maxStamina": max_stamina,
-            "drinks": drinks,
-            "items": items,
-            "supportCards": support_cards,
-            "preStatuses": pre_statuses,
-            "turnTargets": turn_targets,
-            "turnPermils": turn_permils,
-            "attributePermils": { "vocal": b_vo, "dance": b_da, "visual": b_vi },
-            "startTurn": turn,
-            "skipInitialTurnStart": true,
-            "capture": capture,
-            "strict": false,
-        }),
-        drink_slot_map,
-    ))
+    let vo_cfg = exam.get("vocalConfigParameter").and_then(Value::as_i64).unwrap_or(0);
+    let da_cfg = exam.get("danceConfigParameter").and_then(Value::as_i64).unwrap_or(0);
+    let vi_cfg = exam.get("visualConfigParameter").and_then(Value::as_i64).unwrap_or(0);
+    let turn_gimmicks = build_turn_gimmicks_from_live(idx, exam, is_lesson);
+
+    // If ExamBridge exported native TriggerEffectStatusEffect metadata (`triggerId` / `effects`),
+    // pass `statusEffects` directly so `engine-core::hydrate_passives` + `hydrate_statuses`
+    // restores ALL live trigger enchants (P-items, memory passives, timers, remaining charges) AND
+    // all timed/buff status effects natively! Otherwise fall back to `baseline.Statuses` + `items`.
+    let live_status_effects = exam
+        .get("statusEffects")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let has_native_triggers = live_status_effects.iter().any(|se| {
+        se.get("triggerId")
+            .and_then(Value::as_str)
+            .map(|s| !s.is_empty())
+            .unwrap_or(false)
+    });
+
+    let mut board_json = json!({
+        "planType": plan_type,
+        "rules": Value::Object(rules_map),
+        "randomState": rng_state,
+        "limitTurn": limit,
+        "limitBorder": limit_border,
+        "drawPerTurn": draw_per_turn,
+        "playPerTurn": 1,
+        "turnEndStaminaRecovery": turn_end_rec,
+        "handLimit": hand_limit,
+        "stamina": stamina,
+        "maxStamina": max_stamina,
+        "parameter": { "vocal": vo_cfg, "dance": da_cfg, "visual": vi_cfg },
+        "drinks": drinks,
+        "items": items,
+        "supportCards": support_cards,
+        "preStatuses": pre_statuses,
+        "turnTargets": turn_targets,
+        "turnPermils": turn_permils,
+        "turnGimmicks": turn_gimmicks,
+        "attributePermils": { "vocal": b_vo, "dance": b_da, "visual": b_vi },
+        "startTurn": turn,
+        "skipInitialTurnStart": true,
+        "capture": capture,
+        "strict": false,
+    });
+    if has_native_triggers {
+        board_json
+            .as_object_mut()
+            .unwrap()
+            .insert("statusEffects".into(), Value::Array(live_status_effects));
+    } else {
+        let baseline_statuses = build_baseline_statuses_from_live(exam);
+        board_json.as_object_mut().unwrap().insert(
+            "baseline".into(),
+            json!({ "Statuses": baseline_statuses }),
+        );
+    }
+
+    Ok((board_json, drink_slot_map))
 }
 
 fn gen_combinations(n_items: usize, min_k: usize, max_k: usize, cap: usize) -> Vec<Vec<usize>> {
@@ -1456,6 +1946,53 @@ mod tests {
     }
 
     #[test]
+    fn maps_status_effects_stance_drinks_and_planned_selects() {
+        assert_eq!(map_stance_type_num("OverPreservation"), 4);
+        assert_eq!(map_stance_type_num("Concentration"), 1);
+        assert_eq!(map_stance_type_num("Preservation"), 2);
+        assert_eq!(map_stance_type_num("FullPower"), 3);
+
+        let exam = json!({
+            "statusEffects": [
+                { "type": "ParameterBuff", "turn": 3, "iconValue": 50, "isTurnLimited": true },
+                { "type": "StaminaConsumptionDown", "turn": 2, "iconValue": 1, "isTurnLimited": true },
+                { "type": "Slump", "turn": 1, "iconValue": 0, "isTurnLimited": true },
+                { "type": "AntiDebuff", "turn": 0, "iconValue": 2, "isTurnLimited": false }
+            ],
+            "drinks": [
+                { "id": "pdrink_a", "canUse": false },
+                { "id": "pdrink_b", "canUse": true }
+            ],
+            "selectOverlay": {
+                "active": true,
+                "min": 1,
+                "max": 2,
+                "cards": [{ "id": "c0" }, { "id": "c1" }, { "id": "c2" }]
+            }
+        });
+        let statuses = build_baseline_statuses_from_live(&exam);
+        assert_eq!(statuses.len(), 4);
+        assert_eq!(statuses[0]["kind"], "parameterBuff");
+        assert_eq!(statuses[0]["turns"], 3);
+        assert_eq!(statuses[1]["kind"], "staminaConsumptionDown");
+        assert_eq!(statuses[2]["kind"], "slump");
+        assert_eq!(statuses[3]["kind"], "antiDebuff");
+        assert_eq!(statuses[3]["turns"], 999);
+
+        let pm = PlannedMove {
+            expected_turn: 2,
+            expected_hand: vec![],
+            action_code: -2,
+            drink_id: Some("pdrink_b".into()),
+            selects: VecDeque::new(),
+        };
+        assert_eq!(resolve_planned_move_action(&pm, &exam), Some(json!(["drink", 1])));
+
+        let mut pending = VecDeque::from(vec![vec![0, 2]]);
+        assert_eq!(try_pop_valid_planned_select(&mut pending, &exam), Some(vec![0, 2]));
+    }
+
+    #[test]
     fn real_gkmp_seedlock_and_open_gnrpa_smoke_when_master_present() {
         let pack = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()
@@ -1470,7 +2007,10 @@ mod tests {
         mgr.load_cached().unwrap();
         let svc = SolverService::new(Arc::clone(&mgr));
 
-        // Build a valid Lesson board from real cards in master.gkmp and verify BOTH `open-gnrpa` and `seedlock-fast`!
+        // Build a valid Lesson board from real cards in master.gkmp and verify:
+        // 1) One-shot `open-gnrpa:plan-solve` populates the cached plan queue;
+        // 2) Next step matching predicted `(turn, hand)` replays from `open-gnrpa:plan-cache` in 0ms;
+        // 3) Drift in live hand triggers automatic `open-gnrpa:plan-replan`.
         let live = json!({
             "active": true,
             "seed": 1014964995u32,
@@ -1526,9 +2066,62 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(open_res.source, "open-gnrpa");
+        assert_eq!(open_res.source, "open-gnrpa:plan-solve");
         assert!(open_res.seed_locked);
         assert!(open_res.expected_score.unwrap_or(0.0) > 0.0);
+
+        // Verify plan queue has queued future moves and replays in 0ms when live state matches!
+        let next_expected = {
+            let guard = svc.session.lock().unwrap();
+            guard.open_plan.front().cloned()
+        };
+        if let Some(exp) = next_expected {
+            let mut next_live = live.clone();
+            next_live["currentTurn"] = json!(exp.expected_turn);
+            next_live["hand"] = Value::Array(
+                exp.expected_hand
+                    .iter()
+                    .map(|(id, u)| json!({ "id": id, "upgradeCount": u, "playable": true }))
+                    .collect(),
+            );
+            let cached_res = step_live_exam_blocking(
+                &mgr,
+                &svc.session,
+                next_live,
+                LiveExamStepOptions {
+                    mode: "open-gnrpa".into(),
+                    budget_ms: 150,
+                    threads: 4,
+                    reset_session: false,
+                },
+            )
+            .unwrap();
+            assert_eq!(cached_res.source, "open-gnrpa:plan-cache");
+            assert_eq!(cached_res.elapsed_ms, 0.0);
+        }
+
+        // Simulate hand drift -> must automatically trigger `open-gnrpa:plan-replan`!
+        let has_more_plan = !svc.session.lock().unwrap().open_plan.is_empty();
+        if has_more_plan {
+            let mut drifted_live = live.clone();
+            drifted_live["currentTurn"] = json!(2);
+            drifted_live["hand"] = json!([
+                {"id": "p_card-00-act-0_002", "name": "ポーズの基本", "upgradeCount": 0, "playable": true}
+            ]);
+            let replan_res = step_live_exam_blocking(
+                &mgr,
+                &svc.session,
+                drifted_live,
+                LiveExamStepOptions {
+                    mode: "open-gnrpa".into(),
+                    budget_ms: 120,
+                    threads: 4,
+                    reset_session: false,
+                },
+            )
+            .unwrap();
+            assert_eq!(replan_res.source, "open-gnrpa:plan-replan");
+        }
 
         let sl_res = step_live_exam_blocking(
             &mgr,
@@ -1543,7 +2136,7 @@ mod tests {
         )
         .unwrap();
         assert!(sl_res.action.is_array());
-        assert_eq!(sl_res.source, "open-gnrpa");
+        assert_eq!(sl_res.source, "open-gnrpa:plan-solve");
         assert!(sl_res.seed_locked);
         assert!(sl_res.expected_score.unwrap_or(0.0) > 0.0);
     }

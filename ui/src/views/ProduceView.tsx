@@ -370,7 +370,11 @@ export function ProduceView({
               <div className="flex items-center gap-1.5">
                 {examSession?.seedLocked && (
                   <Badge tone="indigo">
-                    {examSession.lastSource === "open-gnrpa" ? "Full-Info Memory" : "Seed Locked"}
+                    {examSession.lastSource?.startsWith("open-gnrpa:plan-cache")
+                      ? "Plan Cache (0ms)"
+                      : examSession.lastSource?.startsWith("open-gnrpa")
+                        ? "Full-Info Memory"
+                        : "Seed Locked"}
                   </Badge>
                 )}
                 <Badge tone={examState?.active ? "rose" : "neutral"} dot pulse={Boolean(examState?.active)}>
