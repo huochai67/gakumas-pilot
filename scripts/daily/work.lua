@@ -1,6 +1,85 @@
 local pilot = require("pilot")
 local common = require("lib.common")
 
+local function find_work(works, work_type)
+  for _, w in ipairs(works or {}) do
+    if w.workType == work_type then
+      return w
+    end
+  end
+  return nil
+end
+
+local function wait_work_state(work_type, want_state, timeout_ms)
+  local elapsed = 0
+  while elapsed < (timeout_ms or 10000) do
+    local st = pilot.state()
+    if st.loading then
+      pcall(pilot.wait.loading_done, 8000)
+    end
+    local d = pilot.read.daily_state()
+    local w = find_work(d.works, work_type)
+    if w and w.state == want_state then
+      return true, w
+    end
+    pilot.sleep(400)
+    elapsed = elapsed + 400
+  end
+  return false, nil
+end
+
+local function ensure_work_top(timeout_ms)
+  local elapsed = 0
+  while elapsed < (timeout_ms or 10000) do
+    local st = pilot.state()
+    if st.loading then
+      pcall(pilot.wait.loading_done, 8000)
+    elseif st.layersActive and st.topLayer and not tostring(st.topLayer):find("WorkStartConfirm") then
+      pilot.act.sheet_close()
+      pilot.sleep(400)
+    elseif st.screenState == "WorkTop" and not st.layersActive then
+      return true
+    elseif st.screenState == "WorkSelect" then
+      pilot.act.click_path({ path = "Canvas/ContentArea/FooterRoot/FooterTransitionRoot/HorizontalLayout/BackButton" })
+      pilot.sleep(700)
+    else
+      local f = pilot.read.find({ pattern = "WorkTopScreen" })
+      if f and f.matches then
+        for _, m in ipairs(f.matches) do
+          if m.active then return true end
+        end
+      end
+      pilot.sleep(350)
+    end
+    elapsed = elapsed + 350
+  end
+  return false
+end
+
+local function confirm_work_start_sheet(work_type)
+  for _ = 1, 10 do
+    pilot.sleep(300)
+    local cur = find_work((pilot.read.daily_state() or {}).works, work_type)
+    if cur and cur.state == "Working" then
+      return true
+    end
+    local st = pilot.state()
+    if st.layersActive and tostring(st.topLayer or ""):find("WorkStartConfirm") then
+      -- Use real pointer click (`click_path`) on ExecuteButton rather than IL2CPP callback (`sheet_confirm`),
+      -- which can dismiss WorkStartConfirmSheetPresenter without submitting the work start!
+      local r = pilot.act.click_path({
+        path = "Canvas/UIContentArea/SheetMoveRoot/SheetRoot/Buttons/ExecuteButton"
+      })
+      local msg = tostring(r and r.message or "")
+      if not msg:find("clicked") then
+        pilot.act.sheet_confirm()
+      end
+      return true
+    end
+  end
+  return false
+end
+
 return {
   id = "daily.work",
   name = "外出工作收发",
@@ -24,32 +103,75 @@ return {
     end
 
     common.goto_screen("work")
-    pilot.sleep(500)
+    pilot.sleep(600)
 
+    -- 1. Finish all completed outings first, verifying state transitions out of Completed.
     for _, w in ipairs(works) do
       if w.state == "Completed" then
+        ensure_work_top(10000)
         pilot.log("Finishing completed work: " .. tostring(w.workType))
-        pilot.act.work_select({ work = w.workType })
-        pilot.sleep(700)
-        pilot.wait.loading_done(10000)
-        common.close_modals(4)
-        finished = finished + 1
+        local sel = pilot.act.work_select({ work = w.workType })
+        local sel_msg = tostring(sel and sel.message or "")
+        if sel_msg:find("work_selected") then
+          pilot.sleep(800)
+          pilot.wait.loading_done(10000)
+          common.close_modals(4)
+          wait_work_state(w.workType, "Acceptable", 8000)
+          finished = finished + 1
+        else
+          pilot.warn("work_select failed for completed " .. tostring(w.workType) .. ": " .. sel_msg)
+        end
       end
     end
 
-    -- Refresh after finishing completed outings.
+    -- 2. Refresh and start each Acceptable outing cleanly (never fire work_start twice!).
     d = pilot.read.daily_state()
     for _, w in ipairs(d.works or {}) do
       if w.state == "Acceptable" then
-        pilot.log("Starting work: " .. tostring(w.workType) .. " durationIndex=" .. tostring(duration_idx))
-        pilot.act.work_select({ work = w.workType })
-        pilot.sleep(600)
-        pilot.act.work_start({ durationIndex = duration_idx })
-        pilot.sleep(600)
-        pilot.act.sheet_confirm()
-        pilot.wait.loading_done(10000)
-        common.close_modals(3)
-        started = started + 1
+        -- Re-verify live state before selecting so we never double-start an already-Working outing.
+        local live = find_work((pilot.read.daily_state() or {}).works, w.workType)
+        if not live or live.state ~= "Acceptable" then
+          pilot.log("Skipping " .. tostring(w.workType) .. " (already " .. tostring(live and live.state) .. ")")
+        else
+          if not ensure_work_top(10000) then
+            pilot.warn("Could not return to WorkTop before starting " .. tostring(w.workType))
+          else
+            pilot.log("Starting work: " .. tostring(w.workType) .. " durationIndex=" .. tostring(duration_idx))
+
+            local sel = pilot.act.work_select({ work = w.workType })
+            local sel_msg = tostring(sel and sel.message or "")
+            if not sel_msg:find("work_selected") then
+              pilot.sleep(800)
+              ensure_work_top(5000)
+              sel = pilot.act.work_select({ work = w.workType })
+              sel_msg = tostring(sel and sel.message or "")
+            end
+
+            if not sel_msg:find("work_selected") then
+              pilot.warn("work_select failed for " .. tostring(w.workType) .. ": " .. sel_msg .. "; skipping work_start")
+            else
+              -- Wait for WorkSelect screen to settle, then invoke work_start strictly ONCE.
+              pilot.sleep(700)
+              pilot.wait.loading_done(10000)
+              local ws = pilot.act.work_start({ durationIndex = duration_idx })
+              local ws_msg = tostring(ws and ws.message or "")
+              if not ws_msg:find("work_started") then
+                pilot.warn("work_start returned: " .. ws_msg)
+              else
+                confirm_work_start_sheet(w.workType)
+                -- Wait for server to confirm Working before closing any trailing modal or moving to next outing!
+                pilot.sleep(600)
+                local ok_working = wait_work_state(w.workType, "Working", 12000)
+                pilot.log("Work " .. tostring(w.workType) .. " Working=" .. tostring(ok_working))
+                if ok_working then
+                  started = started + 1
+                end
+                pilot.sleep(500)
+                common.close_modals(3)
+              end
+            end
+          end
+        end
       end
     end
 
