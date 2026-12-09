@@ -18,8 +18,8 @@ publish = false
 pilot-protocol = { path = "crates/pilot-protocol" }
 pilot-core = { path = "crates/pilot-core" }
 pilot-lua = { path = "crates/pilot-lua" }
-engine-core = { path = "../gakumas-engine/crates/engine-core" }
-engine-bench = { path = "../gakumas-engine/crates/engine-bench" }
+engine-core = { git = "https://github.com/huochai67/gakumas-engine.git", branch = "main" }
+engine-bench = { git = "https://github.com/huochai67/gakumas-engine.git", branch = "main" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
