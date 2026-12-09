@@ -74,6 +74,33 @@ export interface PilotConfig {
   };
 }
 
+export interface ExamSessionSummary {
+  active: boolean;
+  sessionKey?: string | null;
+  mode: string;
+  stepCount: number;
+  lastTurn: number;
+  lastAction: unknown;
+  lastSource: string;
+  expectedScore?: number | null;
+  lastElapsedMs: number;
+  totalComputeMs: number;
+  lastRollouts: number;
+  seedLocked: boolean;
+  lastMeta: unknown;
+}
+
+export interface ExamSolveResult {
+  mode: string;
+  source: string;
+  action: unknown;
+  expectedScore?: number | null;
+  elapsedMs: number;
+  rollouts: number;
+  seedLocked: boolean;
+  raw: unknown;
+}
+
 export const api = {
   getStatus: () => invoke<RunStatusDto>("get_status"),
   connectBridge: () => invoke<unknown>("connect_bridge"),
@@ -96,4 +123,7 @@ export const api = {
   launchGame: () => invoke<string>("launch_game"),
   getConfig: () => invoke<PilotConfig>("get_config"),
   saveConfig: (cfg: PilotConfig) => invoke<void>("save_config", { cfg }),
+  getExamSession: () => invoke<ExamSessionSummary>("get_exam_session"),
+  solveLiveExam: (mode?: string, budgetMs?: number) =>
+    invoke<ExamSolveResult>("solve_live_exam", { mode, budgetMs }),
 };

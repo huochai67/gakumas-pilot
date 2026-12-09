@@ -25,6 +25,7 @@
 ---@field event fun(kind: string, opts?: { screen?: string, timeout_ms?: integer }): GameSnapshot
 ---@field screen fun(name: string, timeout_ms?: integer): GameSnapshot
 ---@field loading_done fun(timeout_ms?: integer): GameSnapshot
+---@field exam_turn_ready fun(timeout_ms?: integer): GameSnapshot
 
 ---@class PilotRead
 ---@field account fun(): table
@@ -43,8 +44,16 @@
 ---@field find fun(params: { pattern: string }): table
 ---@field produce_state fun(): table
 ---@field produce_schedule fun(): table
+---@field produce_options fun(): table
+---@field produce_event fun(): table
+---@field produce_reward fun(): table
+---@field produce_shop fun(): table
+---@field produce_outing fun(): table
+---@field produce_cards fun(): table
 ---@field exam_state fun(): table
 ---@field exam_hand fun(): table
+---@field exam_forecast fun(): table
+---@field exam_result fun(): table
 
 ---@class PilotAct
 ---@field click_path fun(params: { path: string }): table
@@ -76,9 +85,29 @@
 ---@field capsule_draw fun(params: { kind: string }): table
 ---@field support_enter fun(): table
 ---@field support_upgrade fun(): table
+---@field produce_enter fun(): table
+---@field produce_step_choose fun(params: { step?: string, index?: integer }): table
+---@field produce_event_choose fun(params: { index: integer }): table
+---@field produce_reward_action fun(params: { action: string, index?: integer }): table
+---@field produce_advance fun(): table
+---@field produce_shop_buy fun(params: { index: integer }): table
+---@field produce_shop_reroll fun(): table
+---@field produce_shop_exit fun(): table
+---@field produce_outing_choose fun(params: { businessType?: string, index?: integer }): table
+---@field produce_customize_choose fun(params?: { customizeIndex?: integer }): table
+---@field produce_drink_max_discard fun(params?: { index?: integer }): table
+---@field exam_start fun(): table
+---@field exam_play fun(params?: { index?: integer }): table
+---@field exam_drink fun(params: { index: integer }): table
+---@field exam_end_turn fun(): table
+---@field exam_select_cards fun(params: { indices: integer[] }): table
 
 ---@class PilotSolver
 ---@field solve_exam fun(req: { mode?: string, budgetMs?: integer, threads?: integer, openingJson?: table, obs?: table, loadout?: table }): table
+---@field exam_session_reset fun()
+---@field exam_session_info fun(): table
+---@field exam_session_step fun(examState: table, opts?: { mode?: string, budgetMs?: integer, threads?: integer, resetSession?: boolean }): table
+---@field solve_live_exam fun(opts?: { mode?: string, budgetMs?: integer, threads?: integer, resetSession?: boolean }): table
 
 ---@class PilotTime
 ---@field now_local fun(): { hour: integer, minute: integer, second: integer, timestampMs: integer }

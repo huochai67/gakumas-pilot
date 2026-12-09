@@ -153,8 +153,16 @@ pub fn is_read_only_method(method: &str) -> bool {
             | "debug_button"
             | "produce_state"
             | "produce_schedule"
+            | "produce_options"
+            | "produce_event"
+            | "produce_reward"
+            | "produce_shop"
+            | "produce_outing"
+            | "produce_cards"
             | "exam_state"
             | "exam_hand"
+            | "exam_forecast"
+            | "exam_result"
             | "master_info"
     )
 }
@@ -162,7 +170,14 @@ pub fn is_read_only_method(method: &str) -> bool {
 fn is_navigation_only_method(method: &str) -> bool {
     matches!(
         method,
-        "screen_goto" | "shop_enter" | "exchange_enter" | "pvp_enter" | "club_enter" | "capsule_enter" | "support_enter"
+        "screen_goto"
+            | "shop_enter"
+            | "exchange_enter"
+            | "pvp_enter"
+            | "club_enter"
+            | "capsule_enter"
+            | "support_enter"
+            | "produce_enter"
     )
 }
 

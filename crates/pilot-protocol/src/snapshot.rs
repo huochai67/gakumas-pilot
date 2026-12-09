@@ -225,29 +225,201 @@ pub struct ActionOutcome {
     pub data: Value,
 }
 
-/// Reserved v1.1 contract for produce macro orchestration.
+/// v1.1 contract for produce macro state.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProduceSnapshot {
-    pub active: bool,
-    pub scenario: Option<String>,
-    pub character_id: Option<String>,
-    pub step_number: Option<i32>,
-    pub stamina: Option<i32>,
-    pub max_stamina: Option<i32>,
-    pub p_point: Option<i32>,
-    pub raw: Value,
+    #[serde(default)]
+    pub in_progress: bool,
+    #[serde(default)]
+    pub in_progress_step: bool,
+    #[serde(default)]
+    pub produce_id: String,
+    #[serde(default)]
+    pub produce_name: String,
+    #[serde(default)]
+    pub produce_type: String,
+    #[serde(default)]
+    pub character_id: String,
+    #[serde(default)]
+    pub character_name: String,
+    #[serde(default)]
+    pub idol_card_id: String,
+    #[serde(default)]
+    pub idol_card_name: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub step_type: String,
+    #[serde(default)]
+    pub step_kind: String,
+    #[serde(default)]
+    pub step_id: String,
+    #[serde(default)]
+    pub step_number: i32,
+    #[serde(default)]
+    pub pending_step_number: i32,
+    #[serde(default)]
+    pub offered_step_number: i32,
+    #[serde(default)]
+    pub week: i32,
+    #[serde(default)]
+    pub day: i32,
+    #[serde(default)]
+    pub stamina: i32,
+    #[serde(default)]
+    pub max_stamina: i32,
+    #[serde(default)]
+    pub produce_point: i32,
+    #[serde(default)]
+    pub produce_score: i32,
+    #[serde(default)]
+    pub vocal: i32,
+    #[serde(default)]
+    pub dance: i32,
+    #[serde(default)]
+    pub visual: i32,
+    #[serde(default)]
+    pub vote_count: i32,
+    #[serde(default)]
+    pub star: i32,
+    #[serde(default)]
+    pub current_options: Vec<String>,
+    #[serde(default)]
+    pub selectable_options: Vec<String>,
+    #[serde(default)]
+    pub refresh_available: bool,
+    #[serde(default)]
+    pub error: String,
 }
 
-/// Reserved v1.1 contract for full-information exam state fed straight into `gakumas-engine::seedlock`.
+/// v1.1 contract for full-information live exam state fed into `gakumas-engine` (`seedlock-fast` / `open-gnrpa`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExamSnapshot {
+    #[serde(default)]
     pub active: bool,
-    pub turn: Option<i32>,
-    pub limit_turn: Option<i32>,
-    pub score: Option<i64>,
-    pub opening_json: Option<Value>,
+    #[serde(default)]
+    pub is_in_progress: bool,
+    #[serde(default)]
+    pub is_command_playing: bool,
+    #[serde(default)]
+    pub is_busy: bool,
+    #[serde(default)]
+    pub is_initialized: bool,
+    #[serde(default)]
+    pub is_show_turn_end_button: bool,
+    #[serde(default)]
+    pub is_turn_card_play_end: bool,
+    #[serde(default)]
+    pub status_type: String,
+    #[serde(default)]
+    pub seed: u32,
+    #[serde(default)]
+    pub random_state: u32,
+    #[serde(default)]
+    pub setting_id: String,
+    #[serde(default)]
+    pub produce_id: String,
+    #[serde(default)]
+    pub idol_card_id: String,
+    #[serde(default)]
+    pub plan_type: String,
+    #[serde(default)]
+    pub step_type: String,
+    #[serde(default)]
+    pub current_turn: i32,
+    #[serde(default)]
+    pub limit_turn: i32,
+    #[serde(default)]
+    pub remain_turn: i32,
+    #[serde(default)]
+    pub score: i64,
+    #[serde(default)]
+    pub score_vocal: i64,
+    #[serde(default)]
+    pub score_dance: i64,
+    #[serde(default)]
+    pub score_visual: i64,
+    #[serde(default)]
+    pub clear_border: i64,
+    #[serde(default)]
+    pub limit_border: i64,
+    #[serde(default)]
+    pub stamina: i32,
+    #[serde(default)]
+    pub max_stamina: i32,
+    #[serde(default)]
+    pub block: i32,
+    #[serde(default)]
+    pub turn_card_play_count: i32,
+    #[serde(default)]
+    pub exam_card_play_count: i32,
+    #[serde(default)]
+    pub playable_value_add_count: i32,
+    #[serde(default)]
+    pub full_power_point: i32,
+    #[serde(default)]
+    pub stance_type: String,
+    #[serde(default)]
+    pub stance_step: i32,
+    #[serde(default)]
+    pub vocal_bonus_permil: i32,
+    #[serde(default)]
+    pub dance_bonus_permil: i32,
+    #[serde(default)]
+    pub visual_bonus_permil: i32,
+    #[serde(default)]
+    pub vocal_config_parameter: i32,
+    #[serde(default)]
+    pub dance_config_parameter: i32,
+    #[serde(default)]
+    pub visual_config_parameter: i32,
+    #[serde(default)]
+    pub turn_targets: Value,
+    #[serde(default)]
+    pub gimmicks: Value,
+    #[serde(default)]
     pub hand: Value,
+    #[serde(default)]
+    pub deck: Value,
+    #[serde(default)]
+    pub grave: Value,
+    #[serde(default)]
+    pub lost: Value,
+    #[serde(default)]
+    pub hold: Value,
+    #[serde(default)]
     pub drinks: Value,
+    #[serde(default)]
+    pub items: Value,
+    #[serde(default)]
+    pub support_cards: Value,
+    #[serde(default)]
+    pub status_effects: Value,
+    #[serde(default)]
+    pub status_values: Value,
+    #[serde(default)]
+    pub select_overlay: Value,
+    #[serde(default)]
+    pub error: String,
+}
+
+/// Summary of the stateful `ExamSession` (exposed to CLI, Lua, and GUI Live Exam inspector).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExamSessionSummary {
+    pub active: bool,
+    pub session_key: Option<String>,
+    pub mode: String,
+    pub step_count: usize,
+    pub last_turn: i32,
+    pub last_action: Value,
+    pub last_source: String,
+    pub expected_score: Option<f64>,
+    pub last_elapsed_ms: f64,
+    pub total_compute_ms: f64,
+    pub last_rollouts: usize,
+    pub seed_locked: bool,
+    pub last_meta: Value,
 }

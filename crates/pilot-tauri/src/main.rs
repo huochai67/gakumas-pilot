@@ -8,10 +8,12 @@ use std::time::Duration;
 
 use chrono::{Local, Timelike};
 use pilot_core::{
-    BepInExTcpBackend, ControlServer, HandoffMode, PilotConfig, PilotEngine,
+    BepInExTcpBackend, ControlServer, HandoffMode, LiveExamStepOptions, PilotConfig, PilotEngine,
 };
 use pilot_lua::{LuaRunOutput, LuaRunner, ScriptEntry, ScriptWatcher};
-use pilot_protocol::{ControlRequest, ControlResponse, GameSnapshot, RunStatusDto};
+use pilot_protocol::{
+    ControlRequest, ControlResponse, ExamSessionSummary, GameSnapshot, RunStatusDto,
+};
 use serde_json::{json, Value};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
@@ -189,6 +191,32 @@ async fn save_config(state: State<'_, AppState>, cfg: PilotConfig) -> Result<(),
     cfg.save(&state.config_path).map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+async fn get_exam_session(state: State<'_, AppState>) -> Result<ExamSessionSummary, String> {
+    Ok(state.engine.exam_session_info())
+}
+
+#[tauri::command]
+async fn solve_live_exam(
+    state: State<'_, AppState>,
+    mode: Option<String>,
+    budget_ms: Option<u64>,
+) -> Result<Value, String> {
+    let mut opts = LiveExamStepOptions::default();
+    if let Some(m) = mode {
+        opts.mode = m;
+    }
+    if let Some(b) = budget_ms {
+        opts.budget_ms = b;
+    }
+    let res = state
+        .engine
+        .solve_live_exam(opts)
+        .await
+        .map_err(|e| e.to_string())?;
+    serde_json::to_value(res).map_err(|e| e.to_string())
+}
+
 fn safe_script_join(base: &Path, rel: &str) -> Result<PathBuf, String> {
     let cleaned = rel.replace('\\', "/");
     if cleaned.starts_with('/') || cleaned.contains("..") {
@@ -260,6 +288,25 @@ fn build_control_handler(
                     Ok(list) => ControlResponse::ok(json!({ "scripts": list })),
                     Err(e) => ControlResponse::err(e.code(), e.to_string()),
                 },
+                ControlRequest::ExamSessionInfo => {
+                    let info = engine.exam_session_info();
+                    ControlResponse::ok(serde_json::to_value(info).unwrap_or(Value::Null))
+                }
+                ControlRequest::SolveLiveExam { mode, budget_ms } => {
+                    let mut opts = LiveExamStepOptions::default();
+                    if let Some(m) = mode {
+                        opts.mode = m;
+                    }
+                    if let Some(b) = budget_ms {
+                        opts.budget_ms = b;
+                    }
+                    match engine.solve_live_exam(opts).await {
+                        Ok(res) => {
+                            ControlResponse::ok(serde_json::to_value(res).unwrap_or(Value::Null))
+                        }
+                        Err(e) => ControlResponse::err(e.code(), e.to_string()),
+                    }
+                }
                 ControlRequest::ExportBundle { run_id, out_path } => {
                     let out_p = out_path.as_deref().map(Path::new);
                     match engine.export_bundle(run_id.as_deref(), out_p) {
@@ -465,6 +512,8 @@ fn main() {
             launch_game,
             get_config,
             save_config,
+            get_exam_session,
+            solve_live_exam,
         ])
         .run(tauri::generate_context!())
         .expect("error while running gakumas-pilot tauri app");

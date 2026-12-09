@@ -4,7 +4,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use pilot_protocol::{
-    BridgeEvent, BridgeEventKind, BridgeHello, ExecutionBoundary, GameSnapshot, RunStatusDto,
+    BridgeEvent, BridgeEventKind, BridgeHello, ExamSessionSummary, ExecutionBoundary, GameSnapshot,
+    RunStatusDto,
 };
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, Mutex, Notify, RwLock};
@@ -15,7 +16,7 @@ use crate::config::PilotConfig;
 use crate::error::{PilotError, PilotResult};
 use crate::guard::{ActionRequest, SafetyGuard};
 use crate::master::{MasterManager, MasterMeta};
-use crate::solver::{ExamSolveRequest, ExamSolveResult, SolverService};
+use crate::solver::{ExamSolveRequest, ExamSolveResult, LiveExamStepOptions, SolverService};
 use crate::state::StateStore;
 use crate::trace::TraceRecorder;
 
@@ -553,13 +554,157 @@ impl PilotEngine {
     }
 
     pub async fn solve_exam(&self, req: ExamSolveRequest) -> PilotResult<ExamSolveResult> {
+        self.ensure_master_loaded().await?;
+        self.solver.solve_exam(req).await
+    }
+
+    pub fn reset_exam_session(&self) {
+        self.solver.reset_exam_session();
+    }
+
+    pub fn exam_session_info(&self) -> ExamSessionSummary {
+        self.solver.exam_session_summary()
+    }
+
+    async fn ensure_master_loaded(&self) -> PilotResult<()> {
         if !self.master.is_loaded() && self.master.pack_path().exists() {
             let m = Arc::clone(&self.master);
             tokio::task::spawn_blocking(move || m.load_cached())
                 .await
                 .map_err(|e| PilotError::Master(e.to_string()))??;
         }
-        self.solver.solve_exam(req).await
+        Ok(())
+    }
+
+    /// Stateful exam step on a provided `exam_state` snapshot.
+    /// Uses `gakumas-engine::seedlock-fast` (Zero-NN) when `.gkmp` is available, and seamlessly
+    /// falls back to the game's native `exam_forecast` (or first legal card/end turn) if the
+    /// solver cannot handle an unsupported lesson/gimmick or master pack is missing.
+    pub async fn solve_exam_state(
+        &self,
+        exam_state: Value,
+        opts: LiveExamStepOptions,
+    ) -> PilotResult<ExamSolveResult> {
+        let turn = exam_state
+            .get("currentTurn")
+            .and_then(Value::as_i64)
+            .unwrap_or(0) as i32;
+
+        // If card selection overlay is active, try solver first; fallback picks first `min` indices.
+        let select_active = exam_state
+            .pointer("/selectOverlay/active")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        if self.ensure_master_loaded().await.is_ok() && self.master.is_loaded() {
+            match self.solver.step_live_exam(exam_state.clone(), opts.clone()).await {
+                Ok(res) => return Ok(res),
+                Err(e) => {
+                    warn!("seedlock solver fallback triggered on turn {turn}: {e}");
+                    let fallback = self.fallback_exam_decision(&exam_state, select_active, &e.to_string()).await;
+                    self.solver
+                        .record_fallback_decision(turn, fallback.action.clone(), &fallback.source, &e.to_string());
+                    return Ok(fallback);
+                }
+            }
+        }
+
+        let reason = "master.gkmp not loaded";
+        let fallback = self.fallback_exam_decision(&exam_state, select_active, reason).await;
+        self.solver
+            .record_fallback_decision(turn, fallback.action.clone(), &fallback.source, reason);
+        Ok(fallback)
+    }
+
+    /// Reads live `exam_state` from the connected bridge and computes the recommended action
+    /// without executing it (used by `gkpilot exam-solve` and the GUI Solve Preview button).
+    pub async fn solve_live_exam(&self, opts: LiveExamStepOptions) -> PilotResult<ExamSolveResult> {
+        let state = self
+            .call("exam_state", json!({}), 8000, false, "solver")
+            .await?;
+        if !state.get("active").and_then(Value::as_bool).unwrap_or(false) {
+            return Err(PilotError::Solver("no active exam screen".into()));
+        }
+        self.solve_exam_state(state, opts).await
+    }
+
+    async fn fallback_exam_decision(
+        &self,
+        exam_state: &Value,
+        select_active: bool,
+        reason: &str,
+    ) -> ExamSolveResult {
+        if select_active {
+            let min_k = exam_state
+                .pointer("/selectOverlay/min")
+                .and_then(Value::as_u64)
+                .unwrap_or(1) as usize;
+            let count = exam_state
+                .pointer("/selectOverlay/cards")
+                .and_then(Value::as_array)
+                .map(|a| a.len())
+                .unwrap_or(0);
+            let picks: Vec<usize> = (0..min_k.min(count)).collect();
+            return ExamSolveResult {
+                mode: "fallback".into(),
+                source: "select-fallback".into(),
+                action: json!(["select", picks]),
+                expected_score: None,
+                elapsed_ms: 0.0,
+                rollouts: 0,
+                seed_locked: false,
+                raw: json!({ "fallbackReason": reason }),
+            };
+        }
+
+        // Try game-native `exam_forecast` when connected.
+        if self.backend.is_connected() {
+            if let Ok(fc) = self.call("exam_forecast", json!({}), 5000, false, "solver_fallback").await {
+                if let Some(idx) = fc.get("recommendIndex").and_then(Value::as_i64) {
+                    if idx >= 0 {
+                        return ExamSolveResult {
+                            mode: "fallback".into(),
+                            source: "game-forecast".into(),
+                            action: json!(["play", idx]),
+                            expected_score: None,
+                            elapsed_ms: 0.0,
+                            rollouts: 0,
+                            seed_locked: false,
+                            raw: json!({ "fallbackReason": reason, "forecast": fc }),
+                        };
+                    }
+                }
+            }
+        }
+
+        // Last resort: first playable hand card, else end turn.
+        if let Some(hand) = exam_state.get("hand").and_then(Value::as_array) {
+            for (i, c) in hand.iter().enumerate() {
+                if c.get("playable").and_then(Value::as_bool) != Some(false) {
+                    return ExamSolveResult {
+                        mode: "fallback".into(),
+                        source: "first-playable".into(),
+                        action: json!(["play", i]),
+                        expected_score: None,
+                        elapsed_ms: 0.0,
+                        rollouts: 0,
+                        seed_locked: false,
+                        raw: json!({ "fallbackReason": reason }),
+                    };
+                }
+            }
+        }
+
+        ExamSolveResult {
+            mode: "fallback".into(),
+            source: "end-turn-fallback".into(),
+            action: json!(["end"]),
+            expected_score: None,
+            elapsed_ms: 0.0,
+            rollouts: 0,
+            seed_locked: false,
+            raw: json!({ "fallbackReason": reason }),
+        }
     }
 
     pub fn export_bundle(&self, run_id: Option<&str>, out_path: Option<&Path>) -> PilotResult<PathBuf> {

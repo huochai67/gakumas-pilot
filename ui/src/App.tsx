@@ -4,6 +4,7 @@ import {
   Activity,
   AlertTriangle,
   Code2,
+  Cpu,
   Database,
   Download,
   Play,
@@ -13,13 +14,23 @@ import {
   Save,
   Settings,
   ShieldCheck,
+  Sparkles,
   Square,
   Terminal,
 } from "lucide-react";
-import { api, BridgeEvent, LuaRunOutput, PilotConfig, RunStatusDto, ScriptEntry } from "./api";
+import {
+  api,
+  BridgeEvent,
+  ExamSessionSummary,
+  ExamSolveResult,
+  LuaRunOutput,
+  PilotConfig,
+  RunStatusDto,
+  ScriptEntry,
+} from "./api";
 import { LuaEditor } from "./components/LuaEditor";
 
-type Tab = "dashboard" | "lua" | "events" | "settings";
+type Tab = "dashboard" | "produce" | "lua" | "events" | "settings";
 
 export default function App() {
   const [tab, setTab] = useState<Tab>("dashboard");
@@ -37,6 +48,28 @@ export default function App() {
   const [callMethod, setCallMethod] = useState("state");
   const [callParams, setCallParams] = useState("{}");
   const [callResult, setCallResult] = useState<string>("");
+
+  // Produce & Live Exam inspector state
+  const [produceState, setProduceState] = useState<Record<string, any> | null>(null);
+  const [examState, setExamState] = useState<Record<string, any> | null>(null);
+  const [examSession, setExamSession] = useState<ExamSessionSummary | null>(null);
+  const [solvePreview, setSolvePreview] = useState<ExamSolveResult | null>(null);
+  const [solverBudgetMs, setSolverBudgetMs] = useState<number>(350);
+
+  const refreshProduceAndExam = async () => {
+    try {
+      const [sess, ps, ex] = await Promise.all([
+        api.getExamSession().catch(() => null),
+        status?.connected ? api.callBridge("produce_state", {}).catch(() => null) : Promise.resolve(null),
+        status?.connected ? api.callBridge("exam_state", {}).catch(() => null) : Promise.resolve(null),
+      ]);
+      if (sess) setExamSession(sess);
+      if (ps && typeof ps === "object") setProduceState(ps as Record<string, any>);
+      if (ex && typeof ex === "object") setExamState(ex as Record<string, any>);
+    } catch {
+      // ignore transient errors
+    }
+  };
 
   const notify = (msg: string) => {
     setToast(msg);
@@ -141,6 +174,14 @@ export default function App() {
   };
 
   const dailyScripts = scripts.filter((s) => s.category === "daily");
+  const produceScripts = scripts.filter((s) => s.category === "produce");
+
+  useEffect(() => {
+    if (tab !== "produce") return;
+    refreshProduceAndExam();
+    const t = setInterval(refreshProduceAndExam, 2500);
+    return () => clearInterval(t);
+  }, [tab, status?.connected]);
 
   return (
     <div className="flex h-screen flex-col bg-zinc-950 text-zinc-100">
@@ -245,6 +286,7 @@ export default function App() {
       <nav className="flex gap-1 border-b border-zinc-800 px-5 pt-2">
         {[
           { id: "dashboard", label: "仪表盘 & 日常", icon: ShieldCheck },
+          { id: "produce", label: "培育 & 考试 (Open-GNRPA)", icon: Sparkles },
           { id: "lua", label: "Lua 调试台", icon: Code2 },
           { id: "events", label: "实时事件流 & 原语", icon: Activity },
           { id: "settings", label: "设置 & 护栏", icon: Settings },
@@ -375,6 +417,267 @@ export default function App() {
                 </div>
               )}
             </section>
+          </div>
+        )}
+
+        {tab === "produce" && (
+          <div className="space-y-5">
+            {/* Control Strip */}
+            <section className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-zinc-900/50 p-4">
+              <div>
+                <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-300">
+                  0-LLM 培育自动化 & Open-GNRPA (全信息内存直连) 考试引擎
+                </h2>
+                <p className="mt-0.5 text-xs text-zinc-400">
+                  日程规划 / 事件 / 奖励 / 商店由 Lua 热重载策略驱动；考试直连 Rust gakumas-engine open-gnrpa
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <label className="flex items-center gap-1.5 text-xs text-zinc-400">
+                  求解预算(ms)
+                  <input
+                    type="number"
+                    min={50}
+                    max={2000}
+                    step={50}
+                    value={solverBudgetMs}
+                    onChange={(e) => setSolverBudgetMs(Number(e.target.value) || 350)}
+                    className="w-20 rounded border border-zinc-700 bg-zinc-950 px-2 py-1 font-mono text-xs text-zinc-200"
+                  />
+                </label>
+                <button
+                  disabled={busy}
+                  onClick={() => handleRunScript("produce/run_produce.lua")}
+                  className="inline-flex items-center gap-1.5 rounded-md bg-rose-600 px-3 py-1.5 text-xs font-medium hover:bg-rose-500 disabled:opacity-50"
+                >
+                  <Play className="h-3.5 w-3.5" /> 启动培育闭环
+                </button>
+                <button
+                  disabled={busy}
+                  onClick={() => handleRunScript("produce/exam_loop.lua")}
+                  className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-medium hover:bg-emerald-500 disabled:opacity-50"
+                >
+                  <Cpu className="h-3.5 w-3.5" /> 仅打当前考试
+                </button>
+                <button
+                  disabled={busy || !status?.connected}
+                  onClick={async () => {
+                    try {
+                      const res = await api.solveLiveExam("open-gnrpa", solverBudgetMs);
+                      setSolvePreview(res);
+                      await refreshProduceAndExam();
+                      notify(`求解建议: ${JSON.stringify(res.action)} (${res.elapsedMs.toFixed(1)}ms)`);
+                    } catch (e) {
+                      notify(`求解失败: ${e}`);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-zinc-700 px-3 py-1.5 text-xs hover:bg-zinc-800 disabled:opacity-50"
+                >
+                  <Sparkles className="h-3.5 w-3.5" /> 单步求解预览
+                </button>
+                <button
+                  onClick={refreshProduceAndExam}
+                  className="inline-flex items-center gap-1 rounded-md border border-zinc-700 px-2.5 py-1.5 text-xs hover:bg-zinc-800"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" /> 刷新
+                </button>
+              </div>
+            </section>
+
+            <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
+              {/* Produce Progress Card */}
+              <section className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4">
+                <div className="mb-3 flex items-center justify-between">
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+                    培育实况 (produce_state)
+                  </h3>
+                  <span
+                    className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                      produceState?.inProgress
+                        ? "bg-emerald-500/15 text-emerald-400"
+                        : "bg-zinc-800 text-zinc-400"
+                    }`}
+                  >
+                    {produceState?.inProgress ? "进行中" : "未在培育"}
+                  </span>
+                </div>
+                <dl className="space-y-1.5 text-xs">
+                  <Row k="剧本" v={produceState?.produceName || produceState?.produceId || "-"} />
+                  <Row k="偶像" v={produceState?.idolCardName || produceState?.characterName || "-"} />
+                  <Row
+                    k="进度"
+                    v={
+                      produceState?.inProgress
+                        ? `W${produceState.week || 0} D${produceState.day || 0} (Step ${produceState.stepNumber || 0})`
+                        : "-"
+                    }
+                  />
+                  <Row k="状态 / 步骤" v={`${produceState?.status || "-"} / ${produceState?.stepType || "-"}`} />
+                  <Row
+                    k="体力 / P点数"
+                    v={
+                      produceState?.inProgress
+                        ? `${produceState.stamina}/${produceState.maxStamina} | ${produceState.producePoint} PP`
+                        : "-"
+                    }
+                  />
+                  <Row
+                    k="Vo / Da / Vi"
+                    v={
+                      produceState?.inProgress
+                        ? `${produceState.vocal} / ${produceState.dance} / ${produceState.visual}`
+                        : "-"
+                    }
+                  />
+                </dl>
+                {Array.isArray(produceState?.selectableOptions) && produceState.selectableOptions.length > 0 && (
+                  <div className="mt-3">
+                    <div className="mb-1 text-[11px] text-zinc-500">今日可选日程：</div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {produceState.selectableOptions.map((opt: string, i: number) => (
+                        <span
+                          key={i}
+                          className="rounded border border-zinc-700 bg-zinc-950 px-2 py-0.5 font-mono text-[11px] text-zinc-300"
+                        >
+                          {opt}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
+                {produceScripts.length > 0 && (
+                  <div className="mt-4 border-t border-zinc-800 pt-3">
+                    <div className="mb-2 text-[11px] text-zinc-500">培育 Lua 模块（点击在调试台编辑）：</div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {produceScripts.map((sc) => (
+                        <button
+                          key={sc.relPath}
+                          onClick={() => {
+                            handleOpenScript(sc.relPath);
+                            setTab("lua");
+                          }}
+                          className="rounded border border-zinc-800 bg-zinc-950 px-2 py-1 font-mono text-[11px] text-zinc-300 hover:border-rose-500/50"
+                        >
+                          {sc.relPath}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </section>
+
+              {/* Live Exam & Seedlock Solver Panel */}
+              <section className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4">
+                <div className="mb-3 flex items-center justify-between">
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+                    实时考试 & Seedlock 求解器
+                  </h3>
+                  <div className="flex items-center gap-1.5">
+                    {examSession?.seedLocked && (
+                      <span className="rounded-full bg-indigo-500/20 px-2 py-0.5 text-[11px] font-medium text-indigo-300">
+                        Seed Locked
+                      </span>
+                    )}
+                    <span
+                      className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                        examState?.active
+                          ? "bg-rose-500/15 text-rose-300"
+                          : "bg-zinc-800 text-zinc-400"
+                      }`}
+                    >
+                      {examState?.active ? `Turn ${examState.currentTurn}/${examState.limitTurn}` : "未在考试"}
+                    </span>
+                  </div>
+                </div>
+
+                <dl className="space-y-1.5 text-xs">
+                  <Row
+                    k="当前分数 / 目标"
+                    v={
+                      examState?.active
+                        ? `${examState.score ?? 0} (Border: ${examState.clearBorder ?? 0})`
+                        : "-"
+                    }
+                  />
+                  <Row
+                    k="体力 / 元气 / 指针"
+                    v={
+                      examState?.active
+                        ? `HP ${examState.stamina}/${examState.maxStamina} | Block ${examState.block} | ${examState.stanceType || "None"}`
+                        : "-"
+                    }
+                  />
+                  <Row
+                    k="求解引擎 / 来源"
+                    v={examSession ? `${examSession.mode} (${examSession.lastSource || "-"})` : "-"}
+                  />
+                  <Row
+                    k="最近决策 / 预期分"
+                    v={
+                      examSession?.stepCount
+                        ? `${JSON.stringify(examSession.lastAction)} | exp=${
+                            examSession.expectedScore != null ? Math.round(examSession.expectedScore) : "-"
+                          }`
+                        : "-"
+                    }
+                  />
+                  <Row
+                    k="耗时 / Rollouts"
+                    v={
+                      examSession?.stepCount
+                        ? `${examSession.lastElapsedMs.toFixed(1)} ms (${examSession.lastRollouts} rollouts, 累计 ${examSession.totalComputeMs.toFixed(0)} ms)`
+                        : "-"
+                    }
+                  />
+                </dl>
+
+                {Array.isArray(examState?.hand) && examState.hand.length > 0 && (
+                  <div className="mt-3">
+                    <div className="mb-1 text-[11px] text-zinc-500">当前手牌（绿=可出，灰=不可出）：</div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {examState.hand.map((c: any, i: number) => (
+                        <span
+                          key={i}
+                          className={`rounded border px-2 py-0.5 text-[11px] ${
+                            c.playable === false
+                              ? "border-zinc-800 bg-zinc-950 text-zinc-500 line-through"
+                              : "border-emerald-500/40 bg-emerald-500/10 text-emerald-200"
+                          }`}
+                        >
+                          [{i}] {c.name || c.id}
+                          {c.upgradeCount > 0 ? "+" : ""}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {Array.isArray(examState?.drinks) && examState.drinks.length > 0 && (
+                  <div className="mt-2.5">
+                    <div className="mb-1 text-[11px] text-zinc-500">P 饮料：</div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {examState.drinks.map((d: any, i: number) => (
+                        <span
+                          key={i}
+                          className="rounded border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 text-[11px] text-sky-200"
+                        >
+                          [{i}] {d.name || d.id}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {solvePreview && (
+                  <div className="mt-3 rounded-lg border border-indigo-500/30 bg-zinc-950 p-2.5 text-xs">
+                    <div className="font-medium text-indigo-300">
+                      单步预览: {JSON.stringify(solvePreview.action)} ({solvePreview.source},{" "}
+                      {solvePreview.elapsedMs.toFixed(1)}ms)
+                    </div>
+                  </div>
+                )}
+              </section>
+            </div>
           </div>
         )}
 

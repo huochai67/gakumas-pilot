@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use chrono::{Local, Timelike};
 use mlua::{Lua, LuaSerdeExt, MultiValue, Result as LuaResult, Table, Value as LuaValue};
-use pilot_core::{ExamSolveRequest, PilotEngine, PilotError, PilotResult};
+use pilot_core::{ExamSolveRequest, LiveExamStepOptions, PilotEngine, PilotError, PilotResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tracing::{info, warn};
@@ -374,6 +374,22 @@ fn build_pilot_module(
             })?,
         )?;
     }
+    {
+        let eng = Arc::clone(&engine);
+        wait_tbl.set(
+            "exam_turn_ready",
+            lua.create_async_function(move |lua, timeout_ms: Option<u64>| {
+                let eng = Arc::clone(&eng);
+                async move {
+                    let st = eng
+                        .wait_event("exam_turn_ready", None, timeout_ms.unwrap_or(10_000))
+                        .await
+                        .map_err(mlua::Error::external)?;
+                    lua.to_value(&st)
+                }
+            })?,
+        )?;
+    }
     m.set("wait", wait_tbl)?;
 
     // pilot.nav
@@ -431,8 +447,16 @@ fn build_pilot_module(
         "find",
         "produce_state",
         "produce_schedule",
+        "produce_options",
+        "produce_event",
+        "produce_reward",
+        "produce_shop",
+        "produce_outing",
+        "produce_cards",
         "exam_state",
         "exam_hand",
+        "exam_forecast",
+        "exam_result",
     ] {
         let eng = Arc::clone(&engine);
         let mname = method.to_string();
@@ -489,6 +513,22 @@ fn build_pilot_module(
         "capsule_draw",
         "support_enter",
         "support_upgrade",
+        "produce_enter",
+        "produce_step_choose",
+        "produce_event_choose",
+        "produce_reward_action",
+        "produce_advance",
+        "produce_shop_buy",
+        "produce_shop_reroll",
+        "produce_shop_exit",
+        "produce_outing_choose",
+        "produce_customize_choose",
+        "produce_drink_max_discard",
+        "exam_start",
+        "exam_play",
+        "exam_drink",
+        "exam_end_turn",
+        "exam_select_cards",
     ] {
         let eng = Arc::clone(&engine);
         let mname = method.to_string();
@@ -513,7 +553,7 @@ fn build_pilot_module(
     }
     m.set("act", act_tbl)?;
 
-    // pilot.solver (direct gakumas-engine seedlock-fast / open-gnrpa)
+    // pilot.solver (direct gakumas-engine seedlock-fast / open-gnrpa + stateful ExamSession)
     let solver_tbl = lua.create_table()?;
     {
         let eng = Arc::clone(&engine);
@@ -527,6 +567,75 @@ fn build_pilot_module(
                     )
                     .map_err(mlua::Error::external)?;
                     let res = eng.solve_exam(req).await.map_err(mlua::Error::external)?;
+                    lua.to_value(&res)
+                }
+            })?,
+        )?;
+    }
+    {
+        let eng = Arc::clone(&engine);
+        solver_tbl.set(
+            "exam_session_reset",
+            lua.create_function(move |_, ()| {
+                eng.reset_exam_session();
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let eng = Arc::clone(&engine);
+        solver_tbl.set(
+            "exam_session_info",
+            lua.create_function(move |lua, ()| {
+                let info = eng.exam_session_info();
+                lua.to_value(&info)
+            })?,
+        )?;
+    }
+    {
+        let eng = Arc::clone(&engine);
+        solver_tbl.set(
+            "exam_session_step",
+            lua.create_async_function(
+                move |lua, (exam_val, opts_val): (LuaValue, Option<LuaValue>)| {
+                    let eng = Arc::clone(&eng);
+                    async move {
+                        let state = serde_json::to_value(&exam_val).unwrap_or(json!({}));
+                        let opts: LiveExamStepOptions = match opts_val {
+                            Some(v) => serde_json::from_value(
+                                serde_json::to_value(&v).unwrap_or(json!({})),
+                            )
+                            .unwrap_or_default(),
+                            None => LiveExamStepOptions::default(),
+                        };
+                        let res = eng
+                            .solve_exam_state(state, opts)
+                            .await
+                            .map_err(mlua::Error::external)?;
+                        lua.to_value(&res)
+                    }
+                },
+            )?,
+        )?;
+    }
+    {
+        let eng = Arc::clone(&engine);
+        solver_tbl.set(
+            "solve_live_exam",
+            lua.create_async_function(move |lua, opts_val: Option<LuaValue>| {
+                let eng = Arc::clone(&eng);
+                async move {
+                    let opts: LiveExamStepOptions = match opts_val {
+                        Some(v) => serde_json::from_value(
+                            serde_json::to_value(&v).unwrap_or(json!({})),
+                        )
+                        .unwrap_or_default(),
+                        None => LiveExamStepOptions::default(),
+                    };
+                    let res = eng
+                        .solve_live_exam(opts)
+                        .await
+                        .map_err(mlua::Error::external)?;
                     lua.to_value(&res)
                 }
             })?,
@@ -665,6 +774,76 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), "SAFETY_BLOCKED");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn lua_produce_planner_and_exam_solver_loop_work_against_mock() {
+        let tmp = std::env::temp_dir().join(format!("pilot_lua_produce_{}", std::process::id()));
+        let mut cfg = PilotConfig::default();
+        cfg.runs_dir = tmp.join("runs");
+        cfg.data_dir = tmp.join("data");
+        cfg.master_pack_path = tmp.join("data/missing.gkmp");
+
+        let mock = Arc::new(MockBackend::new());
+        mock.set_response(
+            "exam_forecast",
+            json!({ "active": true, "recommendIndex": 1, "recommendSource": "forecast" }),
+        )
+        .await;
+        let eng = PilotEngine::new(cfg, mock.clone(), HandoffMode::CliFailFast).unwrap();
+        let scripts_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("scripts");
+        let runner = LuaRunner::new(eng, scripts_dir);
+
+        let out = runner
+            .eval_snippet(
+                r#"
+                local config = require("produce.config")
+                local planner = require("produce.planner")
+                local cfg = config.resolve({ scenario = "hajime" }, nil)
+                local ps = {
+                    stamina = 22, maxStamina = 30, producePoint = 80,
+                    vocal = 300, dance = 200, visual = 250,
+                    vocalGrowthRatePermil = 200, danceGrowthRatePermil = 100, visualGrowthRatePermil = 0,
+                    pendingStepNumber = 3
+                }
+                local opts = {
+                    pendingStepNumber = 3,
+                    refreshAvailable = true,
+                    selectableStepTypes = { "OpenLessonVocalSp", "OpenLessonDanceNormal", "Refresh" },
+                    cells = {
+                        { index = 1, stepType = "OpenLessonVocalSp", kind = "lesson", parameterType = "Vocal", selectable = true },
+                        { index = 2, stepType = "OpenLessonDanceNormal", kind = "lesson", parameterType = "Dance", selectable = true },
+                    }
+                }
+                local chosen, reason = planner.choose_step(ps, opts, { days = {} }, cfg)
+
+                local ex = {
+                    active = true, currentTurn = 1, limitTurn = 8,
+                    hand = {
+                        { id = "c1", playable = true },
+                        { id = "c2", playable = true }
+                    },
+                    drinks = {}, deck = {}, grave = {}, hold = {}, lost = {},
+                    selectOverlay = { active = false, min = 0, max = 0, cards = {} }
+                }
+                local dec = pilot.solver.exam_session_step(ex, { mode = "seedlock-fast" })
+                return { chosen = chosen, reason = reason, action = dec.action, source = dec.source }
+                "#,
+                false,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(out.result["chosen"], "OpenLessonVocalSp");
+        assert_eq!(out.result["action"], json!(["play", 1]));
+        assert_eq!(out.result["source"], "game-forecast");
 
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -33,6 +33,13 @@ pub enum ControlRequest {
     StopCurrent,
     ResumeHandoff,
     ListScripts,
+    ExamSessionInfo,
+    SolveLiveExam {
+        #[serde(default)]
+        mode: Option<String>,
+        #[serde(default)]
+        budget_ms: Option<u64>,
+    },
     ExportBundle {
         run_id: Option<String>,
         out_path: Option<String>,

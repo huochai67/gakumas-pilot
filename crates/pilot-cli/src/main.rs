@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 use pilot_core::{
-    BepInExTcpBackend, ControlClient, HandoffMode, PilotConfig, PilotEngine, PilotError,
+    BepInExTcpBackend, ControlClient, HandoffMode, LiveExamStepOptions, PilotConfig, PilotEngine,
+    PilotError,
 };
 use pilot_lua::LuaRunner;
 use pilot_protocol::{ControlRequest, ControlResponse};
@@ -75,6 +76,19 @@ enum Commands {
     MasterSync {
         #[arg(long)]
         force: bool,
+    },
+    /// Read live produce progress snapshot.
+    ProduceState,
+    /// Read live exam snapshot (hand, playability, drinks, turn targets, buffs).
+    ExamState,
+    /// Inspect stateful seedlock ExamSession metrics.
+    ExamSession,
+    /// Run `gakumas-engine` (`open-gnrpa` / `seedlock-fast`) on the live exam without executing the move.
+    ExamSolve {
+        #[arg(long, default_value = "open-gnrpa")]
+        mode: String,
+        #[arg(long, default_value_t = 350)]
+        budget_ms: u64,
     },
     /// Export a self-contained JSON troubleshooting bundle for a run.
     ExportBundle {
@@ -211,6 +225,42 @@ async fn main() -> ExitCode {
                 Err(e) => print_err(&e),
             }
         }
+        Commands::ProduceState => {
+            if let Err(e) = engine.connect().await {
+                return print_err(&e);
+            }
+            match engine.call("produce_state", json!({}), 10_000, false, "cli").await {
+                Ok(v) => print_ok(v),
+                Err(e) => print_err(&e),
+            }
+        }
+        Commands::ExamState => {
+            if let Err(e) = engine.connect().await {
+                return print_err(&e);
+            }
+            match engine.call("exam_state", json!({}), 10_000, false, "cli").await {
+                Ok(v) => print_ok(v),
+                Err(e) => print_err(&e),
+            }
+        }
+        Commands::ExamSession => {
+            let info = engine.exam_session_info();
+            print_ok(serde_json::to_value(info).unwrap_or(Value::Null))
+        }
+        Commands::ExamSolve { mode, budget_ms } => {
+            if let Err(e) = engine.connect().await {
+                return print_err(&e);
+            }
+            let opts = LiveExamStepOptions {
+                mode,
+                budget_ms,
+                ..Default::default()
+            };
+            match engine.solve_live_exam(opts).await {
+                Ok(res) => print_ok(serde_json::to_value(res).unwrap_or(Value::Null)),
+                Err(e) => print_err(&e),
+            }
+        }
     }
 }
 
@@ -218,6 +268,21 @@ fn to_control_request(cmd: &Commands) -> Option<ControlRequest> {
     match cmd {
         Commands::Status => Some(ControlRequest::Status),
         Commands::State => Some(ControlRequest::GetState),
+        Commands::ProduceState => Some(ControlRequest::CallBridge {
+            method: "produce_state".into(),
+            params: json!({}),
+            confirm_danger: false,
+        }),
+        Commands::ExamState => Some(ControlRequest::CallBridge {
+            method: "exam_state".into(),
+            params: json!({}),
+            confirm_danger: false,
+        }),
+        Commands::ExamSession => Some(ControlRequest::ExamSessionInfo),
+        Commands::ExamSolve { mode, budget_ms } => Some(ControlRequest::SolveLiveExam {
+            mode: Some(mode.clone()),
+            budget_ms: Some(*budget_ms),
+        }),
         Commands::Call {
             method,
             params,

@@ -1,0 +1,910 @@
+using System;
+using System.Collections.Generic;
+using System.Reflection;
+using Campus.Common.Proto.Client.Enums;
+using Campus.InGame.Card;
+using Campus.InGame.Drink;
+using Campus.InGame.Exam;
+using UnityEngine;
+
+namespace GakumasPilotBridge
+{
+    internal static class ExamBridge
+    {
+        private const int MaxHandViews = 32;
+
+        // ---- Exam turn-ready signature for MainThreadPump push events -------
+
+        internal static bool TryReadTurnReadyEvent(out string signature, out object payload)
+        {
+            signature = "";
+            payload = null;
+            try
+            {
+                var presenters = UnityEngine.Object.FindObjectsOfType<ExamScreenPresenter>();
+                if (presenters == null || presenters.Length == 0) return false;
+                var p = presenters[0];
+                var model = p.Model;
+                var seq = p.Sequence;
+                var store = p.DataStore;
+                if (model == null || store == null) return false;
+
+                bool busy = false;
+                try { busy = model.IsBusy; } catch { }
+                bool cmdPlaying = false;
+                try { cmdPlaying = seq != null && seq.IsCommandPlaying; } catch { }
+                bool inProgress = true;
+                try { inProgress = seq == null || seq.IsInProgress; } catch { }
+
+                var sel = FindActiveCardSelector();
+                bool selectActive = sel != null;
+
+                // Only fire turn-ready when exam is waiting for player input (not animating) OR select modal is up.
+                if (!selectActive && (busy || cmdPlaying || !inProgress)) return false;
+
+                var param = store.ExamParameter;
+                int turn = param != null ? param.CurrentTurn : 0;
+                int playCount = param != null ? param.TurnCardPlayCount : 0;
+                int examPlayCount = param != null ? param.ExamCardPlayCount : 0;
+                int score = param != null ? param.JudgeParameter : 0;
+                int handCount = CountList(store.HandList, 20);
+                int drinkCount = param?.DrinkList != null ? CountList(param.DrinkList, 10) : 0;
+                bool showEnd = false;
+                try { showEnd = model.IsShowTurnEndButton; } catch { }
+
+                signature = $"{turn}:{playCount}:{examPlayCount}:{handCount}:{drinkCount}:{(selectActive ? 1 : 0)}:{(showEnd ? 1 : 0)}:{score}";
+                payload = new
+                {
+                    turn,
+                    limitTurn = param != null ? param.LimitTurn : 0,
+                    playCount,
+                    examPlayCount,
+                    handCount,
+                    drinkCount,
+                    score,
+                    selectActive,
+                    isShowTurnEndButton = showEnd
+                };
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        // ---- Readers --------------------------------------------------------
+
+        internal static object ReadExamState()
+        {
+            var hand = new List<Dictionary<string, object>>();
+            var deck = new List<Dictionary<string, object>>();
+            var grave = new List<Dictionary<string, object>>();
+            var lost = new List<Dictionary<string, object>>();
+            var hold = new List<Dictionary<string, object>>();
+            var drinks = new List<object>();
+            var items = new List<object>();
+            var supportCards = new List<object>();
+            var statusEffects = new List<object>();
+            var turnTargets = new List<object>();
+            var gimmicks = new List<object>();
+            var triggeredEnchants = new List<string>();
+            var statusValues = new Dictionary<string, object>();
+
+            try
+            {
+                var presenters = UnityEngine.Object.FindObjectsOfType<ExamScreenPresenter>();
+                if (presenters == null || presenters.Length == 0)
+                    return new { active = false, error = "no exam screen active" };
+
+                var p = presenters[0];
+                var model = p.Model;
+                var store = p.DataStore;
+                var seq = p.Sequence;
+
+                bool isBusy = false, isInitialized = false, isShowTurnEndButton = false;
+                string statusType = "";
+                if (model != null)
+                {
+                    try { isBusy = model.IsBusy; } catch { }
+                    try { isInitialized = model.IsInitialized; } catch { }
+                    try { isShowTurnEndButton = model.IsShowTurnEndButton; } catch { }
+                    try { statusType = model.StatusType.ToString(); } catch { }
+                }
+
+                bool isInProgress = false, isCommandPlaying = false;
+                if (seq != null)
+                {
+                    try { isInProgress = seq.IsInProgress; } catch { }
+                    try { isCommandPlaying = seq.IsCommandPlaying; } catch { }
+                }
+
+                uint seed = 0, randomState = 0;
+                string settingId = "", produceId = "", idolCardId = "", planType = "", stepType = "";
+                int currentTurn = 0, limitTurn = 0, remainTurn = 0;
+                long score = 0, scoreVocal = 0, scoreDance = 0, scoreVisual = 0, clearBorder = 0, limitBorder = 0;
+                int stamina = 0, maxStamina = 0, block = 0, turnCardPlayCount = 0, examCardPlayCount = 0;
+                bool isTurnCardPlayEnd = false;
+                int playableValueAddCount = 0, fullPowerPoint = 0;
+                string stanceType = "";
+                int stanceStep = 0;
+                int voBonus = 0, daBonus = 0, viBonus = 0;
+                int voCfg = 0, daCfg = 0, viCfg = 0;
+
+                if (store != null)
+                {
+                    var param = store.ExamParameter;
+                    if (param != null)
+                    {
+                        try { seed = (uint)param.Seed; } catch { }
+                        try { randomState = (uint)param.RandomState; } catch { }
+                        try { settingId = param.SettingId ?? ""; } catch { }
+                        try { produceId = param.ProduceId ?? ""; } catch { }
+                        try { idolCardId = param.IdolCardId ?? ""; } catch { }
+                        try { planType = param.PlanType.ToString(); } catch { }
+                        try { stepType = param.StepType.ToString(); } catch { }
+                        try { currentTurn = param.CurrentTurn; } catch { }
+                        try { limitTurn = param.LimitTurn; } catch { }
+                        try { remainTurn = param.RemainTurn; } catch { }
+                        try { score = param.JudgeParameter; } catch { }
+                        try { scoreVocal = param.JudgeParameterVocal; } catch { }
+                        try { scoreDance = param.JudgeParameterDance; } catch { }
+                        try { scoreVisual = param.JudgeParameterVisual; } catch { }
+                        try { clearBorder = param.ClearBorder; } catch { }
+                        try { limitBorder = param.LimitBorder; } catch { }
+                        try { stamina = param.Stamina; } catch { }
+                        try { maxStamina = param.MaxStamina; } catch { }
+                        try { block = param.Block; } catch { }
+                        try { turnCardPlayCount = param.TurnCardPlayCount; } catch { }
+                        try { examCardPlayCount = param.ExamCardPlayCount; } catch { }
+                        try { isTurnCardPlayEnd = param.IsTurnCardPlayEnd; } catch { }
+                        try { voBonus = param.VocalBonusPermil; } catch { }
+                        try { daBonus = param.DanceBonusPermil; } catch { }
+                        try { viBonus = param.VisualBonusPermil; } catch { }
+                        try { voCfg = param.VocalConfigParameter; } catch { }
+                        try { daCfg = param.DanceConfigParameter; } catch { }
+                        try { viCfg = param.VisualConfigParameter; } catch { }
+
+                        ReadTurnTargets(param, voBonus, daBonus, viBonus, turnTargets);
+                        ReadItems(param, items);
+                        ReadSupportCards(param, supportCards);
+                        ReadStatusEffects(param, statusEffects, statusValues,
+                            ref playableValueAddCount, ref fullPowerPoint, ref stanceType, ref stanceStep);
+                        FillStringList(param.TriggeredEnchantLogList, triggeredEnchants, 200);
+                    }
+
+                    ReadGimmicks(store.Gimmick, limitTurn, gimmicks);
+
+                    FillCards(store.HandList, hand, 20);
+                    FillCards(store.DeckList, deck, 80);
+                    FillCards(store.GraveList, grave, 80);
+                    FillCards(store.LostList, lost, 80);
+                    FillCards(store.HoldList, hold, 20);
+                    FillHandPlayability(hand);
+                }
+
+                ReadDrinks(p, drinks);
+                var selectOverlay = ReadCardSelectorOverlay();
+
+                return new
+                {
+                    active = true,
+                    isInProgress,
+                    isCommandPlaying,
+                    isBusy,
+                    isInitialized,
+                    isShowTurnEndButton,
+                    isTurnCardPlayEnd,
+                    statusType,
+                    seed,
+                    randomState,
+                    settingId,
+                    produceId,
+                    idolCardId,
+                    planType,
+                    stepType,
+                    currentTurn,
+                    limitTurn,
+                    remainTurn,
+                    score,
+                    scoreVocal,
+                    scoreDance,
+                    scoreVisual,
+                    clearBorder,
+                    limitBorder,
+                    stamina,
+                    maxStamina,
+                    block,
+                    turnCardPlayCount,
+                    examCardPlayCount,
+                    playableValueAddCount,
+                    fullPowerPoint,
+                    stanceType,
+                    stanceStep,
+                    vocalBonusPermil = voBonus,
+                    danceBonusPermil = daBonus,
+                    visualBonusPermil = viBonus,
+                    vocalConfigParameter = voCfg,
+                    danceConfigParameter = daCfg,
+                    visualConfigParameter = viCfg,
+                    turnTargets,
+                    gimmicks,
+                    hand,
+                    deck,
+                    grave,
+                    lost,
+                    hold,
+                    drinks,
+                    items,
+                    supportCards,
+                    statusEffects,
+                    statusValues,
+                    triggeredEnchants,
+                    selectOverlay,
+                    error = ""
+                };
+            }
+            catch (Exception e)
+            {
+                return new { active = false, error = "exam_state failed: " + e.Message };
+            }
+        }
+
+        internal static object ReadExamHand()
+        {
+            var hand = new List<Dictionary<string, object>>();
+            var drinks = new List<object>();
+            try
+            {
+                var presenters = UnityEngine.Object.FindObjectsOfType<ExamScreenPresenter>();
+                if (presenters == null || presenters.Length == 0)
+                    return new { active = false, hand, drinks, error = "no exam screen active" };
+                var p = presenters[0];
+                var store = p.DataStore;
+                if (store != null) FillCards(store.HandList, hand, 20);
+                FillHandPlayability(hand);
+                ReadDrinks(p, drinks);
+                var param = store?.ExamParameter;
+                return new
+                {
+                    active = true,
+                    currentTurn = param != null ? param.CurrentTurn : 0,
+                    limitTurn = param != null ? param.LimitTurn : 0,
+                    stamina = param != null ? param.Stamina : 0,
+                    block = param != null ? param.Block : 0,
+                    score = param != null ? param.JudgeParameter : 0,
+                    isBusy = p.Model != null && p.Model.IsBusy,
+                    isShowTurnEndButton = p.Model != null && p.Model.IsShowTurnEndButton,
+                    hand,
+                    drinks,
+                    selectOverlay = ReadCardSelectorOverlay(),
+                    error = ""
+                };
+            }
+            catch (Exception e)
+            {
+                return new { active = false, hand, drinks, error = "exam_hand failed: " + e.Message };
+            }
+        }
+
+        internal static object ReadExamForecast()
+        {
+            var cards = new List<object>();
+            try
+            {
+                var presenters = UnityEngine.Object.FindObjectsOfType<ExamScreenPresenter>();
+                if (presenters == null || presenters.Length == 0)
+                    return new { active = false, recommendIndex = -1, recommendSource = "none", cards, error = "no exam screen active" };
+
+                var p = presenters[0];
+                var store = p.DataStore;
+                var hand = new List<Dictionary<string, object>>();
+                if (store != null) FillCards(store.HandList, hand, 20);
+                FillHandPlayability(hand);
+
+                int best = -1, bestScore = int.MinValue, bestParam = int.MinValue;
+                for (int i = 0; i < hand.Count; i++)
+                {
+                    ExamCardData card = null;
+                    try { card = store.HandList[i]; } catch { }
+                    bool playable = !(hand[i].TryGetValue("playable", out var pv) && pv is bool pb && !pb);
+                    object forecast = null;
+                    string ferr = "";
+                    try
+                    {
+                        var aff = card != null ? p.GetCardForecast(card, i) : null;
+                        if (aff != null)
+                        {
+                            int evalScore = aff.EvaluateScore;
+                            int paramDelta = aff.Parameter;
+                            forecast = new
+                            {
+                                parameter = paramDelta,
+                                stamina = aff.Stamina,
+                                block = aff.Block,
+                                evaluateScore = evalScore,
+                                fullPowerPoint = aff.FullPowerPoint,
+                                isTurnEnd = aff.IsTurnEnd
+                            };
+                            if (playable && (evalScore > bestScore || (evalScore == bestScore && paramDelta > bestParam)))
+                            {
+                                best = i;
+                                bestScore = evalScore;
+                                bestParam = paramDelta;
+                            }
+                        }
+                    }
+                    catch (Exception fe) { ferr = fe.Message; }
+                    cards.Add(new { index = i, card = hand[i], playable, forecast, error = ferr });
+                }
+
+                return new
+                {
+                    active = true,
+                    handCount = hand.Count,
+                    recommendIndex = best,
+                    recommendSource = best >= 0 ? "forecast" : "none",
+                    cards,
+                    error = ""
+                };
+            }
+            catch (Exception e)
+            {
+                return new { active = false, recommendIndex = -1, recommendSource = "none", cards, error = "exam_forecast failed: " + e.Message };
+            }
+        }
+
+        internal static object ReadExamResult()
+        {
+            try
+            {
+                var ps = UnityEngine.Object.FindObjectsOfType<AuditionBattleResultScreenPresenter>();
+                if (ps == null || ps.Length == 0)
+                    return new { active = false, error = "no audition result screen active" };
+                var model = ps[0]._model;
+                if (model == null)
+                    return new { active = false, error = "no audition result model" };
+                return new
+                {
+                    active = true,
+                    isComplete = model.IsComplete,
+                    isWin = model.IsWin,
+                    score = model.Score,
+                    scoreVocal = model.ScoreVocal,
+                    scoreDance = model.ScoreDance,
+                    scoreVisual = model.ScoreVisual,
+                    rankingBorder = model.RankingBorder,
+                    error = ""
+                };
+            }
+            catch (Exception e)
+            {
+                return new { active = false, error = "exam_result failed: " + e.Message };
+            }
+        }
+
+        // ---- Actions --------------------------------------------------------
+
+        internal static string ExamStart()
+        {
+            try
+            {
+                var ps = UnityEngine.Object.FindObjectsOfType<ExamScreenPresenter>();
+                if (ps == null || ps.Length == 0) return "EXAM_NOT_ACTIVE";
+                ps[0].OnSkipExamTransition();
+                return "exam transition skipped";
+            }
+            catch (Exception e) { return "exam_start failed: " + e.Message; }
+        }
+
+        internal static string ExamPlay(int index)
+        {
+            try
+            {
+                var ps = UnityEngine.Object.FindObjectsOfType<ExamScreenPresenter>();
+                if (ps == null || ps.Length == 0) return "EXAM_NOT_ACTIVE";
+                var p = ps[0];
+                if (p.Model != null && p.Model.IsBusy) return "BUSY: exam is resolving an action";
+
+                var store = p.DataStore;
+                int handCount = store != null ? CountList(store.HandList, 20) : 0;
+                if (index < 0)
+                {
+                    // Auto-pick best playable card via native forecast.
+                    var hand = new List<Dictionary<string, object>>();
+                    if (store != null) FillCards(store.HandList, hand, 20);
+                    FillHandPlayability(hand);
+                    int best = -1, bestScore = int.MinValue;
+                    for (int i = 0; i < hand.Count; i++)
+                    {
+                        if (hand[i].TryGetValue("playable", out var pv) && pv is bool pb && !pb) continue;
+                        try
+                        {
+                            var aff = p.GetCardForecast(store.HandList[i], i);
+                            int sc = aff != null ? aff.EvaluateScore : 0;
+                            if (best < 0 || sc > bestScore) { best = i; bestScore = sc; }
+                        }
+                        catch { if (best < 0) best = i; }
+                    }
+                    if (best < 0) return "NO_PLAYABLE_CARD";
+                    index = best;
+                }
+
+                if (handCount > 0 && index >= handCount)
+                    return $"bad hand index {index} (hand={handCount})";
+
+                p.UseHandCardAsync(index, PresenterUtil.GetCt(p));
+                return $"play requested for hand index {index} (hand={handCount})";
+            }
+            catch (Exception e) { return "exam_play failed: " + e.Message; }
+        }
+
+        internal static string ExamDrink(int index)
+        {
+            try
+            {
+                var ps = UnityEngine.Object.FindObjectsOfType<ExamScreenPresenter>();
+                if (ps == null || ps.Length == 0) return "EXAM_NOT_ACTIVE";
+                var p = ps[0];
+                if (p.Model != null && p.Model.IsBusy) return "BUSY: exam is resolving an action";
+
+                var footer = p._examFooter ?? UnityEngine.Object.FindObjectOfType<ExamFooterPresenter>();
+                if (footer == null) return "no ExamFooterPresenter found";
+                if (index < 0) return "bad drink index " + index;
+
+                footer.UseDrinkAsync(index, PresenterUtil.GetCt(footer));
+                return $"drink requested for slot {index}";
+            }
+            catch (Exception e) { return "exam_drink failed: " + e.Message; }
+        }
+
+        internal static string ExamEndTurn()
+        {
+            try
+            {
+                var ps = UnityEngine.Object.FindObjectsOfType<ExamScreenPresenter>();
+                if (ps == null || ps.Length == 0) return "TURN_END_NOT_AVAILABLE: no exam screen";
+                var p = ps[0];
+                var model = p.Model;
+                if (model == null || !model.IsShowTurnEndButton)
+                    return "TURN_END_NOT_AVAILABLE: IsShowTurnEndButton=false";
+
+                p.EndTurnRequestAsync(PresenterUtil.GetCt(p));
+                return "ended turn via EndTurnRequestAsync";
+            }
+            catch (Exception e) { return "exam_end_turn failed: " + e.Message; }
+        }
+
+        internal static string ExamSelectCards(List<int> indices)
+        {
+            try
+            {
+                var sel = FindActiveCardSelector();
+                if (sel == null) return "NO_CARD_SELECTOR_ACTIVE";
+
+                var cardList = PresenterUtil.Member(sel, "_cardList");
+                var cells = sel.GetComponentsInChildren<Component>();
+                // Try invoking CardSelect for each requested candidate index via the card list items.
+                var itemList = PresenterUtil.Member(cardList, "ItemModels")
+                    ?? PresenterUtil.Member(cardList, "_itemModels")
+                    ?? PresenterUtil.Member(cardList, "_items")
+                    ?? cardList;
+
+                int selected = 0;
+                if (indices != null)
+                {
+                    foreach (var idx in indices)
+                    {
+                        var target = ProduceBridge.ListItem(itemList, idx);
+                        if (target != null && PresenterUtil.TryInvoke(sel, "CardSelect", out _, target))
+                        {
+                            selected++;
+                        }
+                    }
+                }
+
+                // Confirm selection
+                if (PresenterUtil.TryInvoke(sel, "OnClickedExecuteButton", out _))
+                    return $"card select confirmed (selected={selected})";
+                if (PresenterUtil.TryInvoke(sel, "DecideRequestAsync", out _, PresenterUtil.GetCt(sel)))
+                    return $"card select DecideRequestAsync sent (selected={selected})";
+                return $"card select partial (selected={selected}, confirm button not found)";
+            }
+            catch (Exception e) { return "exam_select_cards failed: " + e.Message; }
+        }
+
+        // ---- Internal Helpers -----------------------------------------------
+
+        private static ProduceCardSelectorOverlayPresenter FindActiveCardSelector()
+        {
+            var overlays = UnityEngine.Object.FindObjectsOfType<ProduceCardSelectorOverlayPresenter>();
+            if (overlays == null) return null;
+            foreach (var ov in overlays)
+            {
+                if (ov != null && ov.gameObject != null && ov.gameObject.activeInHierarchy)
+                    return ov;
+            }
+            return null;
+        }
+
+        private static object ReadCardSelectorOverlay()
+        {
+            var cards = new List<object>();
+            var ov = FindActiveCardSelector();
+            if (ov == null) return new { active = false, min = 0, max = 0, description = "", cards };
+
+            int min = 0, max = 0;
+            string desc = "";
+            try { min = ov._selectCountMin; } catch { }
+            try { max = ov._selectCountMax; } catch { }
+            try { desc = ov._descriptionText ?? ""; } catch { }
+
+            try
+            {
+                var cl = PresenterUtil.Member(ov, "_cardList");
+                var models = PresenterUtil.Member(cl, "ItemModels") ?? PresenterUtil.Member(cl, "_itemModels");
+                int n = ProduceBridge.ArrayLength(models);
+                for (int i = 0; i < n && i < 40; i++)
+                {
+                    var m = ProduceBridge.ListItem(models, i);
+                    if (m == null) continue;
+                    var cardObj = PresenterUtil.Member(m, "Card") ?? PresenterUtil.Member(m, "ExamCardData") ?? m;
+                    if (cardObj is ExamCardData ec)
+                    {
+                        cards.Add(MapCard(ec));
+                    }
+                    else
+                    {
+                        string id = PresenterUtil.Member(cardObj, "Id") as string ?? "";
+                        string name = PresenterUtil.Member(cardObj, "Name") as string ?? "";
+                        int up = PresenterUtil.Member(cardObj, "UpgradeCount") is int u ? u : 0;
+                        cards.Add(new { id, name, upgradeCount = up });
+                    }
+                }
+            }
+            catch { }
+
+            return new { active = true, min, max, description = desc, cards };
+        }
+
+        private static Dictionary<string, object> MapCard(ExamCardData c)
+        {
+            var d = new Dictionary<string, object>
+            {
+                ["id"] = c.Id ?? "",
+                ["guid"] = c.Guid ?? "",
+                ["name"] = c.Name ?? "",
+                ["rarity"] = c.Rarity.ToString(),
+                ["upgradeCount"] = c.UpgradeCount,
+                ["customizeCount"] = c.CustomizeCount,
+                ["evaluation"] = c.Evaluation,
+                ["staminaCost"] = c.StaminaCostRaw,
+                ["category"] = c.Category.ToString(),
+                ["planType"] = c.PlanType.ToString(),
+                ["fixedDeckOrder"] = c.FixedDeckOrder,
+                ["playable"] = null
+            };
+            var grows = new List<string>();
+            try
+            {
+                var src = c.CustomizeGrowEffectList;
+                if (src != null)
+                {
+                    var col = src.Cast<Il2CppSystem.Collections.Generic.IReadOnlyCollection<IProduceCardGrowEffectData>>();
+                    for (int i = 0; i < col.Count; i++)
+                    {
+                        var g = src[i];
+                        if (g != null && !string.IsNullOrEmpty(g.Id)) grows.Add(g.Id);
+                    }
+                }
+            }
+            catch { }
+            d["customizeGrowEffectIds"] = grows;
+            return d;
+        }
+
+        private static void FillCards(
+            Il2CppSystem.Collections.Generic.IReadOnlyList<ExamCardData> src,
+            List<Dictionary<string, object>> dst,
+            int max)
+        {
+            if (src == null) return;
+            for (int i = 0; i < max; i++)
+            {
+                ExamCardData c = null;
+                try { c = src[i]; } catch { break; }
+                if (c == null) break;
+                try { dst.Add(MapCard(c)); } catch { }
+            }
+        }
+
+        private static int CountList<T>(Il2CppSystem.Collections.Generic.IReadOnlyList<T> src, int max) where T : class
+        {
+            if (src == null) return 0;
+            int n = 0;
+            for (int i = 0; i < max; i++)
+            {
+                try { if (src[i] == null) break; n++; } catch { break; }
+            }
+            return n;
+        }
+
+        private static void FillHandPlayability(List<Dictionary<string, object>> hand)
+        {
+            if (hand == null || hand.Count == 0) return;
+            try
+            {
+                var handViews = UnityEngine.Object.FindObjectsOfType<HandView>();
+                if (handViews == null) return;
+                foreach (var hv in handViews)
+                {
+                    if (hv == null || hv.gameObject == null || !hv.gameObject.activeInHierarchy) continue;
+                    var src = hv._cardList;
+                    if (src == null || src.Count > MaxHandViews || hand.Count > src.Count) continue;
+
+                    bool aligned = true;
+                    var views = new List<ExamCardButtonImage>(hand.Count);
+                    for (int k = 0; k < src.Count; k++)
+                    {
+                        var card = src[k];
+                        bool bound = card != null && card._hasValidCard && card.gameObject.activeInHierarchy
+                            && card.CanvasGroup != null && card.CanvasGroup.alpha >= 0.99f;
+                        if (k < hand.Count)
+                        {
+                            if (!bound) { aligned = false; break; }
+                            views.Add(card);
+                        }
+                        else if (bound) { aligned = false; break; }
+                    }
+                    if (!aligned) continue;
+
+                    for (int i = 0; i < views.Count; i++)
+                    {
+                        try
+                        {
+                            var mask = views[i]?.CardImageButton?.ProduceCardImage?._costDisableMask;
+                            if (mask != null && mask.gameObject != null)
+                                hand[i]["playable"] = !mask.gameObject.activeSelf;
+                        }
+                        catch { }
+                    }
+                    return;
+                }
+            }
+            catch { }
+        }
+
+        private static void ReadDrinks(ExamScreenPresenter p, List<object> dst)
+        {
+            try
+            {
+                var footer = p._examFooter ?? UnityEngine.Object.FindObjectOfType<ExamFooterPresenter>();
+                var list = p.DataStore?.ExamParameter?.DrinkList;
+                if (list == null) return;
+                for (int i = 0; i < 10; i++)
+                {
+                    ProduceDrinkData d = null;
+                    try { d = list[i]; } catch { break; }
+                    if (d == null) break;
+                    bool canUse = true;
+                    if (footer != null)
+                    {
+                        try
+                        {
+                            var idrink = d.TryCast<IProduceDrinkData>();
+                            if (idrink != null) canUse = footer.CanUseDrink(idrink);
+                        }
+                        catch { }
+                    }
+                    dst.Add(new
+                    {
+                        index = i,
+                        id = d.Id ?? "",
+                        name = d.Name ?? "",
+                        rarity = d.Rarity.ToString(),
+                        canUse
+                    });
+                }
+            }
+            catch { }
+        }
+
+        private static void ReadTurnTargets(ExamParameterModel param, int vo, int da, int vi, List<object> dst)
+        {
+            var list = param.TurnTargetStatusParameterTypeList;
+            if (list == null) return;
+            for (int i = 0; i < 64; i++)
+            {
+                ProduceParameterType t;
+                try { t = list[i]; } catch { break; }
+                string name = t == ProduceParameterType.Vocal ? "vocal"
+                    : t == ProduceParameterType.Dance ? "dance"
+                    : t == ProduceParameterType.Visual ? "visual" : "unknown";
+                int permil = name == "vocal" ? vo : name == "dance" ? da : name == "visual" ? vi : 0;
+                dst.Add(new { turn = i + 1, type = name, permil });
+            }
+        }
+
+        private static void ReadGimmicks(ExamGimmickModel gm, int limitTurn, List<object> dst)
+        {
+            if (gm == null || gm.ScheduleGimmickList == null) return;
+            var sched = gm.ScheduleGimmickList;
+            int maxTurn = (limitTurn > 0 ? limitTurn : 12) + 8;
+            for (int turn = 1; turn <= maxTurn; turn++)
+            {
+                IProduceExamGimmickEffectGroup grp = null;
+                try { if (!sched.TryGetValue(turn, out grp) || grp == null) continue; } catch { continue; }
+                dst.Add(new
+                {
+                    turn,
+                    id = grp.Id ?? "",
+                    startTurn = grp.StartTurn,
+                    remainingTurn = grp.RemainingTurn,
+                    isPositive = grp.IsPositive,
+                    text = ProduceBridge.DescribeSegments(grp.DescriptionList)
+                });
+            }
+        }
+
+        private static void ReadItems(ExamParameterModel param, List<object> dst)
+        {
+            var src = param.ItemList;
+            if (src == null) return;
+            for (int i = 0; i < 40; i++)
+            {
+                Campus.InGame.Item.ProduceItemData it = null;
+                try { it = src[i]; } catch { break; }
+                if (it == null) break;
+                var effIds = new List<string>();
+                try
+                {
+                    var el = it.ExamStatusEffectList;
+                    for (int k = 0; el != null && k < 20; k++)
+                    {
+                        try
+                        {
+                            var se = el[k].Item3;
+                            if (se != null && !string.IsNullOrEmpty(se.Id)) effIds.Add(se.Id);
+                        }
+                        catch { break; }
+                    }
+                }
+                catch { }
+                dst.Add(new
+                {
+                    id = it.Id ?? "",
+                    name = it.Name ?? "",
+                    fireCount = it.FireCount,
+                    fireLimit = it.FireLimit,
+                    enchantIds = effIds
+                });
+            }
+        }
+
+        private static void ReadSupportCards(ExamParameterModel param, List<object> dst)
+        {
+            var src = param.SupportCardList;
+            if (src == null) return;
+            for (int i = 0; i < 20; i++)
+            {
+                object sc = null;
+                try { sc = ProduceBridge.ListItem(src, i); } catch { break; }
+                if (sc == null) break;
+                string id = PresenterUtil.Member(sc, "SupportCardId") as string
+                    ?? PresenterUtil.Member(sc, "Id") as string ?? "";
+                int permil = PresenterUtil.Member(sc, "ProduceCardUpgradePermil") is int pm ? pm : 0;
+                if (!string.IsNullOrEmpty(id))
+                    dst.Add(new { supportCardId = id, permil });
+            }
+        }
+
+        private static void ReadStatusEffects(
+            ExamParameterModel param,
+            List<object> dst,
+            Dictionary<string, object> agg,
+            ref int playableValueAddCount,
+            ref int fullPowerPoint,
+            ref string stanceType,
+            ref int stanceStep)
+        {
+            var col = param.StatusEffectCollection;
+            if (col == null) return;
+
+            try { agg["lessonBuff"] = col.GetLessonBuff(true); } catch { }
+            try { agg["review"] = col.GetReview(true); } catch { }
+            try { agg["aggressive"] = col.GetAggressive(true); } catch { }
+            try { agg["enthusiastic"] = col.GetEnthusiasticBuff(true); } catch { }
+            try { agg["parameterBuffTurn"] = col.GetParameterBuffTurn(true); } catch { }
+            try { agg["slumpTurn"] = col.GetSlumpTurn(); } catch { }
+            try { agg["uplifting"] = col.GetUplifting(true); } catch { }
+            try { agg["antiDebuff"] = col.GetAntiDebuffCount(); } catch { }
+            try { agg["staminaConsumptionDownFix"] = col.GetStaminaConsumptionDownFix(true); } catch { }
+            try { agg["staminaConsumptionAddTurn"] = col.GetStaminaConsumptionAddTurn(true); } catch { }
+            try { agg["blockAddDown"] = col.IsBlockAddDown(true); } catch { }
+            try { agg["blockAddDownFix"] = col.GetBlockAddDownFix(true); } catch { }
+            try { agg["staminaRecoverAdd"] = col.GetStaminaRecoverAdd(true); } catch { }
+            try { agg["lessonParameterMultiple"] = col.GetLessonParameterMultiple(true); } catch { }
+            try { agg["lessonBuffMultiple"] = col.GetLessonBuffMultiple(true); } catch { }
+            try { playableValueAddCount = col.GetPlayableValueAddCount(); agg["playableValueAddCount"] = playableValueAddCount; } catch { }
+            try { fullPowerPoint = col.GetFullPowerPoint(); agg["fullPowerPoint"] = fullPowerPoint; } catch { }
+
+            Il2CppSystem.Collections.Generic.List<ExamStatusEffectBase> list = null;
+            try { list = col.GetEffectListSafe(); } catch { }
+            if (list == null) return;
+
+            for (int i = 0; i < 64; i++)
+            {
+                ExamStatusEffectBase eff = null;
+                try { eff = list[i]; } catch { break; }
+                if (eff == null) break;
+
+                string typeName = ""; try { typeName = eff.Type.ToString(); } catch { }
+                string name = ""; try { name = eff.Name ?? ""; } catch { }
+                int turn = 0; try { turn = eff.Turn; } catch { }
+                int iconValue = 0; try { iconValue = eff.IconValue; } catch { }
+                bool turnLimited = false; try { turnLimited = eff.IsTurnLimited; } catch { }
+                string cls = PresenterUtil.GetIl2CppTypeName(eff);
+
+                // Extract stance if this status effect represents Concentration / Preservation / FullPower
+                if (typeName.IndexOf("Concentration", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    stanceType = "Concentration";
+                    stanceStep = Math.Max(1, iconValue);
+                }
+                else if (typeName.IndexOf("OverPreservation", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    stanceType = "OverPreservation";
+                    stanceStep = Math.Max(1, iconValue);
+                }
+                else if (typeName.IndexOf("Preservation", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    stanceType = "Preservation";
+                    stanceStep = Math.Max(1, iconValue);
+                }
+                else if (typeName.IndexOf("FullPower", StringComparison.OrdinalIgnoreCase) >= 0 && typeName.IndexOf("Point", StringComparison.OrdinalIgnoreCase) < 0)
+                {
+                    stanceType = "FullPower";
+                    stanceStep = 1;
+                }
+
+                string originId = "";
+                try
+                {
+                    object concrete = eff;
+                    if (cls == "TriggerEffectStatusEffect")
+                        concrete = eff.Cast<TriggerEffectStatusEffect>();
+                    else if (cls == "ProduceStatusEffect")
+                        concrete = eff.Cast<ProduceStatusEffect>();
+                    originId = PresenterUtil.Member(concrete, "StartEnchantOriginId") as string ?? "";
+                }
+                catch { }
+
+                dst.Add(new
+                {
+                    type = typeName,
+                    name,
+                    turn,
+                    iconValue,
+                    isTurnLimited = turnLimited,
+                    className = cls,
+                    originId
+                });
+            }
+        }
+
+        private static void FillStringList(Il2CppSystem.Collections.Generic.IReadOnlyList<string> src, List<string> dst, int max)
+        {
+            if (src == null) return;
+            for (int i = 0; i < max; i++)
+            {
+                try
+                {
+                    var s = src[i];
+                    if (s == null) break;
+                    dst.Add(s);
+                }
+                catch { break; }
+            }
+        }
+    }
+}

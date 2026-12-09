@@ -10,9 +10,9 @@ pub mod wire;
 pub use control::{ControlRequest, ControlResponse, RunStatusDto};
 pub use snapshot::{
     AccountSnapshot, ActionOutcome, CapsuleEntry, CapsuleSnapshot, ClubSnapshot, DailySnapshot,
-    ExamSnapshot, FindMatch, GameSnapshot, GiftItem, LayoutNode, MissionItem, ObservationSource,
-    ProduceSnapshot, PvpRival, PvpSnapshot, ScreenshotResult, ShopItem, SupportCardItem,
-    WorkStatus,
+    ExamSessionSummary, ExamSnapshot, FindMatch, GameSnapshot, GiftItem, LayoutNode, MissionItem,
+    ObservationSource, ProduceSnapshot, PvpRival, PvpSnapshot, ScreenshotResult, ShopItem,
+    SupportCardItem, WorkStatus,
 };
 pub use wire::{
     BridgeEvent, BridgeEventKind, BridgeHello, ExecutionBoundary, RequestMessage, ResponseError,

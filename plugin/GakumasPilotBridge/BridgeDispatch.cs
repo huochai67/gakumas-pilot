@@ -1,10 +1,24 @@
 using System;
+using System.Collections.Generic;
 using System.Text.Json;
 
 namespace GakumasPilotBridge
 {
     internal static class BridgeDispatch
     {
+        internal static List<int> IntList(JsonElement p, string key)
+        {
+            var res = new List<int>();
+            if (p.ValueKind == JsonValueKind.Object && p.TryGetProperty(key, out var el) && el.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var item in el.EnumerateArray())
+                {
+                    if (item.TryGetInt32(out int v)) res.Add(v);
+                }
+            }
+            return res;
+        }
+
         internal static string Str(JsonElement p, string key, string def = "")
         {
             if (p.ValueKind == JsonValueKind.Object && p.TryGetProperty(key, out var el) && el.ValueKind == JsonValueKind.String)
@@ -86,6 +100,38 @@ namespace GakumasPilotBridge
                 case "capsule_draw": return Msg(GameActions.CapsuleDraw(Str(p, "kind", "friend")));
                 case "support_enter": return Msg(GameActions.SupportEnter());
                 case "support_upgrade": return Msg(GameActions.SupportUpgrade());
+
+                // Phase 2 (v1.1): Produce & Exam Readers
+                case "produce_state": return ProduceBridge.ReadProduceState();
+                case "produce_schedule": return ProduceBridge.ReadProduceSchedule();
+                case "produce_options": return ProduceBridge.ReadProduceOptions();
+                case "produce_event": return ProduceBridge.ReadProduceEvent();
+                case "produce_reward": return ProduceBridge.ReadProduceReward();
+                case "produce_shop": return ProduceBridge.ReadProduceShop();
+                case "produce_outing": return ProduceBridge.ReadProduceOuting();
+                case "produce_cards": return ProduceBridge.ReadProduceCards();
+                case "exam_state": return ExamBridge.ReadExamState();
+                case "exam_hand": return ExamBridge.ReadExamHand();
+                case "exam_forecast": return ExamBridge.ReadExamForecast();
+                case "exam_result": return ExamBridge.ReadExamResult();
+
+                // Phase 2 (v1.1): Produce & Exam Actions
+                case "produce_enter": return Msg(ProduceBridge.ProduceEnter());
+                case "produce_step_choose": return Msg(ProduceBridge.ProduceStepChoose(Str(p, "step"), Int(p, "index", 0)));
+                case "produce_event_choose": return Msg(ProduceBridge.ProduceEventChoose(Int(p, "index", 1)));
+                case "produce_reward_action": return Msg(ProduceBridge.ProduceRewardAction(Str(p, "action", "select"), Int(p, "index", 0)));
+                case "produce_advance": return Msg(ProduceBridge.ProduceAdvance());
+                case "produce_shop_buy": return Msg(ProduceBridge.ProduceShopBuy(Int(p, "index", 0)));
+                case "produce_shop_reroll": return Msg(ProduceBridge.ProduceShopReroll());
+                case "produce_shop_exit": return Msg(ProduceBridge.ProduceShopExit());
+                case "produce_outing_choose": return Msg(ProduceBridge.ProduceOutingChoose(Str(p, "businessType"), Int(p, "index", 1)));
+                case "produce_customize_choose": return Msg(ProduceBridge.ProduceCustomizeChoose(Int(p, "customizeIndex", 0)));
+                case "produce_drink_max_discard": return Msg(ProduceBridge.ProduceDrinkMaxDiscard(Int(p, "index", 0)));
+                case "exam_start": return Msg(ExamBridge.ExamStart());
+                case "exam_play": return Msg(ExamBridge.ExamPlay(Int(p, "index", -1)));
+                case "exam_drink": return Msg(ExamBridge.ExamDrink(Int(p, "index", 0)));
+                case "exam_end_turn": return Msg(ExamBridge.ExamEndTurn());
+                case "exam_select_cards": return Msg(ExamBridge.ExamSelectCards(IntList(p, "indices")));
 
                 default:
                     throw new InvalidOperationException("unknown bridge method: " + method);

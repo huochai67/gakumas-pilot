@@ -16,6 +16,6 @@ pub use engine::{HandoffMode, PilotEngine};
 pub use error::{PilotError, PilotResult};
 pub use guard::{ActionRequest, SafetyDecision, SafetyGuard};
 pub use master::MasterManager;
-pub use solver::{ExamSolveRequest, ExamSolveResult, SolverService};
+pub use solver::{ExamSolveRequest, ExamSolveResult, LiveExamStepOptions, SolverService};
 pub use state::{reduce_snapshot, StateStore};
 pub use trace::{StepRecord, TraceRecorder};

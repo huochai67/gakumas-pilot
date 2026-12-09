@@ -22,6 +22,7 @@ namespace GakumasPilotBridge
         private static bool _lastLoading;
         private static bool _lastErrorSheet;
         private static bool _lastAdv;
+        private static string _lastExamReadySig = "";
         private static int _watchTick;
 
         internal static bool IsAlive
@@ -123,6 +124,20 @@ namespace GakumasPilotBridge
                 {
                     _lastScreen = screen;
                     srv.BroadcastEvent("state_changed", snap);
+                }
+
+                // Proactive exam turn-ready push event for zero-polling solver loops.
+                if (ExamBridge.TryReadTurnReadyEvent(out var examSig, out var examPayload))
+                {
+                    if (examSig != _lastExamReadySig)
+                    {
+                        _lastExamReadySig = examSig;
+                        srv.BroadcastEvent("exam_turn_ready", examPayload);
+                    }
+                }
+                else if (_lastExamReadySig.Length > 0)
+                {
+                    _lastExamReadySig = "";
                 }
             }
             catch { }
