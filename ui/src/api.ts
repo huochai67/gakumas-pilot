@@ -1,0 +1,99 @@
+import { invoke } from "@tauri-apps/api/core";
+
+export interface GameSnapshot {
+  source: string;
+  userId?: string | null;
+  userName?: string | null;
+  screen?: string | null;
+  screenState?: string | null;
+  topLayer?: string | null;
+  layersActive?: boolean | null;
+  loading?: boolean | null;
+  errorSheetActive?: boolean | null;
+  advActive?: boolean | null;
+  maintenance?: string | null;
+  masterHash?: string | null;
+  frameCount?: number | null;
+  tsMs: number;
+}
+
+export interface RunStatusDto {
+  connected: boolean;
+  bridgeAddr: string;
+  runningTask?: string | null;
+  currentRunId?: string | null;
+  pausedHandoff?: string | null;
+  masterLoaded: boolean;
+  masterHash?: string | null;
+  state: GameSnapshot;
+}
+
+export interface ScriptEntry {
+  relPath: string;
+  absPath: string;
+  category: string;
+}
+
+export interface LuaRunOutput {
+  script: string;
+  logs: string[];
+  result: unknown;
+}
+
+export interface BridgeEvent {
+  seq: number;
+  tsMs: number;
+  kind: string;
+  payload: unknown;
+}
+
+export interface PilotConfig {
+  bridge_addr: string;
+  control_addr: string;
+  scripts_dir: string;
+  data_dir: string;
+  runs_dir: string;
+  master_pack_path: string;
+  safety: {
+    block_jewel_spend: boolean;
+    block_destructive: boolean;
+    handoff_on_unread_story: boolean;
+    handoff_on_unknown_modal: boolean;
+    max_error_sheet_retries: number;
+    loading_stall_secs: number;
+  };
+  launch: {
+    executable?: string | null;
+    args: string[];
+    working_dir?: string | null;
+  };
+  schedule: {
+    enabled: boolean;
+    daily_time: string;
+    script: string;
+  };
+}
+
+export const api = {
+  getStatus: () => invoke<RunStatusDto>("get_status"),
+  connectBridge: () => invoke<unknown>("connect_bridge"),
+  disconnectBridge: () => invoke<void>("disconnect_bridge"),
+  refreshState: () => invoke<GameSnapshot>("refresh_state"),
+  listScripts: () => invoke<ScriptEntry[]>("list_scripts"),
+  readScript: (relPath: string) => invoke<string>("read_script", { relPath }),
+  saveScript: (relPath: string, content: string) =>
+    invoke<void>("save_script", { relPath, content }),
+  runScript: (script: string, args?: unknown, confirmDanger?: boolean) =>
+    invoke<LuaRunOutput>("run_script", { script, args, confirmDanger }),
+  evalLua: (code: string, confirmDanger?: boolean) =>
+    invoke<LuaRunOutput>("eval_lua", { code, confirmDanger }),
+  stopTask: () => invoke<void>("stop_task"),
+  resumeHandoff: () => invoke<void>("resume_handoff"),
+  callBridge: (method: string, params?: unknown, confirmDanger?: boolean) =>
+    invoke<unknown>("call_bridge", { method, params, confirmDanger }),
+  syncMasterPack: (force?: boolean) => invoke<unknown>("sync_master_pack", { force }),
+  exportBundle: (runId?: string) => invoke<string>("export_bundle", { runId }),
+  launchGame: () => invoke<string>("launch_game"),
+  getConfig: () => invoke<PilotConfig>("get_config"),
+  saveConfig: (cfg: PilotConfig) => invoke<void>("save_config", { cfg }),
+};

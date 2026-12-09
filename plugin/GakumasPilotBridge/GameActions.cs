@@ -1,0 +1,485 @@
+using System;
+using System.Collections.Generic;
+using System.Reflection;
+using UnityEngine;
+using UnityEngine.EventSystems;
+using UnityEngine.UI;
+
+namespace GakumasPilotBridge
+{
+    internal static class GameActions
+    {
+        internal static readonly Dictionary<string, string> ScreenAliases = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            { "home", "HomeTop" }, { "shop", "ShopTop" }, { "jewel", "ShopJewel" },
+            { "exchange", "ExchangeItemSelect" }, { "exchange_daily", "ExchangeDailyList" },
+            { "present", "PresentTop" }, { "gift", "PresentTop" }, { "mission", "MissionTop" },
+            { "work", "WorkTop" }, { "produce", "ProduceTop" }, { "pvp", "PvpRateTop" },
+            { "contest", "PvpRateTop" }, { "gasha", "GashaAnimation" },
+            { "coin_gasha", "CoinGashaTop" }, { "capsule", "CoinGashaTop" },
+            { "guild", "GuildTop" }, { "club", "GuildTop" },
+            { "support", "CardSupportCardList" }, { "support_detail", "CardSupportCardDetail" },
+            { "card", "CardIdolCardList" }, { "item", "ItemTop" }, { "story", "StoryMainPart" },
+            { "exam", "Exam" }, { "produce_schedule", "Schedule" }
+        };
+
+        internal static readonly Dictionary<string, string> ScreenStateToAlias = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            { "HomeTop", "home" }, { "ShopTop", "shop" }, { "ShopJewel", "jewel" },
+            { "ExchangeItemSelect", "exchange" }, { "ExchangeItemList", "exchange" },
+            { "ExchangeDailyList", "exchange_daily" }, { "PresentTop", "present" },
+            { "MissionTop", "mission" }, { "WorkTop", "work" }, { "WorkSelect", "work" },
+            { "ProduceTop", "produce" }, { "PvpRateTop", "pvp" }, { "GashaAnimation", "gasha" },
+            { "CoinGashaTop", "coin_gasha" }, { "GuildTop", "guild" },
+            { "CardSupportCardList", "support" }, { "CardSupportCardDetail", "support_detail" },
+            { "CardIdolCardList", "card" }, { "ItemTop", "item" }, { "StoryMainPart", "story" },
+            { "Exam", "exam" }, { "Schedule", "produce_schedule" }
+        };
+
+        internal static string ScreenGoto(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return "empty screen";
+            if (GameReaders.DetectLoading()) return "BUSY: loading in progress";
+            string name = raw.Trim();
+            if (string.Equals(name, "home", StringComparison.OrdinalIgnoreCase) || string.Equals(name, "HomeTop", StringComparison.OrdinalIgnoreCase))
+                return OpenHomeTab(Campus.OutGame.HomePageType.Home, "HomeTop");
+            if (ScreenAliases.TryGetValue(name, out var mapped)) name = mapped;
+
+            var prop = typeof(Campus.ScreenState).GetProperty(name, BindingFlags.Public | BindingFlags.Static | BindingFlags.IgnoreCase);
+            if (prop == null) return "unknown screen: " + raw;
+            string targetName = prop.Name;
+            if (string.Equals(GameReaders.DetectScreenState(), targetName, StringComparison.OrdinalIgnoreCase))
+                return "already on " + targetName;
+
+            if (targetName == "ShopJewel") { Campus.OutGame.OutGameTransitionUtility.To(new Campus.OutGame.ShopJewelLinkData(), true); return "opened ShopJewel"; }
+            if (targetName == "GuildTop")
+            {
+                var link = Campus.Common.MenuButtonTypeExtensions.GetLinkData(Campus.Common.MenuButtonType.Guild);
+                if (link != null) { Campus.OutGame.OutGameTransitionUtility.To(link, true); return "opened GuildTop"; }
+            }
+            if (prop.GetValue(null) is Campus.ScreenState state)
+            {
+                Campus.OutGame.OutGameTransitionUtility.To(state, true, false, null);
+                return "opened " + targetName;
+            }
+            return "ScreenState null: " + targetName;
+        }
+
+        private static string OpenHomeTab(Campus.OutGame.HomePageType pageType, string label)
+        {
+            if (string.Equals(GameReaders.DetectScreenState(), "HomeTop", StringComparison.OrdinalIgnoreCase))
+            {
+                var homes = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.HomeTopScreenPresenter>();
+                if (homes != null && homes.Length > 0 && homes[0]?._pageGroup != null)
+                {
+                    if (homes[0]._pageGroup.CurrentPageType == pageType) return "already on " + label;
+                    homes[0]._pageGroup.OpenPage(pageType, true);
+                    return "opened " + label;
+                }
+            }
+            var link = new Campus.OutGame.HomeTopLinkData(pageType, null);
+            if (Campus.OutGame.OutGameScenePresenter.HasInstance && Campus.OutGame.OutGameScenePresenter.Instance != null)
+                Campus.OutGame.OutGameScenePresenter.Instance.BackToHome(link);
+            else
+                Campus.OutGame.OutGameTransitionUtility.To(link, true);
+            return "opened " + label;
+        }
+
+        internal static GameObject FindTarget(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return null;
+            var canvases = UnityEngine.Object.FindObjectsOfType<Canvas>();
+            if (canvases == null) return null;
+            foreach (bool onlyActive in new[] { true, false })
+            {
+                foreach (var c in canvases)
+                {
+                    if (c == null) continue;
+                    if (onlyActive && (!c.enabled || !c.gameObject.activeInHierarchy)) continue;
+                    var hit = FindByName(c.transform, path, true, "", onlyActive)
+                              ?? FindByName(c.transform, path, false, "", onlyActive);
+                    if (hit != null) return hit;
+                }
+            }
+            return null;
+        }
+
+        private static GameObject FindByName(Transform t, string query, bool exact, string parentPath, bool onlyActive)
+        {
+            if (t == null) return null;
+            if (onlyActive && !t.gameObject.activeInHierarchy) return null;
+            string name = t.name ?? "?";
+            string path = parentPath.Length == 0 ? name : parentPath + "/" + name;
+            if (query.IndexOf('/') >= 0)
+            {
+                if (path == query || path.EndsWith("/" + query, StringComparison.Ordinal)) return t.gameObject;
+            }
+            else if (name == query || (!exact && name.Contains(query)))
+            {
+                return t.gameObject;
+            }
+            for (int i = 0; i < t.childCount; i++)
+            {
+                var hit = FindByName(t.GetChild(i), query, exact, path, onlyActive);
+                if (hit != null) return hit;
+            }
+            return null;
+        }
+
+        private static bool PointerClick(GameObject target)
+        {
+            var es = EventSystem.current;
+            if (es == null || target == null) return false;
+            var pos = new Vector2(Screen.width / 2f, Screen.height / 2f);
+            var rt = target.GetComponent<RectTransform>();
+            if (rt != null)
+            {
+                var canvas = target.GetComponentInParent<Canvas>();
+                Camera cam = (canvas != null && canvas.renderMode != RenderMode.ScreenSpaceOverlay) ? canvas.worldCamera : null;
+                pos = RectTransformUtility.WorldToScreenPoint(cam, rt.position);
+            }
+            var ped = new PointerEventData(es) { position = pos, button = PointerEventData.InputButton.Left, pointerId = -1, clickCount = 1 };
+            bool d = ExecuteEvents.ExecuteHierarchy<IPointerDownHandler>(target, ped, ExecuteEvents.pointerDownHandler);
+            bool u = ExecuteEvents.ExecuteHierarchy<IPointerUpHandler>(target, ped, ExecuteEvents.pointerUpHandler);
+            bool c = ExecuteEvents.ExecuteHierarchy<IPointerClickHandler>(target, ped, ExecuteEvents.pointerClickHandler);
+            return d || u || c;
+        }
+
+        internal static string TapByPath(string path)
+        {
+            var t = FindTarget(path);
+            if (t == null) return "not found: " + path;
+            PointerClick(t);
+            return "tapped " + t.name;
+        }
+
+        internal static string ClickByPath(string path)
+        {
+            var t = FindTarget(path);
+            if (t == null) return "not found: " + path;
+            if (PointerClick(t)) return "clicked " + t.name;
+            var cb = t.GetComponent<Campus.Common.CampusButton>() ?? t.GetComponentInParent<Campus.Common.CampusButton>();
+            if (cb != null && PresenterUtil.InvokeCampusButton(cb, out var detail)) return "clicked via " + detail;
+            var btn = t.GetComponent<Button>() ?? t.GetComponentInParent<Button>();
+            if (btn != null) { btn.onClick.Invoke(); return "clicked uGUI " + t.name; }
+            return "no clickable handler on " + t.name;
+        }
+
+        internal static string InvokeButtonCallback(string path)
+        {
+            var t = FindTarget(path);
+            if (t == null) return "not found: " + path;
+            var cb = t.GetComponent<Campus.Common.CampusButton>() ?? t.GetComponentInChildren<Campus.Common.CampusButton>();
+            if (cb != null && PresenterUtil.InvokeCampusButton(cb, out var detail)) return "invoked " + detail;
+            var btn = t.GetComponent<Button>() ?? t.GetComponentInChildren<Button>();
+            if (btn != null) { btn.onClick.Invoke(); return "invoked uGUI onClick on " + t.name; }
+            return "no wired callback on " + t.name;
+        }
+
+        internal static string TapAt(float x, float y)
+        {
+            var es = EventSystem.current;
+            if (es == null || x < 0 || y < 0) return "invalid coordinates or EventSystem null";
+            var ped = new PointerEventData(es) { position = new Vector2(x, y), button = PointerEventData.InputButton.Left, pointerId = -1, clickCount = 1 };
+            var results = new Il2CppSystem.Collections.Generic.List<RaycastResult>();
+            es.RaycastAll(ped, results);
+            if (results.Count == 0) return "no UI hit";
+            var hit = results[0].gameObject;
+            ExecuteEvents.ExecuteHierarchy<IPointerDownHandler>(hit, ped, ExecuteEvents.pointerDownHandler);
+            ExecuteEvents.ExecuteHierarchy<IPointerUpHandler>(hit, ped, ExecuteEvents.pointerUpHandler);
+            ExecuteEvents.ExecuteHierarchy<IPointerClickHandler>(hit, ped, ExecuteEvents.pointerClickHandler);
+            return "tapped " + hit.name;
+        }
+
+        internal static string SheetConfirm()
+        {
+            PresenterUtil.DismissLoading();
+            var layers = UnityEngine.Object.FindObjectsOfType<Campus.Common.ScreenLayerPresenterBase>();
+            if (layers != null)
+            {
+                for (int i = 0; i < layers.Length; i++)
+                {
+                    if (layers[i] == null || !layers[i].gameObject.activeInHierarchy) continue;
+                    if (PresenterUtil.GetIl2CppTypeName(layers[i]).IndexOf("SheetPresenter", StringComparison.Ordinal) < 0) continue;
+                    if (PresenterUtil.ClickSheetExecute(layers[i], out var detail)) return "sheet_confirmed: " + detail;
+                }
+            }
+            return "NO_ACTIVE_SHEET";
+        }
+
+        internal static string SheetClose()
+        {
+            PresenterUtil.DismissLoading();
+            var layers = UnityEngine.Object.FindObjectsOfType<Campus.Common.ScreenLayerPresenterBase>();
+            if (layers != null)
+            {
+                for (int i = 0; i < layers.Length; i++)
+                {
+                    if (layers[i] == null || !layers[i].gameObject.activeInHierarchy) continue;
+                    string tn = PresenterUtil.GetIl2CppTypeName(layers[i]);
+                    if (tn.IndexOf("SheetPresenter", StringComparison.Ordinal) < 0) continue;
+                    if (PresenterUtil.ClickSheetCancel(layers[i], out var detail)) return "sheet_closed: " + detail;
+                    if (PresenterUtil.ClickSheetExecute(layers[i], out var detail2)) return "sheet_closed: " + detail2;
+                }
+            }
+            return "NO_ACTIVE_SHEET";
+        }
+
+        internal static string DailyCollectMoney()
+        {
+            PresenterUtil.DismissLoading();
+            var homes = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.HomeTopScreenPresenter>();
+            if (homes != null)
+            {
+                for (int i = 0; i < homes.Length; i++)
+                {
+                    if (homes[i] != null && homes[i].gameObject.activeInHierarchy &&
+                        PresenterUtil.TryInvoke(homes[i], "ReceiveMoneyAsync", out _, PresenterUtil.GetCt(homes[i])))
+                        return "collected: HomeTopScreenPresenter.ReceiveMoneyAsync";
+                }
+            }
+            return InvokeButtonCallback("MoneyButton");
+        }
+
+        internal static string WorkSelect(string workRaw)
+        {
+            var wt = (!string.IsNullOrEmpty(workRaw) && workRaw.IndexOf("stream", StringComparison.OrdinalIgnoreCase) >= 0)
+                ? Campus.Common.Proto.Client.Enums.WorkType.LiveStreaming
+                : Campus.Common.Proto.Client.Enums.WorkType.MiniLive;
+            var tops = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.WorkTopScreenPresenter>();
+            if (tops != null)
+            {
+                for (int i = 0; i < tops.Length; i++)
+                {
+                    if (tops[i] != null && tops[i].gameObject.activeInHierarchy &&
+                        PresenterUtil.TryInvoke(tops[i], "SelectWork", out var err, wt))
+                        return "work_selected: " + wt;
+                }
+            }
+            return "WORK_SHEET_NOT_OPEN";
+        }
+
+        internal static string WorkStart(int durationIndex)
+        {
+            var selects = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.WorkSelectScreenPresenter>();
+            if (selects != null)
+            {
+                for (int i = 0; i < selects.Length; i++)
+                {
+                    if (selects[i] != null && selects[i].gameObject.activeInHierarchy &&
+                        PresenterUtil.TryInvoke(selects[i], "WorkStartRequestAsync", out _, PresenterUtil.GetCt(selects[i])))
+                        return "work_started";
+                }
+            }
+            return "WORK_SELECTION_NOT_OPEN";
+        }
+
+        internal static string GiftReceive(string giftId)
+        {
+            var presenters = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.PresentTopScreenPresenter>();
+            if (presenters == null || presenters.Length == 0) return "PRESENT_NOT_OPEN";
+            var p = presenters[0];
+            if (string.IsNullOrEmpty(giftId))
+            {
+                p.ReceiveAllGiftAsync(PresenterUtil.GetCt(p));
+                return "gift receive all requested";
+            }
+            var gifts = p._model?.UserGifts;
+            if (gifts != null)
+            {
+                for (int i = 0; i < p._model.UserGiftTotalCount; i++)
+                {
+                    var g = gifts[i];
+                    if (g != null && g.UserGiftId == giftId)
+                    {
+                        p.ReceiveSingleGiftAsync(giftId, g.LimitTime, PresenterUtil.GetCt(p));
+                        return "gift receive single: " + giftId;
+                    }
+                }
+            }
+            return "GIFT_NOT_FOUND";
+        }
+
+        internal static string MissionReceive()
+        {
+            var views = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.MissionTopScreenView>();
+            if (views != null)
+            {
+                for (int i = 0; i < views.Length; i++)
+                {
+                    if (views[i] != null && views[i].gameObject.activeInHierarchy &&
+                        PresenterUtil.InvokeCampusButton(views[i].ReceiveAllButton, out var detail))
+                        return "mission_receive: " + detail;
+                }
+            }
+            return "MISSION_RECEIVE_NOT_FOUND";
+        }
+
+        internal static string ShopEnter(string target) => ScreenGoto(target == "jewel" ? "jewel" : "shop");
+
+        internal static string ShopBuyItem(string itemId, string name, bool freeOnly)
+        {
+            var jewelPresenters = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.ShopJewelScreenPresenter>();
+            if (jewelPresenters != null && jewelPresenters.Length > 0 && jewelPresenters[0]._jewelProductGridList?.ItemModels != null)
+            {
+                var models = jewelPresenters[0]._jewelProductGridList.ItemModels;
+                for (int i = 0; i < 200; i++)
+                {
+                    Campus.OutGame.ShopProductMenuListItemModel m;
+                    try { m = models[i]; } catch { break; }
+                    if (m?.ShopItem == null) break;
+                    if (freeOnly && !m.ShopItem.IsFree) continue;
+                    if (m.IsSoldOut || !m.IsUnlocked) continue;
+                    if ((!string.IsNullOrEmpty(itemId) && m.ShopItem.Id == itemId) ||
+                        (!string.IsNullOrEmpty(name) && (m.ShopItem.Name ?? "").Contains(name)))
+                    {
+                        if (PresenterUtil.TryInvoke(jewelPresenters[0], "ShopProductPurchaseAsync", out var err, m.ShopItem, m.IsSoldOut, PresenterUtil.GetCt(jewelPresenters[0])))
+                            return "purchase_requested: " + m.ShopItem.Name;
+                        return "shop_buy_item failed: " + err;
+                    }
+                }
+            }
+            return "SHOP_ITEM_NOT_FOUND";
+        }
+
+        internal static string ExchangeEnter(string type, string exchangeId) => ScreenGoto(type == "daily" ? "exchange_daily" : "exchange");
+
+        internal static string ExchangeBuy(string itemId, string name)
+        {
+            var tabPages = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.ExchangeTabPagePresenter>();
+            if (tabPages != null)
+            {
+                for (int pi = 0; pi < tabPages.Length; pi++)
+                {
+                    var tp = tabPages[pi];
+                    if (tp == null || !tp.gameObject.activeInHierarchy || tp._itemModels == null) continue;
+                    for (int mi = 0; mi < 200; mi++)
+                    {
+                        Campus.OutGame.ExchangeProductMenuListItemModel m;
+                        try { m = tp._itemModels[mi]; } catch { break; }
+                        if (m?.ExchangeItem == null) break;
+                        bool match = (!string.IsNullOrEmpty(itemId) && m.ExchangeItem.Id == itemId)
+                            || (!string.IsNullOrEmpty(name) && (m.ExchangeItem.Name ?? "").Contains(name));
+                        if (!match) continue;
+                        if (m.ExchangeItem.ExchangeLimit > 0 && m.ExchangeItem.ExchangedCount >= m.ExchangeItem.ExchangeLimit)
+                            return "LIMIT_REACHED: " + m.ExchangeItem.Name;
+                        var cb = tp.onItemClickedCallback;
+                        if (cb != null)
+                        {
+                            cb.Invoke(m);
+                            return "exchange_requested: " + m.ExchangeItem.Name;
+                        }
+                    }
+                }
+            }
+            return "EXCHANGE_BUY_NOT_AVAILABLE";
+        }
+
+        internal static string PvpEnter() => ScreenGoto("pvp");
+
+        internal static string PvpAutoSet()
+        {
+            var edits = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.PvpRateUnitEditScreenPresenter>();
+            if (edits == null || edits.Length == 0)
+            {
+                Campus.OutGame.OutGameTransitionUtility.To(Campus.ScreenState.PvpRateUnitEdit, true, false, null);
+                return "opened PvpRateUnitEdit";
+            }
+            return InvokeButtonCallback("AutoButton");
+        }
+
+        internal static string PvpChallenge(string rival)
+        {
+            string path = rival == "high" ? "Rivals/PvpRateRivalInfo"
+                : rival == "middle" ? "Rivals/PvpRateRivalInfo (1)"
+                : "Rivals/PvpRateRivalInfo (2)";
+            return InvokeButtonCallback(path);
+        }
+
+        internal static string ClubEnter() => ScreenGoto("guild");
+
+        internal static string ClubReceive()
+        {
+            var presenters = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.GuildTopScreenPresenter>();
+            if (presenters != null && presenters.Length > 0)
+            {
+                presenters[0].ReceiveDonationAndOpenSheetAsync(PresenterUtil.GetCt(presenters[0]));
+                return "club_receive requested";
+            }
+            return "GUILD_NOT_OPEN";
+        }
+
+        internal static string ClubRequest()
+        {
+            var presenters = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.GuildTopScreenPresenter>();
+            if (presenters != null && presenters.Length > 0)
+            {
+                presenters[0].RequestDonationAsync(PresenterUtil.GetCt(presenters[0]));
+                return "club_request requested";
+            }
+            return "GUILD_NOT_OPEN";
+        }
+
+        internal static string ClubDonate()
+        {
+            var dps = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.GuildTopScreenDonationPresenter>();
+            if (dps != null && dps.Length > 0)
+            {
+                var dm = PresenterUtil.ReadModel<Campus.OutGame.GuildTopScreenDonationModel>(dps[0]);
+                var cur = PresenterUtil.ReactiveValue(PresenterUtil.Member(dm, "CurrentDonation"));
+                if (cur != null)
+                {
+                    dps[0].DonateAsync(PresenterUtil.GetCt(dps[0]));
+                    try { dm?.MoveNextRequest(); } catch { }
+                    return "club_donate requested";
+                }
+            }
+            return "NO_DONATABLE";
+        }
+
+        internal static string CapsuleEnter() => ScreenGoto("coin_gasha");
+
+        internal static string CapsuleDraw(string kind)
+        {
+            string[] kinds = { "friend", "sense", "logic", "anomaly" };
+            int idx = Array.IndexOf(kinds, (kind ?? "").Trim().ToLowerInvariant());
+            if (idx < 0) return "invalid kind";
+            var presenters = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.CoinGashaTopScreenPresenter>();
+            var model = presenters != null && presenters.Length > 0
+                ? PresenterUtil.ReadModel<Campus.OutGame.CoinGashaTopScreenModel>(presenters[0])
+                : null;
+            if (model?.ItemModels == null) return "CAPSULE_NOT_OPEN";
+            var hit = model.ItemModels[idx];
+            if (hit == null || hit.IsLock) return "CAPSULE_LOCKED";
+            presenters[0].OnDrawButtonClicked(hit);
+            return "capsule_draw opened: " + kind;
+        }
+
+        internal static string SupportEnter() => ScreenGoto("support");
+
+        internal static string SupportUpgrade()
+        {
+            var details = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.CardSupportCardDetailScreenPresenter>();
+            if (details != null && details.Length > 0)
+                return InvokeButtonCallback("EnhanceButton");
+
+            var all = Campus.Common.User.UserDataManager.UserSupportCardList?.GetAll();
+            Campus.Common.Proto.Client.Transaction.UserSupportCard best = null;
+            int bestLv = int.MaxValue;
+            if (all != null)
+            {
+                foreach (var c in all)
+                {
+                    if (c == null) continue;
+                    if (c.LevelLimit > 0 && c.Level >= c.LevelLimit) continue;
+                    if (c.Level < bestLv) { bestLv = c.Level; best = c; }
+                }
+            }
+            if (best == null) return "NOTHING_TO_UPGRADE";
+            var lists = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.CardSupportCardListScreenPresenter>();
+            if (lists == null || lists.Length == 0) return "SUPPORT_LIST_NOT_OPEN";
+            lists[0].MoveCardDetailScreen(best.SupportCardId);
+            return "opened support detail: " + best.SupportCardId;
+        }
+    }
+}

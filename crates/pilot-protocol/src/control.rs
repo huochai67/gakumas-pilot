@@ -1,0 +1,85 @@
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::GameSnapshot;
+
+/// Local control-socket request sent from `gkpilot` CLI to a running Tauri GUI host
+/// so CLI and GUI share one game session without concurrent contention.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum ControlRequest {
+    Ping,
+    Status,
+    GetState,
+    CallBridge {
+        method: String,
+        #[serde(default)]
+        params: Value,
+        #[serde(default)]
+        confirm_danger: bool,
+    },
+    RunScript {
+        script: String,
+        #[serde(default)]
+        args: Value,
+        #[serde(default)]
+        confirm_danger: bool,
+    },
+    EvalLua {
+        code: String,
+        #[serde(default)]
+        confirm_danger: bool,
+    },
+    StopCurrent,
+    ResumeHandoff,
+    ListScripts,
+    ExportBundle {
+        run_id: Option<String>,
+        out_path: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunStatusDto {
+    pub connected: bool,
+    pub bridge_addr: String,
+    pub running_task: Option<String>,
+    pub current_run_id: Option<String>,
+    pub paused_handoff: Option<String>,
+    pub master_loaded: bool,
+    pub master_hash: Option<String>,
+    pub state: GameSnapshot,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ControlResponse {
+    pub ok: bool,
+    #[serde(default)]
+    pub data: Value,
+    #[serde(default)]
+    pub error_code: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+impl ControlResponse {
+    pub fn ok(data: Value) -> Self {
+        Self {
+            ok: true,
+            data,
+            error_code: None,
+            error: None,
+        }
+    }
+
+    pub fn err(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            data: Value::Null,
+            error_code: Some(code.into()),
+            error: Some(message.into()),
+        }
+    }
+}

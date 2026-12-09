@@ -1,0 +1,23 @@
+bridge_addr = "127.0.0.1:18770"
+control_addr = "127.0.0.1:18771"
+scripts_dir = "scripts"
+data_dir = "data"
+runs_dir = "runs"
+master_pack_path = "data/master.gkmp"
+
+[safety]
+block_jewel_spend = true
+block_destructive = true
+handoff_on_unread_story = true
+handoff_on_unknown_modal = true
+max_error_sheet_retries = 3
+loading_stall_secs = 45
+
+[launch]
+# executable = "E:\\DMM\\gakumas\\gakumas.exe"
+args = []
+
+[schedule]
+enabled = false
+daily_time = "05:05"
+script = "daily/run_all.lua"

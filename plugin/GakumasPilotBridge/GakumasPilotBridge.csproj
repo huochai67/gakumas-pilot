@@ -1,0 +1,42 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <AssemblyName>GakumasPilotBridge</AssemblyName>
+    <Version>0.1.0</Version>
+    <TargetFramework>net6.0</TargetFramework>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <Nullable>disable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <LangVersion>10.0</LangVersion>
+    <GakumasRoot Condition="'$(GakumasRoot)' == ''">$(GAKUMAS_ROOT)</GakumasRoot>
+    <OutputPath>$(MSBuildThisFileDirectory)..\bin\$(Configuration)\</OutputPath>
+  </PropertyGroup>
+
+  <Target Name="RequireGakumasRoot" BeforeTargets="PrepareForBuild">
+    <Error Condition="'$(GakumasRoot)' == ''" Text="GakumasRoot is not set: copy Directory.Build.props.example to Directory.Build.props or set GAKUMAS_ROOT." />
+  </Target>
+
+  <ItemGroup>
+    <Reference Include="0Harmony"><HintPath>$(GakumasRoot)\BepInEx\core\0Harmony.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="BepInEx.Core"><HintPath>$(GakumasRoot)\BepInEx\core\BepInEx.Core.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="BepInEx.Unity.IL2CPP"><HintPath>$(GakumasRoot)\BepInEx\core\BepInEx.Unity.IL2CPP.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Il2CppInterop.Runtime"><HintPath>$(GakumasRoot)\BepInEx\core\Il2CppInterop.Runtime.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Il2CppInterop.Common"><HintPath>$(GakumasRoot)\BepInEx\core\Il2CppInterop.Common.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Il2Cppmscorlib"><HintPath>$(GakumasRoot)\BepInEx\interop\Il2Cppmscorlib.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="UnityEngine.CoreModule"><HintPath>$(GakumasRoot)\BepInEx\interop\UnityEngine.CoreModule.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="UnityEngine.UIModule"><HintPath>$(GakumasRoot)\BepInEx\interop\UnityEngine.UIModule.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="UnityEngine.UI"><HintPath>$(GakumasRoot)\BepInEx\interop\UnityEngine.UI.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Unity.TextMeshPro"><HintPath>$(GakumasRoot)\BepInEx\interop\Unity.TextMeshPro.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="UnityEngine.ScreenCaptureModule"><HintPath>$(GakumasRoot)\BepInEx\interop\UnityEngine.ScreenCaptureModule.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Assembly-CSharp"><HintPath>$(GakumasRoot)\BepInEx\interop\Assembly-CSharp.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="campus-submodule.Runtime"><HintPath>$(GakumasRoot)\BepInEx\interop\campus-submodule.Runtime.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Qua.Utility"><HintPath>$(GakumasRoot)\BepInEx\interop\Qua.Utility.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="ADV.Runtime"><HintPath>$(GakumasRoot)\BepInEx\interop\ADV.Runtime.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Uguiss.Runtime"><HintPath>$(GakumasRoot)\BepInEx\interop\Uguiss.Runtime.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Uguiss-Timeline.Runtime"><HintPath>$(GakumasRoot)\BepInEx\interop\Uguiss-Timeline.Runtime.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="UniTask"><HintPath>$(GakumasRoot)\BepInEx\interop\UniTask.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="quaunity-ui.Runtime"><HintPath>$(GakumasRoot)\BepInEx\interop\quaunity-ui.Runtime.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="quaunity-userdata-manager.Runtime"><HintPath>$(GakumasRoot)\BepInEx\interop\quaunity-userdata-manager.Runtime.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="quaunity-master-manager.Runtime"><HintPath>$(GakumasRoot)\BepInEx\interop\quaunity-master-manager.Runtime.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Google.Protobuf"><HintPath>$(GakumasRoot)\BepInEx\interop\Google.Protobuf.dll</HintPath><Private>false</Private></Reference>
+  </ItemGroup>
+</Project>

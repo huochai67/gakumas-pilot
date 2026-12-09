@@ -1,0 +1,6 @@
+<Project>
+  <PropertyGroup>
+    <!-- Point this to your DMM Gakumas install directory containing BepInEx/core and BepInEx/interop -->
+    <GakumasRoot>E:\DMM\gakumas</GakumasRoot>
+  </PropertyGroup>
+</Project>

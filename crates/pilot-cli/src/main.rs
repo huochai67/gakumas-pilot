@@ -1,0 +1,280 @@
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use clap::{Parser, Subcommand};
+use pilot_core::{
+    BepInExTcpBackend, ControlClient, HandoffMode, PilotConfig, PilotEngine, PilotError,
+};
+use pilot_lua::LuaRunner;
+use pilot_protocol::{ControlRequest, ControlResponse};
+use serde_json::{json, Value};
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "gkpilot",
+    version,
+    about = "gakumas-pilot 0-LLM CLI (auto-attaches to running Tauri GUI or runs headless)"
+)]
+struct Cli {
+    /// Path to pilot.toml configuration file.
+    #[arg(long, default_value = "pilot.toml", global = true)]
+    config: PathBuf,
+
+    /// Override bridge TCP address (default 127.0.0.1:18770).
+    #[arg(long, global = true)]
+    bridge: Option<String>,
+
+    /// Override local GUI control address (default 127.0.0.1:18771).
+    #[arg(long, global = true)]
+    control: Option<String>,
+
+    /// Force direct connection to bridge instead of attaching to running GUI.
+    #[arg(long, global = true)]
+    direct: bool,
+
+    #[command(subcommand)]
+    cmd: Commands,
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// Show connection, master pack, active task, and current game snapshot.
+    Status,
+    /// Read live game snapshot.
+    State,
+    /// Call any guarded bridge method directly.
+    Call {
+        method: String,
+        #[arg(long, default_value = "{}")]
+        params: String,
+        #[arg(long)]
+        confirm_danger: bool,
+    },
+    /// List discovered Lua scripts under scripts/.
+    Scripts,
+    /// Execute a Lua 5.4 script (hot-reloaded on every run).
+    Run {
+        script: String,
+        #[arg(long, default_value = "{}")]
+        args: String,
+        #[arg(long)]
+        confirm_danger: bool,
+    },
+    /// Evaluate an inline Lua 5.4 snippet for rapid debugging.
+    Eval {
+        code: String,
+        #[arg(long)]
+        confirm_danger: bool,
+    },
+    /// Stop the currently running GUI task.
+    Stop,
+    /// Resume a paused human handoff in GUI.
+    Resume,
+    /// Sync `.gkmp` MasterPack from in-game memory dump.
+    MasterSync {
+        #[arg(long)]
+        force: bool,
+    },
+    /// Export a self-contained JSON troubleshooting bundle for a run.
+    ExportBundle {
+        #[arg(long)]
+        run_id: Option<String>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+        )
+        .init();
+
+    let cli = Cli::parse();
+    let mut cfg = match PilotConfig::load_or_default(&cli.config) {
+        Ok(c) => c,
+        Err(e) => return print_err(&e),
+    };
+    if let Some(b) = cli.bridge {
+        cfg.bridge_addr = b;
+    }
+    if let Some(c) = cli.control {
+        cfg.control_addr = c;
+    }
+
+    // 1. Auto-attach to running Tauri GUI control socket unless `--direct`.
+    if !cli.direct {
+        let ctrl = ControlClient::new(&cfg.control_addr);
+        if ctrl.is_gui_online().await {
+            if let Some(req) = to_control_request(&cli.cmd) {
+                match ctrl.send(req).await {
+                    Ok(resp) => return print_control_response(resp),
+                    Err(e) => return print_err(&e),
+                }
+            }
+        }
+    }
+
+    // 2. Headless standalone execution (CLI fail-fast handoff mode).
+    let backend = Arc::new(BepInExTcpBackend::new(&cfg.bridge_addr));
+    let engine = match PilotEngine::new(cfg.clone(), backend, HandoffMode::CliFailFast) {
+        Ok(e) => e,
+        Err(e) => return print_err(&e),
+    };
+    let runner = LuaRunner::new(Arc::clone(&engine), &cfg.scripts_dir);
+
+    match cli.cmd {
+        Commands::Scripts => match runner.list_scripts() {
+            Ok(list) => print_ok(json!({ "scripts": list })),
+            Err(e) => print_err(&e),
+        },
+        Commands::ExportBundle { run_id, out } => {
+            match engine.export_bundle(run_id.as_deref(), out.as_deref()) {
+                Ok(p) => print_ok(json!({ "bundlePath": p.display().to_string() })),
+                Err(e) => print_err(&e),
+            }
+        }
+        Commands::Stop | Commands::Resume => print_err(&PilotError::Other(
+            "no running GUI control server detected".into(),
+        )),
+        Commands::Status => {
+            let _ = engine.connect().await;
+            let st = engine.status().await;
+            print_ok(serde_json::to_value(st).unwrap_or(Value::Null))
+        }
+        Commands::State => {
+            if let Err(e) = engine.connect().await {
+                return print_err(&e);
+            }
+            match engine.refresh_state().await {
+                Ok(st) => print_ok(serde_json::to_value(st).unwrap_or(Value::Null)),
+                Err(e) => print_err(&e),
+            }
+        }
+        Commands::Call {
+            method,
+            params,
+            confirm_danger,
+        } => {
+            let parsed: Value = match serde_json::from_str(&params) {
+                Ok(v) => v,
+                Err(e) => return print_err(&PilotError::Json(e)),
+            };
+            if let Err(e) = engine.connect().await {
+                return print_err(&e);
+            }
+            match engine.call(&method, parsed, 15_000, confirm_danger, "cli").await {
+                Ok(v) => print_ok(v),
+                Err(e) => print_err(&e),
+            }
+        }
+        Commands::Run {
+            script,
+            args,
+            confirm_danger,
+        } => {
+            let parsed: Value = match serde_json::from_str(&args) {
+                Ok(v) => v,
+                Err(e) => return print_err(&PilotError::Json(e)),
+            };
+            if let Err(e) = engine.connect().await {
+                return print_err(&e);
+            }
+            match runner.run_script(&script, parsed, confirm_danger).await {
+                Ok(out) => print_ok(serde_json::to_value(out).unwrap_or(Value::Null)),
+                Err(e) => print_err(&e),
+            }
+        }
+        Commands::Eval {
+            code,
+            confirm_danger,
+        } => {
+            if let Err(e) = engine.connect().await {
+                return print_err(&e);
+            }
+            match runner.eval_snippet(&code, confirm_danger).await {
+                Ok(out) => print_ok(serde_json::to_value(out).unwrap_or(Value::Null)),
+                Err(e) => print_err(&e),
+            }
+        }
+        Commands::MasterSync { force } => {
+            if let Err(e) = engine.connect().await {
+                return print_err(&e);
+            }
+            match engine.sync_master_pack(force).await {
+                Ok(meta) => print_ok(serde_json::to_value(meta).unwrap_or(Value::Null)),
+                Err(e) => print_err(&e),
+            }
+        }
+    }
+}
+
+fn to_control_request(cmd: &Commands) -> Option<ControlRequest> {
+    match cmd {
+        Commands::Status => Some(ControlRequest::Status),
+        Commands::State => Some(ControlRequest::GetState),
+        Commands::Call {
+            method,
+            params,
+            confirm_danger,
+        } => Some(ControlRequest::CallBridge {
+            method: method.clone(),
+            params: serde_json::from_str(params).unwrap_or_else(|_| json!({})),
+            confirm_danger: *confirm_danger,
+        }),
+        Commands::Scripts => Some(ControlRequest::ListScripts),
+        Commands::Run {
+            script,
+            args,
+            confirm_danger,
+        } => Some(ControlRequest::RunScript {
+            script: script.clone(),
+            args: serde_json::from_str(args).unwrap_or_else(|_| json!({})),
+            confirm_danger: *confirm_danger,
+        }),
+        Commands::Eval {
+            code,
+            confirm_danger,
+        } => Some(ControlRequest::EvalLua {
+            code: code.clone(),
+            confirm_danger: *confirm_danger,
+        }),
+        Commands::Stop => Some(ControlRequest::StopCurrent),
+        Commands::Resume => Some(ControlRequest::ResumeHandoff),
+        Commands::ExportBundle { run_id, out } => Some(ControlRequest::ExportBundle {
+            run_id: run_id.clone(),
+            out_path: out.as_ref().map(|p| p.display().to_string()),
+        }),
+        Commands::MasterSync { .. } => None,
+    }
+}
+
+fn print_ok(data: Value) -> ExitCode {
+    let out = json!({ "ok": true, "data": data });
+    println!("{}", serde_json::to_string_pretty(&out).unwrap());
+    ExitCode::SUCCESS
+}
+
+fn print_err(err: &PilotError) -> ExitCode {
+    let out = json!({
+        "ok": false,
+        "errorCode": err.code(),
+        "error": err.to_string(),
+    });
+    println!("{}", serde_json::to_string_pretty(&out).unwrap());
+    ExitCode::FAILURE
+}
+
+fn print_control_response(resp: ControlResponse) -> ExitCode {
+    println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+    if resp.ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}

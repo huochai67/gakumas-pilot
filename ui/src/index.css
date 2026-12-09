@@ -1,0 +1,7 @@
+@import "tailwindcss";
+
+.cm-editor {
+  height: 100%;
+  font-size: 13px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}

@@ -1,0 +1,568 @@
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use pilot_protocol::{
+    BridgeEvent, BridgeEventKind, BridgeHello, ExecutionBoundary, GameSnapshot, RunStatusDto,
+};
+use serde_json::{json, Value};
+use tokio::sync::{broadcast, Mutex, Notify, RwLock};
+use tracing::{info, warn};
+
+use crate::backend::GameBackend;
+use crate::config::PilotConfig;
+use crate::error::{PilotError, PilotResult};
+use crate::guard::{ActionRequest, SafetyGuard};
+use crate::master::{MasterManager, MasterMeta};
+use crate::solver::{ExamSolveRequest, ExamSolveResult, SolverService};
+use crate::state::StateStore;
+use crate::trace::TraceRecorder;
+
+/// Controls how human-in-the-loop handoffs behave:
+/// - `GuiSuspend`: pause task, emit handoff reason/notification, await `resume_handoff()`.
+/// - `CliFailFast`: immediately return `PilotError::HandoffRequired` with structured error code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandoffMode {
+    GuiSuspend,
+    CliFailFast,
+}
+
+#[derive(Debug, Clone)]
+pub struct HandoffEvent {
+    pub kind: String,
+    pub reason: String,
+    pub incident_path: Option<String>,
+}
+
+/// Central 0-LLM automation runtime shared by Tauri GUI, `gkpilot` CLI, and `pilot-lua`.
+pub struct PilotEngine {
+    config: PilotConfig,
+    backend: Arc<dyn GameBackend>,
+    state: Arc<StateStore>,
+    guard: SafetyGuard,
+    master: Arc<MasterManager>,
+    solver: SolverService,
+    tracer: Arc<TraceRecorder>,
+    handoff_mode: HandoffMode,
+
+    running_task: RwLock<Option<String>>,
+    paused_handoff: RwLock<Option<String>>,
+    cancel_flag: AtomicBool,
+    event_pump_started: AtomicBool,
+    resume_notify: Notify,
+    handoff_tx: broadcast::Sender<HandoffEvent>,
+    ui_events_tx: broadcast::Sender<BridgeEvent>,
+    recovery_lock: Mutex<()>,
+}
+
+impl PilotEngine {
+    pub fn new(
+        config: PilotConfig,
+        backend: Arc<dyn GameBackend>,
+        handoff_mode: HandoffMode,
+    ) -> PilotResult<Arc<Self>> {
+        let master = Arc::new(MasterManager::new(&config.master_pack_path));
+        let solver = SolverService::new(Arc::clone(&master));
+        let tracer = Arc::new(TraceRecorder::new(&config.runs_dir)?);
+        let guard = SafetyGuard::new(config.safety.clone());
+        let (handoff_tx, _) = broadcast::channel(32);
+        let (ui_events_tx, _) = broadcast::channel(256);
+
+        let engine = Arc::new(Self {
+            config,
+            backend,
+            state: Arc::new(StateStore::new(64)),
+            guard,
+            master,
+            solver,
+            tracer,
+            handoff_mode,
+            running_task: RwLock::new(None),
+            paused_handoff: RwLock::new(None),
+            cancel_flag: AtomicBool::new(false),
+            event_pump_started: AtomicBool::new(false),
+            resume_notify: Notify::new(),
+            handoff_tx,
+            ui_events_tx,
+            recovery_lock: Mutex::new(()),
+        });
+
+        // If constructed inside a Tokio runtime (e.g. CLI / tests), start background pump immediately.
+        // In Tauri GUI, `setup()` calls `start_background_tasks()` inside Tauri's Tokio runtime.
+        if tokio::runtime::Handle::try_current().is_ok() {
+            engine.start_background_tasks();
+        }
+        Ok(engine)
+    }
+
+    /// Starts the background bridge event pump and non-blocking `.gkmp` cache preload.
+    /// Safe to call multiple times; must be invoked inside a Tokio runtime.
+    pub fn start_background_tasks(self: &Arc<Self>) {
+        if self.event_pump_started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let mut rx = self.backend.subscribe_events();
+        let state = Arc::clone(&self.state);
+        let ui_tx = self.ui_events_tx.clone();
+        tokio::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(ev) => {
+                        state.push_event(ev.clone());
+                        let _ = ui_tx.send(ev);
+                    }
+                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                        warn!("event pump lagged by {n} events");
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+
+        let master = Arc::clone(&self.master);
+        if master.pack_path().exists() && !master.is_loaded() {
+            tokio::task::spawn_blocking(move || {
+                if let Err(e) = master.load_cached() {
+                    warn!("failed to preload cached .gkmp: {e}");
+                }
+            });
+        }
+    }
+
+    pub fn config(&self) -> &PilotConfig {
+        &self.config
+    }
+
+    pub fn backend(&self) -> &Arc<dyn GameBackend> {
+        &self.backend
+    }
+
+    pub fn state_store(&self) -> &Arc<StateStore> {
+        &self.state
+    }
+
+    pub fn master(&self) -> &Arc<MasterManager> {
+        &self.master
+    }
+
+    pub fn tracer(&self) -> &Arc<TraceRecorder> {
+        &self.tracer
+    }
+
+    pub fn subscribe_events(&self) -> broadcast::Receiver<BridgeEvent> {
+        self.ui_events_tx.subscribe()
+    }
+
+    pub fn subscribe_handoffs(&self) -> broadcast::Receiver<HandoffEvent> {
+        self.handoff_tx.subscribe()
+    }
+
+    pub async fn connect(&self) -> PilotResult<BridgeHello> {
+        let hello = self.backend.connect().await?;
+        let _ = self.refresh_state().await;
+        Ok(hello)
+    }
+
+    pub async fn disconnect(&self) {
+        self.backend.disconnect().await;
+    }
+
+    pub async fn status(&self) -> RunStatusDto {
+        let meta = self.master.meta();
+        RunStatusDto {
+            connected: self.backend.is_connected(),
+            bridge_addr: self.backend.addr(),
+            running_task: self.running_task.read().await.clone(),
+            current_run_id: Some(self.tracer.current_run_id()),
+            paused_handoff: self.paused_handoff.read().await.clone(),
+            master_loaded: self.master.is_loaded(),
+            master_hash: meta.master_hash.or_else(|| self.state.current().master_hash),
+            state: self.state.current(),
+        }
+    }
+
+    pub async fn set_running_task(&self, task: Option<String>) {
+        self.cancel_flag.store(false, Ordering::SeqCst);
+        if let Some(ref name) = task {
+            let _ = self.tracer.start_new_run(name);
+        }
+        *self.running_task.write().await = task;
+    }
+
+    pub fn request_cancel(&self) {
+        self.cancel_flag.store(true, Ordering::SeqCst);
+        self.resume_notify.notify_waiters();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel_flag.load(Ordering::SeqCst)
+    }
+
+    pub async fn resume_handoff(&self) {
+        *self.paused_handoff.write().await = None;
+        self.resume_notify.notify_waiters();
+    }
+
+    pub async fn refresh_state(&self) -> PilotResult<GameSnapshot> {
+        let val = self.call_raw("state", json!({}), 5000, false, false, "core").await?;
+        let snap: GameSnapshot = serde_json::from_value(val)?;
+        Ok(self.state.update(snap))
+    }
+
+    /// Primary guarded entry point for all Lua scripts, CLI commands, and GUI actions.
+    pub async fn call(
+        &self,
+        method: &str,
+        params: Value,
+        timeout_ms: u64,
+        confirm_danger: bool,
+        source: &str,
+    ) -> PilotResult<Value> {
+        self.call_raw(method, params, timeout_ms, confirm_danger, false, source)
+            .await
+    }
+
+    pub async fn call_raw(
+        &self,
+        method: &str,
+        params: Value,
+        timeout_ms: u64,
+        confirm_danger: bool,
+        is_recovery_action: bool,
+        source: &str,
+    ) -> PilotResult<Value> {
+        if self.is_cancelled() {
+            return Err(PilotError::Cancelled);
+        }
+
+        let cur_state = self.state.current();
+        let req = ActionRequest {
+            method,
+            params: &params,
+            confirm_danger,
+            is_recovery_action,
+        };
+        if let Err(err) = self.guard.enforce(&req, &cur_state) {
+            let _ = self.tracer.record_step(
+                source,
+                method,
+                params,
+                false,
+                0,
+                &cur_state,
+                Some(err.code().into()),
+                err.to_string(),
+            );
+            return Err(err);
+        }
+
+        let t0 = Instant::now();
+        let call_res = self.backend.call(method, params.clone(), timeout_ms).await;
+        let elapsed_ms = t0.elapsed().as_millis() as u64;
+
+        match call_res {
+            Ok(resp) if resp.ok => {
+                if method == "state" {
+                    if let Ok(snap) = serde_json::from_value::<GameSnapshot>(resp.result.clone()) {
+                        self.state.update(snap);
+                    }
+                }
+                let post_state = self.state.current();
+                let _ = self.tracer.record_step(
+                    source,
+                    method,
+                    params,
+                    true,
+                    elapsed_ms,
+                    &post_state,
+                    None,
+                    "ok".into(),
+                );
+                Ok(resp.result)
+            }
+            Ok(resp) => {
+                let err_info = resp.error.unwrap_or(pilot_protocol::ResponseError {
+                    code: "UNKNOWN".into(),
+                    message: "bridge returned ok=false".into(),
+                });
+                let err = if err_info.code == "GAME_TIMEOUT" {
+                    PilotError::BridgeTimeout {
+                        method: method.to_string(),
+                        execution: resp.execution,
+                        message: err_info.message,
+                    }
+                } else {
+                    PilotError::BridgeRemote {
+                        code: err_info.code,
+                        execution: resp.execution,
+                        message: err_info.message,
+                    }
+                };
+                self.record_error_and_snapshot(source, method, params, elapsed_ms, &err)
+                    .await;
+                Err(err)
+            }
+            Err(err) => {
+                self.record_error_and_snapshot(source, method, params, elapsed_ms, &err)
+                    .await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn record_error_and_snapshot(
+        &self,
+        source: &str,
+        method: &str,
+        params: Value,
+        elapsed_ms: u64,
+        err: &PilotError,
+    ) {
+        let cur = self.state.current();
+        let _ = self.tracer.record_step(
+            source,
+            method,
+            params,
+            false,
+            elapsed_ms,
+            &cur,
+            Some(err.code().into()),
+            err.to_string(),
+        );
+        let _ = self.tracer.record_incident(
+            &format!("{method} failed: {err}"),
+            &self.state.recent_snapshots(),
+            &self.state.recent_events(),
+            None,
+        );
+    }
+
+    /// Event-driven wait eliminating busy HTTP polling.
+    pub async fn wait_event(
+        &self,
+        kind: &str,
+        expected_screen: Option<&str>,
+        timeout_ms: u64,
+    ) -> PilotResult<GameSnapshot> {
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let mut rx = self.subscribe_events();
+
+        // Fast-path check against current state before waiting.
+        let cur = self.state.current();
+        if Self::condition_satisfied(kind, expected_screen, &cur) {
+            return Ok(cur);
+        }
+
+        loop {
+            if self.is_cancelled() {
+                return Err(PilotError::Cancelled);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                // One final live refresh in case an event was missed.
+                let latest = self.refresh_state().await?;
+                if Self::condition_satisfied(kind, expected_screen, &latest) {
+                    return Ok(latest);
+                }
+                return Err(PilotError::BridgeTimeout {
+                    method: format!("wait_event:{kind}"),
+                    execution: ExecutionBoundary::NotStarted,
+                    message: format!("condition `{kind}` not met within {timeout_ms}ms"),
+                });
+            }
+
+            match tokio::time::timeout(remaining.min(Duration::from_millis(500)), rx.recv()).await {
+                Ok(Ok(ev)) => {
+                    let st = self.state.current();
+                    if Self::event_matches(kind, expected_screen, &ev, &st) {
+                        return Ok(st);
+                    }
+                }
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => {
+                    let st = self.refresh_state().await?;
+                    if Self::condition_satisfied(kind, expected_screen, &st) {
+                        return Ok(st);
+                    }
+                }
+                Ok(Err(broadcast::error::RecvError::Closed)) => {
+                    return Err(PilotError::BridgeDisconnected("event channel closed".into()));
+                }
+                Err(_) => {
+                    // Periodic gentle check in case bridge hasn't pushed recently.
+                    if let Ok(st) = self.refresh_state().await {
+                        if Self::condition_satisfied(kind, expected_screen, &st) {
+                            return Ok(st);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn condition_satisfied(kind: &str, expected_screen: Option<&str>, st: &GameSnapshot) -> bool {
+        match kind {
+            "loading_false" => st.loading == Some(false),
+            "loading_true" => st.loading == Some(true),
+            "screen" => expected_screen.map_or(false, |s| {
+                st.screen.as_deref().map_or(false, |cur| cur.eq_ignore_ascii_case(s))
+                    && st.loading != Some(true)
+            }),
+            "logged_in" => {
+                st.user_id.as_deref().map_or(false, |id| !id.is_empty())
+                    && st.screen.as_deref() == Some("home")
+                    && st.loading != Some(true)
+            }
+            _ => false,
+        }
+    }
+
+    fn event_matches(
+        kind: &str,
+        expected_screen: Option<&str>,
+        ev: &BridgeEvent,
+        st: &GameSnapshot,
+    ) -> bool {
+        match kind {
+            "layer_changed" => ev.kind == BridgeEventKind::LayerChanged,
+            "state_changed" => ev.kind == BridgeEventKind::StateChanged,
+            "exam_turn_ready" => ev.kind == BridgeEventKind::ExamTurnReady,
+            _ => Self::condition_satisfied(kind, expected_screen, st),
+        }
+    }
+
+    /// Automatic recovery for `ErrorSheet` and loading stalls.
+    pub async fn try_recover_if_needed(&self) -> PilotResult<bool> {
+        let _guard = self.recovery_lock.lock().await;
+        let st = self.refresh_state().await?;
+        if st.error_sheet_active != Some(true) {
+            return Ok(false);
+        }
+
+        let max_retries = self.guard.config().max_error_sheet_retries;
+        for attempt in 1..=max_retries {
+            info!(attempt, max_retries, "attempting ErrorSheet retry");
+            let _ = self
+                .call_raw(
+                    "invoke_callback",
+                    json!({
+                        "path": "Canvas/ErrorSheet(Clone)/Canvas/UIContentArea/SheetMoveRoot/SheetRoot/Buttons/ExecuteButton"
+                    }),
+                    5000,
+                    false,
+                    true,
+                    "recovery",
+                )
+                .await;
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            let after = self.refresh_state().await?;
+            if after.error_sheet_active != Some(true) {
+                return Ok(true);
+            }
+        }
+
+        self.request_handoff(
+            "error_sheet",
+            "Communication ErrorSheet persisted after max retries",
+        )
+        .await?;
+        Ok(true)
+    }
+
+    /// Trigger human handoff:
+    /// - In GUI mode: captures optional screenshot & incident snapshot, emits notification, and suspends until resumed.
+    /// - In CLI mode: captures incident snapshot and fails fast with `HANDOFF_REQUIRED`.
+    pub async fn request_handoff(&self, kind: &str, reason: &str) -> PilotResult<()> {
+        let shot_path = self
+            .call_raw("screenshot", json!({}), 4000, false, true, "handoff")
+            .await
+            .ok()
+            .and_then(|v| v.get("path").and_then(|p| p.as_str()).map(str::to_string));
+
+        let incident_path = self
+            .tracer
+            .record_incident(
+                &format!("handoff[{kind}]: {reason}"),
+                &self.state.recent_snapshots(),
+                &self.state.recent_events(),
+                shot_path.as_deref(),
+            )
+            .ok()
+            .map(|p| p.display().to_string());
+
+        match self.handoff_mode {
+            HandoffMode::CliFailFast => Err(PilotError::HandoffRequired {
+                kind: kind.to_string(),
+                reason: reason.to_string(),
+            }),
+            HandoffMode::GuiSuspend => {
+                *self.paused_handoff.write().await = Some(format!("{kind}: {reason}"));
+                let _ = self.handoff_tx.send(HandoffEvent {
+                    kind: kind.to_string(),
+                    reason: reason.to_string(),
+                    incident_path,
+                });
+                while self.paused_handoff.read().await.is_some() {
+                    if self.is_cancelled() {
+                        *self.paused_handoff.write().await = None;
+                        return Err(PilotError::Cancelled);
+                    }
+                    self.resume_notify.notified().await;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Trigger in-game `master_dump` via bridge and compile/reload `.gkmp` automatically.
+    pub async fn sync_master_pack(&self, force: bool) -> PilotResult<MasterMeta> {
+        let st = self.refresh_state().await?;
+        let live_hash = st.master_hash.clone().unwrap_or_default();
+        if !force && !self.master.needs_rebuild(&live_hash) {
+            if !self.master.is_loaded() && self.master.pack_path().exists() {
+                return self.master.load_cached();
+            }
+            return Ok(self.master.meta());
+        }
+
+        let dump_dir = self.config.data_dir.join("master_dump");
+        std::fs::create_dir_all(&dump_dir)?;
+        let abs_dump_dir = std::fs::canonicalize(&dump_dir).unwrap_or_else(|_| dump_dir.clone());
+        // Strip Windows verbatim `\\?\` prefix so .NET Path.GetFullPath handles it cleanly.
+        let dump_dir_str = abs_dump_dir
+            .to_string_lossy()
+            .trim_start_matches(r"\\?\")
+            .to_string();
+        let _ = self
+            .call(
+                "master_dump",
+                json!({ "outDir": dump_dir_str }),
+                60_000,
+                false,
+                "master_sync",
+            )
+            .await?;
+        self.master.rebuild_from_dump_dir(
+            &abs_dump_dir,
+            if live_hash.is_empty() {
+                None
+            } else {
+                Some(live_hash)
+            },
+        )
+    }
+
+    pub async fn solve_exam(&self, req: ExamSolveRequest) -> PilotResult<ExamSolveResult> {
+        if !self.master.is_loaded() && self.master.pack_path().exists() {
+            let m = Arc::clone(&self.master);
+            tokio::task::spawn_blocking(move || m.load_cached())
+                .await
+                .map_err(|e| PilotError::Master(e.to_string()))??;
+        }
+        self.solver.solve_exam(req).await
+    }
+
+    pub fn export_bundle(&self, run_id: Option<&str>, out_path: Option<&Path>) -> PilotResult<PathBuf> {
+        self.tracer.export_bundle(run_id, out_path)
+    }
+}

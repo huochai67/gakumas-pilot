@@ -1,0 +1,22 @@
+# Rust
+/target
+**/*.rs.bk
+
+# Node / UI
+/ui/node_modules
+/ui/dist
+*.log
+
+# .NET / Plugin
+/plugin/bin
+/plugin/obj
+/plugin/**/bin
+/plugin/**/obj
+Directory.Build.props
+
+# Runtime data & local traces
+/data/
+/runs/
+/.pilot/
+*.gkmp
+*.png

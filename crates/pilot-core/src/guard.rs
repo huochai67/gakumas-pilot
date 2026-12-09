@@ -1,0 +1,282 @@
+use pilot_protocol::GameSnapshot;
+use serde_json::Value;
+
+use crate::config::SafetyConfig;
+use crate::error::{PilotError, PilotResult};
+
+const JEWEL_KEYWORDS: &[&str] = &[
+    "ジュエル",
+    "有償",
+    "課金",
+    "jewel",
+    "paid",
+    "purchase_jewel",
+    "recover_ap_jewel",
+];
+
+const DESTRUCTIVE_KEYWORDS: &[&str] = &[
+    "リタイア",
+    "破棄",
+    "削除",
+    "retire",
+    "discard",
+    "delete_save",
+    "abandon",
+];
+
+/// Every mutating call passes through `SafetyGuard::check` before reaching `GameBackend`.
+#[derive(Debug, Clone)]
+pub struct ActionRequest<'a> {
+    pub method: &'a str,
+    pub params: &'a Value,
+    pub confirm_danger: bool,
+    pub is_recovery_action: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SafetyDecision {
+    Allow,
+    Block { reason: String },
+}
+
+pub struct SafetyGuard {
+    cfg: SafetyConfig,
+}
+
+impl SafetyGuard {
+    pub fn new(cfg: SafetyConfig) -> Self {
+        Self { cfg }
+    }
+
+    pub fn config(&self) -> &SafetyConfig {
+        &self.cfg
+    }
+
+    /// Evaluate whether `req` is permitted given the latest `GameSnapshot`.
+    /// This layer cannot be bypassed by Lua scripts or default CLI calls.
+    pub fn check(&self, req: &ActionRequest<'_>, state: &GameSnapshot) -> SafetyDecision {
+        // Read-only methods are always safe.
+        if is_read_only_method(req.method) {
+            return SafetyDecision::Allow;
+        }
+
+        // 1. Block non-recovery writes while ErrorSheet is active so we never click behind modals.
+        if state.error_sheet_active == Some(true) && !req.is_recovery_action {
+            return SafetyDecision::Block {
+                reason: "ErrorSheet is active; only error recovery actions are allowed".into(),
+            };
+        }
+
+        // 2. Block dangerous jewel spending unless explicitly confirmed.
+        // Navigation-only calls (`screen_goto`, `shop_enter`, `exchange_enter`) do not spend jewels.
+        if self.cfg.block_jewel_spend && !req.confirm_danger {
+            if is_jewel_spend_method(req.method, req.params) {
+                return SafetyDecision::Block {
+                    reason: format!(
+                        "method `{}` may consume jewels (pass confirm_danger=true or allow free pack only)",
+                        req.method
+                    ),
+                };
+            }
+            if !is_navigation_only_method(req.method)
+                && contains_any_keyword(req.params, JEWEL_KEYWORDS)
+            {
+                return SafetyDecision::Block {
+                    reason: "target path/parameters contain blocked jewel/payment keyword".into(),
+                };
+            }
+        }
+
+        // 3. Block destructive / retire / discard actions unless explicitly confirmed.
+        if self.cfg.block_destructive && !req.confirm_danger {
+            if is_destructive_method(req.method)
+                || contains_any_keyword(req.params, DESTRUCTIVE_KEYWORDS)
+            {
+                return SafetyDecision::Block {
+                    reason: format!(
+                        "destructive action `{}` blocked by SafetyGuard",
+                        req.method
+                    ),
+                };
+            }
+        }
+
+        // 4. Protect deep sub-screens from direct `screen_goto home` crash.
+        if req.method == "screen_goto" {
+            let target = req
+                .params
+                .get("screen")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if target.eq_ignore_ascii_case("home")
+                && state.screen.as_deref() == Some("support_detail")
+            {
+                return SafetyDecision::Block {
+                    reason: "cannot screen_goto home directly from support_detail; press BackButton first".into(),
+                };
+            }
+        }
+
+        SafetyDecision::Allow
+    }
+
+    pub fn enforce(&self, req: &ActionRequest<'_>, state: &GameSnapshot) -> PilotResult<()> {
+        match self.check(req, state) {
+            SafetyDecision::Allow => Ok(()),
+            SafetyDecision::Block { reason } => Err(PilotError::SafetyBlocked {
+                method: req.method.to_string(),
+                reason,
+            }),
+        }
+    }
+}
+
+pub fn is_read_only_method(method: &str) -> bool {
+    matches!(
+        method,
+        "state"
+            | "account"
+            | "item_list"
+            | "daily_state"
+            | "shop_list"
+            | "exchange_list"
+            | "exchange_items"
+            | "mission_list"
+            | "gift_list"
+            | "pvp_state"
+            | "club_state"
+            | "capsule_state"
+            | "support_list"
+            | "layout"
+            | "find"
+            | "screenshot"
+            | "debug_button"
+            | "produce_state"
+            | "produce_schedule"
+            | "exam_state"
+            | "exam_hand"
+            | "master_info"
+    )
+}
+
+fn is_navigation_only_method(method: &str) -> bool {
+    matches!(
+        method,
+        "screen_goto" | "shop_enter" | "exchange_enter" | "pvp_enter" | "club_enter" | "capsule_enter" | "support_enter"
+    )
+}
+
+fn is_jewel_spend_method(method: &str, params: &Value) -> bool {
+    match method {
+        "shop_buy_item" => {
+            // Allow explicitly tagged free packs (price == 0 or free == true).
+            let is_free = params.get("freeOnly").and_then(|v| v.as_bool()) == Some(true)
+                || params.get("price").and_then(|v| v.as_i64()) == Some(0);
+            !is_free
+        }
+        "gasha_draw" | "ap_recover_jewel" => true,
+        _ => false,
+    }
+}
+
+fn is_destructive_method(method: &str) -> bool {
+    matches!(
+        method,
+        "produce_retire" | "produce_discard" | "account_delete"
+    )
+}
+
+fn contains_any_keyword(val: &Value, keywords: &[&str]) -> bool {
+    match val {
+        Value::String(s) => {
+            let lower = s.to_lowercase();
+            keywords.iter().any(|kw| lower.contains(&kw.to_lowercase()))
+        }
+        Value::Array(arr) => arr.iter().any(|v| contains_any_keyword(v, keywords)),
+        Value::Object(map) => map.values().any(|v| contains_any_keyword(v, keywords)),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn blocks_jewel_spend_and_allows_free_pack() {
+        let guard = SafetyGuard::new(SafetyConfig::default());
+        let st = GameSnapshot::default();
+
+        let paid = ActionRequest {
+            method: "shop_buy_item",
+            params: &json!({"name": "Starter Pack", "price": 500}),
+            confirm_danger: false,
+            is_recovery_action: false,
+        };
+        assert!(matches!(guard.check(&paid, &st), SafetyDecision::Block { .. }));
+
+        let free = ActionRequest {
+            method: "shop_buy_item",
+            params: &json!({"name": "Weekly Free Pack", "freeOnly": true}),
+            confirm_danger: false,
+            is_recovery_action: false,
+        };
+        assert_eq!(guard.check(&free, &st), SafetyDecision::Allow);
+    }
+
+    #[test]
+    fn blocks_click_on_retire_or_jewel_text() {
+        let guard = SafetyGuard::new(SafetyConfig::default());
+        let st = GameSnapshot::default();
+
+        let retire = ActionRequest {
+            method: "click_path",
+            params: &json!({"path": "SheetRoot/Buttons/リタイアButton"}),
+            confirm_danger: false,
+            is_recovery_action: false,
+        };
+        assert!(matches!(guard.check(&retire, &st), SafetyDecision::Block { .. }));
+    }
+
+    #[test]
+    fn blocks_writes_during_error_sheet_unless_recovery() {
+        let guard = SafetyGuard::new(SafetyConfig::default());
+        let st = GameSnapshot {
+            error_sheet_active: Some(true),
+            ..Default::default()
+        };
+
+        let normal = ActionRequest {
+            method: "daily_collect_money",
+            params: &json!({}),
+            confirm_danger: false,
+            is_recovery_action: false,
+        };
+        assert!(matches!(guard.check(&normal, &st), SafetyDecision::Block { .. }));
+
+        let recovery = ActionRequest {
+            method: "invoke_callback",
+            params: &json!({"path": "Canvas/ErrorSheet(Clone)/Canvas/UIContentArea/SheetMoveRoot/SheetRoot/Buttons/ExecuteButton"}),
+            confirm_danger: false,
+            is_recovery_action: true,
+        };
+        assert_eq!(guard.check(&recovery, &st), SafetyDecision::Allow);
+    }
+
+    #[test]
+    fn blocks_direct_home_jump_from_support_detail() {
+        let guard = SafetyGuard::new(SafetyConfig::default());
+        let st = GameSnapshot {
+            screen: Some("support_detail".into()),
+            ..Default::default()
+        };
+        let jump = ActionRequest {
+            method: "screen_goto",
+            params: &json!({"screen": "home"}),
+            confirm_danger: false,
+            is_recovery_action: false,
+        };
+        assert!(matches!(guard.check(&jump, &st), SafetyDecision::Block { .. }));
+    }
+}
