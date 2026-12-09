@@ -311,6 +311,50 @@ async fn read_run_steps(
     Ok(out)
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ScreenshotDto {
+    width: u64,
+    height: u64,
+    bytes: u64,
+    data_url: String,
+}
+
+#[tauri::command]
+async fn capture_screenshot(state: State<'_, AppState>) -> Result<ScreenshotDto, String> {
+    let v = state
+        .engine
+        .call("screenshot", json!({}), 10_000, false, "gui")
+        .await
+        .map_err(|e| e.to_string())?;
+    let b64 = v
+        .get("pngBase64")
+        .or_else(|| v.get("base64"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            let note = v.get("note").and_then(Value::as_str).unwrap_or("empty pngBase64");
+            format!("in-memory screenshot unavailable: {note}")
+        })?;
+    let width = v.get("width").and_then(Value::as_u64).unwrap_or(0);
+    let height = v.get("height").and_then(Value::as_u64).unwrap_or(0);
+    let bytes = v
+        .get("bytes")
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| (b64.len() * 3 / 4) as u64);
+    let data_url = if b64.starts_with("data:") {
+        b64.to_string()
+    } else {
+        format!("data:image/png;base64,{b64}")
+    };
+    Ok(ScreenshotDto {
+        width,
+        height,
+        bytes,
+        data_url,
+    })
+}
+
 fn safe_script_join(base: &Path, rel: &str) -> Result<PathBuf, String> {
     let cleaned = rel.replace('\\', "/");
     if cleaned.starts_with('/') || cleaned.contains("..") {
@@ -610,6 +654,7 @@ fn main() {
             solve_live_exam,
             list_runs,
             read_run_steps,
+            capture_screenshot,
         ])
         .run(tauri::generate_context!())
         .expect("error while running gakumas-pilot tauri app");

@@ -597,14 +597,13 @@ namespace GakumasPilotBridge
 
         internal static object TakeScreenshot()
         {
-            string dir = Path.Combine(Paths.BepInExRootPath, "pilot-shots");
-            Directory.CreateDirectory(dir);
-            string file = Path.Combine(dir, $"shot_{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}.png");
             try
             {
                 var tex = ScreenCapture.CaptureScreenshotAsTexture();
                 if (tex != null)
                 {
+                    int w = tex.width;
+                    int h = tex.height;
                     var ic = Type.GetType("UnityEngine.ImageConversion, UnityEngine.ImageConversionModule");
                     var enc = ic?.GetMethod("EncodeToPNG", new[] { typeof(Texture2D) });
                     if (enc?.Invoke(null, new object[] { tex }) is Il2CppInterop.Runtime.InteropTypes.Arrays.Il2CppStructArray<byte> arr && arr.Length > 0)
@@ -612,14 +611,19 @@ namespace GakumasPilotBridge
                         var bytes = new byte[arr.Length];
                         for (int i = 0; i < arr.Length; i++) bytes[i] = arr[i];
                         UnityEngine.Object.Destroy(tex);
-                        File.WriteAllBytes(file, bytes);
-                        return new { path = file, width = Screen.width, height = Screen.height };
+                        return new
+                        {
+                            width = w > 0 ? w : Screen.width,
+                            height = h > 0 ? h : Screen.height,
+                            bytes = bytes.Length,
+                            pngBase64 = Convert.ToBase64String(bytes)
+                        };
                     }
                     UnityEngine.Object.Destroy(tex);
                 }
             }
             catch { }
-            return new { path = "", width = Screen.width, height = Screen.height, note = "screenshot capture unavailable on this frame" };
+            return new { width = Screen.width, height = Screen.height, bytes = 0, pngBase64 = "", note = "screenshot capture unavailable on this frame" };
         }
 
         internal static object DumpMasterTables(string tablesRaw, string outDir, int limit)

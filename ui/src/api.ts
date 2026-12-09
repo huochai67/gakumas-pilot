@@ -124,6 +124,13 @@ export interface RunStepEntry {
   summary?: string;
 }
 
+export interface ScreenshotDto {
+  width: number;
+  height: number;
+  bytes: number;
+  dataUrl: string;
+}
+
 export const api = {
   getStatus: () => invoke<RunStatusDto>("get_status"),
   connectBridge: () => invoke<unknown>("connect_bridge"),
@@ -152,4 +159,5 @@ export const api = {
   listRuns: (limit?: number) => invoke<RunEntryDto[]>("list_runs", { limit }),
   readRunSteps: (runId: string, tail?: number) =>
     invoke<RunStepEntry[]>("read_run_steps", { runId, tail }),
+  captureScreenshot: () => invoke<ScreenshotDto>("capture_screenshot"),
 };

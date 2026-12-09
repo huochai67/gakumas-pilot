@@ -19,7 +19,7 @@ import {
   Briefcase,
   X,
 } from "lucide-react";
-import { api, LuaRunOutput, RunStatusDto, ScriptEntry } from "../api";
+import { api, LuaRunOutput, RunStatusDto, ScreenshotDto, ScriptEntry } from "../api";
 import { Badge, Card, CardHeader, MetricTile } from "../components/ui";
 
 interface OverviewViewProps {
@@ -125,7 +125,8 @@ export function OverviewView({
   onOpenLua,
   notify,
 }: OverviewViewProps) {
-  const [screenshotSrc, setScreenshotSrc] = useState<string | null>(null);
+  const [screenshot, setScreenshot] = useState<ScreenshotDto | null>(null);
+  const [zoomed, setZoomed] = useState(false);
   const [capturing, setCapturing] = useState(false);
   const [syncing, setSyncing] = useState(false);
 
@@ -140,14 +141,9 @@ export function OverviewView({
     }
     setCapturing(true);
     try {
-      const res = (await api.callBridge("screenshot", {})) as Record<string, unknown>;
-      const b64 = (res?.base64 || res?.pngBase64 || res?.data) as string | undefined;
-      if (b64) {
-        setScreenshotSrc(b64.startsWith("data:") ? b64 : `data:image/png;base64,${b64}`);
-        notify("实时游戏画面已捕获", "success");
-      } else {
-        notify("截图返回数据为空", "error");
-      }
+      const shot = await api.captureScreenshot();
+      setScreenshot(shot);
+      notify(`已捕获游戏画面 (${shot.width}×${shot.height})`, "success");
     } catch (e) {
       notify(`截图失败: ${e}`, "error");
     } finally {
@@ -377,14 +373,15 @@ export function OverviewView({
             </div>
           </Card>
 
-          {screenshotSrc && (
+          {screenshot && (
             <Card>
               <CardHeader
-                title="实时游戏截图"
+                title={`实时游戏截图 (${screenshot.width}×${screenshot.height})`}
+                subtitle={`纯内存直出 · ${(screenshot.bytes / 1024).toFixed(1)} KB PNG（不落盘）`}
                 icon={<Camera className="h-4 w-4 text-rose-400" />}
                 action={
                   <button
-                    onClick={() => setScreenshotSrc(null)}
+                    onClick={() => setScreenshot(null)}
                     className="rounded p-1 text-zinc-400 hover:bg-white/10 hover:text-zinc-100"
                   >
                     <X className="h-3.5 w-3.5" />
@@ -393,15 +390,30 @@ export function OverviewView({
               />
               <div className="p-3">
                 <img
-                  src={screenshotSrc}
+                  src={screenshot.dataUrl}
                   alt="Game preview"
-                  className="max-h-56 w-full rounded-lg border border-white/10 object-contain bg-black"
+                  onClick={() => setZoomed(true)}
+                  title="点击查看大图"
+                  className="max-h-64 w-full cursor-zoom-in rounded-lg border border-white/10 bg-black object-contain transition hover:opacity-95"
                 />
               </div>
             </Card>
           )}
         </div>
       </div>
+
+      {zoomed && screenshot && (
+        <div
+          onClick={() => setZoomed(false)}
+          className="fixed inset-0 z-50 flex cursor-zoom-out items-center justify-center bg-black/85 p-6 backdrop-blur-sm"
+        >
+          <img
+            src={screenshot.dataUrl}
+            alt="Game preview full"
+            className="max-h-full max-w-full rounded-xl border border-white/15 shadow-2xl"
+          />
+        </div>
+      )}
 
       {/* Console Output Card */}
       {luaOutput && (
