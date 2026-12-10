@@ -66,7 +66,7 @@
 ---@field adv fun(params: { op: string, value?: boolean }): table
 ---@field daily_collect_money fun(): table
 ---@field work_select fun(params: { work: string }): table
----@field work_start fun(params?: { durationIndex?: integer }): table
+---@field work_start fun(params?: { durationIndex?: integer, characterId?: string }): table
 ---@field gift_receive fun(params?: { giftId?: string }): table
 ---@field mission_receive fun(): table
 ---@field shop_enter fun(params?: { target?: string }): table
@@ -80,6 +80,7 @@
 ---@field club_enter fun(): table
 ---@field club_receive fun(): table
 ---@field club_request fun(): table
+---@field club_select_item fun(params: { itemId?: string, name?: string, index?: integer }): table
 ---@field club_donate fun(): table
 ---@field capsule_enter fun(): table
 ---@field capsule_draw fun(params: { kind: string }): table

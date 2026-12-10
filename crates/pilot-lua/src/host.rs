@@ -62,6 +62,12 @@ pub struct ScriptUiDescriptor {
     pub icon: Option<String>,
     #[serde(default)]
     pub placement: Option<String>,
+    #[serde(default)]
+    pub poll_ms: Option<u64>,
+    #[serde(default)]
+    pub live_readers: Vec<String>,
+    #[serde(default)]
+    pub order: Option<i32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -99,6 +105,7 @@ pub struct UiActionOutput {
     pub result: Value,
     pub message: Option<String>,
     pub tone: Option<String>,
+    pub open_lua: Option<String>,
     pub ui_tree: Option<Value>,
 }
 
@@ -342,11 +349,24 @@ impl LuaRunner {
                         .ok()
                         .flatten()
                         .or_else(|| Some("sidebar".to_string()));
+                    let poll_ms = utbl.get::<Option<u64>>("pollMs").ok().flatten();
+                    let order = utbl.get::<Option<i32>>("order").ok().flatten();
+                    let mut live_readers = Vec::new();
+                    if let Ok(LuaValue::Table(rtbl)) = utbl.get::<LuaValue>("liveReaders") {
+                        for rv in rtbl.sequence_values::<String>().flatten() {
+                            if is_allowed_ui_reader(&rv) {
+                                live_readers.push(rv);
+                            }
+                        }
+                    }
                     Some(ScriptUiDescriptor {
                         title,
                         subtitle,
                         icon,
                         placement,
+                        poll_ms,
+                        live_readers,
+                        order,
                     })
                 } else {
                     None
@@ -369,7 +389,9 @@ impl LuaRunner {
     }
 
     /// Renders a Mode-2 script SDUI tree in an offline, fast, bridge-less Lua VM.
-    pub fn render_script_ui(
+    /// When `connected == true` and the script declares allowlisted `ui.liveReaders`,
+    /// Rust fetches those read-only snapshots concurrently before invoking `ui.render(ctx)`.
+    pub async fn render_script_ui(
         &self,
         rel_or_abs: &str,
         snapshot: Value,
@@ -383,6 +405,29 @@ impl LuaRunner {
             .unwrap_or(&path)
             .to_string_lossy()
             .replace('\\', "/");
+
+        // Pre-scan declared liveReaders synchronously so we can await bridge reads
+        // without holding a non-Send Lua VM across `.await`.
+        let readers = self.extract_ui_live_readers(&source, &label);
+        let mut live_map = Map::new();
+        if connected && !readers.is_empty() {
+            for method in readers {
+                if let Ok(val) = self
+                    .engine
+                    .call(&method, json!({}), 3_000, false, "ui-render")
+                    .await
+                {
+                    live_map.insert(method, val);
+                }
+            }
+        }
+        let exam_session = serde_json::to_value(self.engine.exam_session_info())
+            .unwrap_or(Value::Null);
+        let scripts_list = self
+            .list_scripts()
+            .ok()
+            .and_then(|v| serde_json::to_value(v).ok())
+            .unwrap_or_else(|| json!([]));
 
         let lua = Lua::new();
         let logs = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -414,11 +459,44 @@ impl LuaRunner {
                 "snapshot": snapshot,
                 "connected": connected,
                 "busy": busy,
+                "live": Value::Object(live_map),
+                "examSession": exam_session,
+                "scripts": scripts_list,
             }))
             .map_err(map_lua_err)?;
 
         let tree_val: LuaValue = render_fn.call(ctx).map_err(map_lua_err)?;
-        Ok(serde_json::to_value(&tree_val).unwrap_or(Value::Null))
+        let mut tree_json = serde_json::to_value(&tree_val).unwrap_or(Value::Null);
+        normalize_sdui_tree(&mut tree_json);
+        Ok(tree_json)
+    }
+
+    fn extract_ui_live_readers(&self, source: &str, label: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let lua = Lua::new();
+        let logs = Arc::new(Mutex::new(Vec::<String>::new()));
+        if configure_package_path(&lua, &self.scripts_dir).is_err() {
+            return out;
+        }
+        let Ok(pilot_mod) = build_local_pilot_module(&lua, Arc::clone(&self.config_store), logs)
+        else {
+            return out;
+        };
+        if register_pilot_global(&lua, pilot_mod).is_err() {
+            return out;
+        }
+        if let Ok(LuaValue::Table(tbl)) = lua.load(source).set_name(label).eval::<LuaValue>() {
+            if let Ok(LuaValue::Table(utbl)) = tbl.get::<LuaValue>("ui") {
+                if let Ok(LuaValue::Table(rtbl)) = utbl.get::<LuaValue>("liveReaders") {
+                    for rv in rtbl.sequence_values::<String>().flatten() {
+                        if is_allowed_ui_reader(&rv) {
+                            out.push(rv);
+                        }
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Executes a Mode-2 `ui.on_action(ctx, action, payload)` callback with full guarded `pilot.*`
@@ -499,11 +577,16 @@ impl LuaRunner {
             .get("tone")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
+        let open_lua = result_json
+            .get("openLua")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
 
         let fresh_snap = serde_json::to_value(self.engine.state_store().current())
             .unwrap_or(Value::Null);
         let ui_tree = self
             .render_script_ui(&label, fresh_snap, connected, false)
+            .await
             .ok();
         let collected_logs = logs.lock().unwrap().clone();
 
@@ -514,6 +597,7 @@ impl LuaRunner {
             result: result_json,
             message,
             tone,
+            open_lua,
             ui_tree,
         })
     }
@@ -539,6 +623,53 @@ impl LuaRunner {
         self.config_store
             .load_merged(&ns, defaults.as_ref(), None, false)
     }
+}
+
+fn normalize_sdui_tree(val: &mut Value) {
+    const ARRAY_KEYS: &[&str] = &[
+        "children",
+        "items",
+        "tiles",
+        "pills",
+        "badges",
+        "options",
+        "rows",
+        "columnsSpec",
+    ];
+    match val {
+        Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                if ARRAY_KEYS.contains(&k.as_str()) {
+                    if let Value::Object(m) = v {
+                        if m.is_empty() {
+                            *v = Value::Array(Vec::new());
+                            continue;
+                        }
+                    }
+                }
+                normalize_sdui_tree(v);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                normalize_sdui_tree(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_allowed_ui_reader(method: &str) -> bool {
+    matches!(
+        method,
+        "produce_state"
+            | "exam_state"
+            | "daily_state"
+            | "club_state"
+            | "pvp_state"
+            | "capsule_state"
+            | "account"
+    )
 }
 
 fn register_pilot_global(lua: &Lua, pilot_mod: Table) -> PilotResult<()> {
@@ -907,6 +1038,7 @@ fn build_pilot_module(
         "club_enter",
         "club_receive",
         "club_request",
+        "club_select_item",
         "club_donate",
         "capsule_enter",
         "capsule_draw",
@@ -1646,6 +1778,7 @@ return M
         // 2. Render offline SDUI
         let tree0 = runner
             .render_script_ui("daily/demo_shop.lua", json!({}), false, false)
+            .await
             .unwrap();
         assert_eq!(tree0["title"], "模式: recommended");
         assert_eq!(tree0["children"][0]["text"], "count=0");
@@ -1719,6 +1852,7 @@ return M
 
         let tree = runner
             .render_script_ui("daily/shop.lua", json!({}), false, false)
+            .await
             .unwrap();
         assert_eq!(tree["type"], "column");
 
@@ -1769,6 +1903,69 @@ return M
         assert_eq!(persisted["dailyBuyMode"], "custom");
         assert_eq!(persisted["whitelist"], json!(["ボーカルノート"]));
         assert_eq!(persisted["keywords"], json!(["ノート"]));
+
+        // Also verify produce/run_produce.lua Lua SDUI + club/work manifests!
+        let manifests = runner.discover_manifests().unwrap();
+        let club_m = manifests.iter().find(|m| m.id == "daily.club").unwrap();
+        assert!(club_m.config_schema.iter().any(|f| f.key == "requestItem"));
+        let work_m = manifests.iter().find(|m| m.id == "daily.work").unwrap();
+        let pref_field = work_m
+            .config_schema
+            .iter()
+            .find(|f| f.key == "preferredCharacter")
+            .unwrap();
+        assert!(pref_field
+            .description
+            .as_deref()
+            .unwrap_or("")
+            .contains("绝好调"));
+
+        let prod_m = manifests.iter().find(|m| m.id == "produce.run").unwrap();
+        let prod_ui = prod_m.ui.as_ref().expect("produce.run must expose Lua SDUI");
+        assert_eq!(prod_ui.title, "培育 & 考试");
+        assert_eq!(prod_ui.placement.as_deref(), Some("sidebar"));
+        assert_eq!(prod_ui.poll_ms, Some(2200));
+        assert!(prod_ui.live_readers.contains(&"produce_state".to_string()));
+        assert!(prod_ui.live_readers.contains(&"exam_state".to_string()));
+
+        let prod_tree = runner
+            .render_script_ui("produce/run_produce.lua", json!({}), false, false)
+            .await
+            .unwrap();
+        assert_eq!(prod_tree["type"], "column");
+        assert_eq!(prod_tree["children"][1]["type"], "split");
+        // Verify empty Lua tables inside SDUI (e.g. hand tiles when not in exam) are normalized to JSON arrays []
+        let right_children = prod_tree["children"][1]["right"]["children"]
+            .as_array()
+            .expect("right children must be array");
+        let hand_grid = right_children
+            .iter()
+            .find(|n| n["type"] == "tile_grid")
+            .expect("tile_grid present");
+        assert!(
+            hand_grid["tiles"].is_array(),
+            "empty Lua tiles table must normalize to JSON array, got: {}",
+            hand_grid["tiles"]
+        );
+
+        let p_act = runner
+            .invoke_script_ui_action(
+                "produce/run_produce.lua",
+                "set_budget",
+                json!({ "value": 1200 }),
+                false,
+                json!({}),
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(p_act.tone.as_deref(), Some("info"));
+        let prod_cfg = runner
+            .config_store()
+            .load_raw("produce.run")
+            .unwrap()
+            .unwrap();
+        assert_eq!(prod_cfg["solverBudgetMs"], 1200);
 
         let _ = fs::remove_dir_all(&tmp);
     }

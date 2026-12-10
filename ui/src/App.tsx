@@ -19,7 +19,6 @@ import {
 import {
   api,
   BridgeEvent,
-  ExamSessionSummary,
   LuaRunOutput,
   PilotConfig,
   RunStatusDto,
@@ -28,7 +27,6 @@ import {
 } from "./api";
 import { Badge, ToastItem, ToastLevel, ToastStack } from "./components/ui";
 import { OverviewView } from "./views/OverviewView";
-import { ProduceView } from "./views/ProduceView";
 import { RunsView } from "./views/RunsView";
 import { LuaStudioView } from "./views/LuaStudioView";
 import { InspectorView } from "./views/InspectorView";
@@ -38,7 +36,6 @@ import { ScriptUiView } from "./views/ScriptUiView";
 
 type NavKey =
   | "overview"
-  | "produce"
   | "configs"
   | "runs"
   | "lua"
@@ -53,7 +50,6 @@ const NAV_ITEMS: {
   icon: React.ComponentType<{ className?: string }>;
 }[] = [
   { id: "overview", label: "总览 & 日常", sub: "控制中心与日常闭环", icon: LayoutDashboard },
-  { id: "produce", label: "培育 & 考试", sub: "Open-GNRPA 实时求解", icon: Sparkles },
   { id: "configs", label: "脚本配置", sub: "声明式策略与 JSON", icon: SlidersHorizontal },
   { id: "runs", label: "运行记录", sub: "任务轨迹与排障导出", icon: Clock },
   { id: "lua", label: "Lua 策略台", sub: "热重载编辑器与调试", icon: Code2 },
@@ -89,11 +85,6 @@ export default function App() {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [busy, setBusy] = useState<boolean>(false);
 
-  // Produce & Exam live state
-  const [produceState, setProduceState] = useState<Record<string, any> | null>(null);
-  const [examState, setExamState] = useState<Record<string, any> | null>(null);
-  const [examSession, setExamSession] = useState<ExamSessionSummary | null>(null);
-
   const toastSeq = useRef(1);
 
   const notify = useCallback((message: string, level: ToastLevel = "info") => {
@@ -112,25 +103,6 @@ export default function App() {
       // ignore transient errors
     }
   }, []);
-
-  const refreshProduceAndExam = useCallback(async () => {
-    try {
-      const [sess, ps, ex] = await Promise.all([
-        api.getExamSession().catch(() => null),
-        status?.connected
-          ? api.callBridge("produce_state", {}).catch(() => null)
-          : Promise.resolve(null),
-        status?.connected
-          ? api.callBridge("exam_state", {}).catch(() => null)
-          : Promise.resolve(null),
-      ]);
-      if (sess) setExamSession(sess);
-      if (ps && typeof ps === "object") setProduceState(ps as Record<string, any>);
-      if (ex && typeof ex === "object") setExamState(ex as Record<string, any>);
-    } catch {
-      // ignore
-    }
-  }, [status?.connected]);
 
   const reloadManifests = useCallback(async () => {
     try {
@@ -187,13 +159,6 @@ export default function App() {
       unlistenHo.then((f) => f());
     };
   }, [loadAll, notify]);
-
-  useEffect(() => {
-    if (nav !== "produce") return;
-    refreshProduceAndExam();
-    const t = setInterval(refreshProduceAndExam, 2200);
-    return () => clearInterval(t);
-  }, [nav, refreshProduceAndExam]);
 
   const handleOpenScript = async (relPath: string, switchTab = false) => {
     setSelectedScript(relPath);
@@ -255,9 +220,9 @@ export default function App() {
     }
   };
 
-  const extensionManifests = manifests.filter(
-    (m) => m.ui && m.ui.placement !== "hidden",
-  );
+  const extensionManifests = manifests
+    .filter((m) => m.ui && m.ui.placement !== "hidden")
+    .sort((a, b) => (a.ui?.order ?? 100) - (b.ui?.order ?? 100) || a.relPath.localeCompare(b.relPath));
   const activeExtension = nav.startsWith("ext:")
     ? extensionManifests.find((m) => `ext:${m.relPath}` === nav) ?? null
     : null;
@@ -523,21 +488,6 @@ export default function App() {
               busy={busy}
               onRefreshStatus={refreshStatus}
               onOpenConfig={handleOpenConfig}
-              onOpenLua={(p) => handleOpenScript(p, true)}
-              notify={notify}
-            />
-          )}
-
-          {nav === "produce" && (
-            <ProduceView
-              status={status}
-              produceState={produceState}
-              examState={examState}
-              examSession={examSession}
-              scripts={scripts}
-              busy={busy}
-              onRefresh={refreshProduceAndExam}
-              onRunScript={handleRunScript}
               onOpenLua={(p) => handleOpenScript(p, true)}
               notify={notify}
             />

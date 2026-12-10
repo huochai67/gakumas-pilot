@@ -82,7 +82,7 @@ namespace GakumasPilotBridge
                 case "loading_hide": return Msg(PresenterUtil.DismissLoading());
                 case "daily_collect_money": return Msg(GameActions.DailyCollectMoney());
                 case "work_select": return Msg(GameActions.WorkSelect(Str(p, "work")));
-                case "work_start": return Msg(GameActions.WorkStart(Int(p, "durationIndex")));
+                case "work_start": return Msg(GameActions.WorkStart(Int(p, "durationIndex", -1), Str(p, "characterId")));
                 case "gift_receive": return Msg(GameActions.GiftReceive(Str(p, "giftId")));
                 case "mission_receive": return Msg(GameActions.MissionReceive());
                 case "shop_enter": return Msg(GameActions.ShopEnter(Str(p, "target", "top")));
@@ -95,6 +95,7 @@ namespace GakumasPilotBridge
                 case "club_enter": return Msg(GameActions.ClubEnter());
                 case "club_receive": return Msg(GameActions.ClubReceive());
                 case "club_request": return Msg(GameActions.ClubRequest());
+                case "club_select_item": return Msg(GameActions.ClubSelectItem(Str(p, "itemId"), Str(p, "name"), Int(p, "index", -1)));
                 case "club_donate": return Msg(GameActions.ClubDonate());
                 case "capsule_enter": return Msg(GameActions.CapsuleEnter());
                 case "capsule_draw": return Msg(GameActions.CapsuleDraw(Str(p, "kind", "friend")));

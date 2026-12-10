@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import {
   AlertTriangle,
   Code2,
+  Flame,
   Info,
   Loader2,
   RefreshCw,
@@ -9,7 +10,7 @@ import {
   Terminal,
 } from "lucide-react";
 import { api, ScriptManifest, SduiNode, UiActionOutput } from "../api";
-import { Badge, Card, CardHeader, MetricTile } from "../components/ui";
+import { Badge, Card, CardHeader, MetricTile, StatProgressBar } from "../components/ui";
 
 interface ScriptUiViewProps {
   manifest: ScriptManifest;
@@ -23,12 +24,69 @@ interface ScriptUiViewProps {
 
 type BadgeTone = "neutral" | "emerald" | "rose" | "amber" | "sky" | "indigo";
 
+function asArray<T>(v: unknown): T[] {
+  return Array.isArray(v) ? (v as T[]) : [];
+}
+
 function asTone(t?: string): BadgeTone {
   if (t === "violet" || t === "indigo") return "indigo";
   if (t === "emerald" || t === "rose" || t === "amber" || t === "sky") {
     return t;
   }
   return "neutral";
+}
+
+function progressColor(tone?: string) {
+  switch (tone) {
+    case "rose":
+      return "bg-gradient-to-r from-rose-500 to-pink-400";
+    case "sky":
+      return "bg-gradient-to-r from-sky-500 to-cyan-400";
+    case "amber":
+      return "bg-gradient-to-r from-amber-500 to-yellow-400";
+    case "emerald":
+      return "bg-gradient-to-r from-emerald-500 to-teal-400";
+    default:
+      return "bg-gradient-to-r from-rose-500 via-pink-500 to-indigo-500";
+  }
+}
+
+function pillClasses(tone?: string, highlight?: boolean, muted?: boolean) {
+  let base = "border-white/[0.08] bg-white/[0.04] text-zinc-200";
+  let ring = "";
+  if (tone === "rose") {
+    base = "border-rose-500/35 bg-rose-500/20 text-rose-200";
+    ring = "ring-2 ring-rose-400";
+  } else if (tone === "sky") {
+    base = "border-sky-500/35 bg-sky-500/20 text-sky-200";
+    ring = "ring-2 ring-sky-400";
+  } else if (tone === "amber") {
+    base = "border-amber-500/35 bg-amber-500/20 text-amber-200";
+    ring = "ring-2 ring-amber-400";
+  } else if (tone === "emerald") {
+    base = "border-emerald-500/35 bg-emerald-500/20 text-emerald-200";
+    ring = "ring-2 ring-emerald-400";
+  } else if (tone === "indigo" || tone === "violet") {
+    base = "border-indigo-400/35 bg-indigo-500/20 text-indigo-200";
+    ring = "ring-2 ring-indigo-400";
+  }
+  return `${base} ${highlight ? ring : ""} ${muted ? "opacity-35" : ""}`;
+}
+
+function tileClasses(tone?: string, highlight?: boolean, muted?: boolean) {
+  if (highlight || tone === "indigo" || tone === "violet") {
+    return "border-indigo-400/70 bg-indigo-500/15 shadow-lg shadow-indigo-950/50";
+  }
+  if (tone === "emerald") {
+    return "border-emerald-500/30 bg-emerald-500/[0.07]";
+  }
+  if (tone === "sky") {
+    return "border-sky-500/30 bg-sky-500/10";
+  }
+  if (tone === "rose") {
+    return "border-rose-500/35 bg-rose-500/10";
+  }
+  return `border-white/[0.06] bg-black/30 ${muted ? "opacity-55" : ""}`;
 }
 
 function buttonClasses(tone?: string) {
@@ -42,8 +100,9 @@ function buttonClasses(tone?: string) {
       return "border border-amber-500/35 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25";
     case "sky":
       return "border border-sky-500/35 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25";
+    case "indigo":
     case "violet":
-      return "border border-violet-500/35 bg-violet-500/15 text-violet-200 hover:bg-violet-500/25";
+      return "border border-indigo-400/35 bg-indigo-500/15 text-indigo-200 hover:bg-indigo-500/25";
     default:
       return "border border-white/[0.1] bg-white/[0.045] text-zinc-200 hover:bg-white/[0.09]";
   }
@@ -64,25 +123,42 @@ export function ScriptUiView({
   const [lastOutput, setLastOutput] = useState<UiActionOutput | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [inputDrafts, setInputDrafts] = useState<Record<string, string>>({});
+  const [sliderDrafts, setSliderDrafts] = useState<Record<string, number>>({});
 
-  const loadTree = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const next = await api.renderScriptUi(manifest.relPath);
-      setTree(next);
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setLoading(false);
-    }
-  }, [manifest.relPath]);
+  const loadTree = useCallback(
+    async (silent = false) => {
+      if (!silent) setLoading(true);
+      setError(null);
+      try {
+        const next = await api.renderScriptUi(manifest.relPath);
+        setTree(next);
+      } catch (e) {
+        if (!silent) setError(String(e));
+      } finally {
+        if (!silent) setLoading(false);
+      }
+    },
+    [manifest.relPath],
+  );
 
   useEffect(() => {
     setLastOutput(null);
     setInputDrafts({});
-    loadTree();
+    setSliderDrafts({});
+    loadTree(false);
   }, [loadTree]);
+
+  // Optional live polling declared by Lua `ui.pollMs`
+  useEffect(() => {
+    const ms = manifest.ui?.pollMs;
+    if (!ms || ms < 500 || !connected) return;
+    const t = setInterval(() => {
+      if (!runningAction) {
+        loadTree(true);
+      }
+    }, ms);
+    return () => clearInterval(t);
+  }, [manifest.ui?.pollMs, connected, runningAction, loadTree]);
 
   const dispatchAction = async (
     action: string,
@@ -103,10 +179,14 @@ export function ScriptUiView({
         Boolean(opts?.exclusive),
       );
       setLastOutput(out);
+      if (out.openLua) {
+        onOpenLua(out.openLua);
+        return;
+      }
       if (out.uiTree) {
         setTree(out.uiTree);
       } else {
-        await loadTree();
+        await loadTree(true);
       }
       if (out.message) {
         const lvl =
@@ -128,23 +208,50 @@ export function ScriptUiView({
   };
 
   const renderNode = (node: SduiNode, idx: number, pathKey: string): React.ReactNode => {
-    const key = `${pathKey}-${idx}-${node.type}`;
+    if (!node || typeof node !== "object") return null;
+    const key = `${pathKey}-${idx}-${node.type ?? "unknown"}`;
 
+    try {
     switch (node.type) {
       case "column":
       case "stack":
         return (
           <div key={key} className="space-y-4">
-            {(node.children || []).map((c, i) => renderNode(c, i, key))}
+            {asArray<SduiNode>(node.children).map((c, i) => renderNode(c, i, key))}
           </div>
         );
 
       case "row":
         return (
           <div key={key} className="flex flex-wrap items-center gap-2">
-            {(node.children || []).map((c, i) => renderNode(c, i, key))}
+            {asArray<SduiNode>(node.children).map((c, i) => renderNode(c, i, key))}
           </div>
         );
+
+      case "split": {
+        const leftSpan = node.leftSpan ?? 5;
+        const rightSpan = node.rightSpan ?? 7;
+        const leftCls =
+          leftSpan === 4
+            ? "xl:col-span-4"
+            : leftSpan === 6
+              ? "xl:col-span-6"
+              : "xl:col-span-5";
+        const rightCls =
+          rightSpan === 8
+            ? "xl:col-span-8"
+            : rightSpan === 6
+              ? "xl:col-span-6"
+              : "xl:col-span-7";
+        return (
+          <div key={key} className="grid grid-cols-1 gap-5 xl:grid-cols-12">
+            <div className={leftCls}>{node.left ? renderNode(node.left, 0, `${key}-L`) : null}</div>
+            <div className={rightCls}>
+              {node.right ? renderNode(node.right, 1, `${key}-R`) : null}
+            </div>
+          </div>
+        );
+      }
 
       case "grid": {
         const cols = node.columns ?? 3;
@@ -156,30 +263,37 @@ export function ScriptUiView({
               : "grid-cols-1 sm:grid-cols-2 lg:grid-cols-3";
         return (
           <div key={key} className={`grid gap-3 ${gridCls}`}>
-            {(node.children || []).map((c, i) => renderNode(c, i, key))}
+            {asArray<SduiNode>(node.children).map((c, i) => renderNode(c, i, key))}
           </div>
         );
       }
 
-      case "card":
+      case "card": {
+        const cardBadges = asArray<{ text: string; tone?: string }>(node.badges);
         return (
           <Card key={key}>
-            {(node.title || node.subtitle || node.badge) && (
+            {(node.title || node.subtitle || node.badge || cardBadges.length > 0) && (
               <CardHeader
                 title={node.title ?? ""}
                 subtitle={node.subtitle}
                 action={
-                  node.badge ? (
-                    <Badge tone={asTone(node.tone)}>{node.badge}</Badge>
-                  ) : undefined
+                  <div className="flex items-center gap-1.5">
+                    {cardBadges.map((b, bi) => (
+                      <Badge key={bi} tone={asTone(b.tone)}>
+                        {b.text}
+                      </Badge>
+                    ))}
+                    {node.badge && <Badge tone={asTone(node.tone)}>{node.badge}</Badge>}
+                  </div>
                 }
               />
             )}
-            <div className="space-y-3 p-4">
-              {(node.children || []).map((c, i) => renderNode(c, i, key))}
+            <div className="space-y-3.5 p-4">
+              {asArray<SduiNode>(node.children).map((c, i) => renderNode(c, i, key))}
             </div>
           </Card>
         );
+      }
 
       case "stat": {
         const accentCls =
@@ -191,8 +305,8 @@ export function ScriptUiView({
                 ? "text-amber-300"
                 : node.tone === "sky"
                   ? "text-sky-300"
-                  : node.tone === "violet"
-                    ? "text-violet-300"
+                  : node.tone === "indigo" || node.tone === "violet"
+                    ? "text-indigo-300"
                     : "text-white";
         return (
           <MetricTile
@@ -204,6 +318,229 @@ export function ScriptUiView({
           />
         );
       }
+
+      case "progress": {
+        const val = Number(node.value ?? 0);
+        const max = Number(node.max ?? 100);
+        return (
+          <StatProgressBar
+            key={key}
+            label={node.label ?? ""}
+            value={Number.isFinite(val) ? val : 0}
+            max={Number.isFinite(max) && max > 0 ? max : 100}
+            colorClass={progressColor(node.tone)}
+            badge={node.badge}
+          />
+        );
+      }
+
+      case "slider": {
+        const min = node.min ?? 0;
+        const max = node.max ?? 100;
+        const step = node.step ?? 1;
+        const cur = sliderDrafts[key] ?? Number(node.value ?? min);
+        return (
+          <label
+            key={key}
+            className="inline-flex items-center gap-2.5 rounded-xl border border-white/[0.08] bg-black/35 px-3 py-1.5 text-xs text-zinc-300"
+          >
+            {node.label && <span className="text-zinc-400">{node.label}</span>}
+            <input
+              type="range"
+              min={min}
+              max={max}
+              step={step}
+              value={cur}
+              onChange={(e) => {
+                const v = Number(e.target.value);
+                setSliderDrafts((prev) => ({ ...prev, [key]: v }));
+              }}
+              onMouseUp={(e) => {
+                const v = Number((e.target as HTMLInputElement).value);
+                if (node.action) {
+                  dispatchAction(node.action, { ...(node.payload || {}), value: v });
+                }
+              }}
+              onTouchEnd={(e) => {
+                const v = Number((e.target as HTMLInputElement).value);
+                if (node.action) {
+                  dispatchAction(node.action, { ...(node.payload || {}), value: v });
+                }
+              }}
+              className="w-24 accent-rose-500"
+            />
+            <span className="min-w-[3.5rem] text-right font-mono text-zinc-100 tabular-nums">
+              {cur}
+              {node.unit ?? ""}
+            </span>
+          </label>
+        );
+      }
+
+      case "pills": {
+        const pills = asArray<{
+          text: string;
+          sub?: string;
+          tone?: string;
+          highlight?: boolean;
+          muted?: boolean;
+          action?: string;
+          payload?: Record<string, unknown>;
+          openLua?: string;
+        }>(node.pills);
+        return (
+          <div key={key} className="space-y-1.5">
+            {node.label && (
+              <div className="flex items-center justify-between text-[11px] font-medium text-zinc-400">
+                <span>{node.label}</span>
+                {node.rightText && (
+                  <span className="font-mono text-zinc-500">{node.rightText}</span>
+                )}
+              </div>
+            )}
+            <div className="flex flex-wrap gap-1.5">
+              {pills.length === 0 ? (
+                <span className="text-[11px] text-zinc-500">{node.emptyText ?? "暂无条目"}</span>
+              ) : (
+                pills.map((p, pi) => {
+                  const cls = `inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 font-mono text-[11px] transition ${pillClasses(
+                    p.tone,
+                    p.highlight,
+                    p.muted,
+                  )}`;
+                  if (p.openLua) {
+                    return (
+                      <button
+                        key={pi}
+                        type="button"
+                        onClick={() => onOpenLua(p.openLua!)}
+                        className={`${cls} hover:border-rose-500/45 hover:bg-rose-500/15 hover:text-rose-200`}
+                      >
+                        {p.sub && <span className="text-[10px] opacity-75">{p.sub}</span>}
+                        <span className="font-semibold">{p.text}</span>
+                      </button>
+                    );
+                  }
+                  if (p.action) {
+                    return (
+                      <button
+                        key={pi}
+                        type="button"
+                        disabled={Boolean(runningAction)}
+                        onClick={() => dispatchAction(p.action!, p.payload)}
+                        className={`${cls} hover:brightness-110 disabled:opacity-40`}
+                      >
+                        {p.sub && <span className="text-[10px] opacity-75">{p.sub}</span>}
+                        <span className="font-semibold">{p.text}</span>
+                      </button>
+                    );
+                  }
+                  return (
+                    <span key={pi} className={cls}>
+                      {p.sub && <span className="text-[10px] opacity-75">{p.sub}</span>}
+                      <span className="font-semibold">{p.text}</span>
+                    </span>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        );
+      }
+
+      case "tile_grid": {
+        const tiles = asArray<{
+          title: string;
+          subtitle?: string;
+          tag?: string;
+          tone?: string;
+          badges?: { text: string; tone?: string }[];
+          muted?: boolean;
+          strikethrough?: boolean;
+          highlight?: boolean;
+        }>(node.tiles);
+        const cols = node.columns ?? 3;
+        const gridCls =
+          cols === 2
+            ? "grid-cols-1 sm:grid-cols-2"
+            : cols === 4
+              ? "grid-cols-2 sm:grid-cols-4"
+              : "grid-cols-2 sm:grid-cols-3";
+        return (
+          <div key={key} className="space-y-2">
+            {(node.label || node.rightText) && (
+              <div className="flex items-center justify-between text-[11px] font-medium text-zinc-400">
+                <span>{node.label ?? ""}</span>
+                {node.rightText && (
+                  <span className="font-mono text-zinc-500">{node.rightText}</span>
+                )}
+              </div>
+            )}
+            {tiles.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-white/[0.08] bg-black/20 py-6 text-center text-xs text-zinc-500">
+                {node.emptyText ?? "暂无数据"}
+              </div>
+            ) : (
+              <div className={`grid gap-2 ${gridCls}`}>
+                {tiles.map((t, ti) => (
+                  <div
+                    key={ti}
+                    className={`rounded-xl border p-2.5 transition ${tileClasses(
+                      t.tone,
+                      t.highlight,
+                      t.muted,
+                    )}`}
+                  >
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="font-mono text-[10px] text-zinc-400">
+                        {t.tag ?? ""}
+                      </span>
+                      <div className="flex items-center gap-1">
+                        {asArray<{ text: string; tone?: string }>(t.badges).map((b, bi) => (
+                          <Badge key={bi} tone={asTone(b.tone)}>
+                            {b.text}
+                          </Badge>
+                        ))}
+                      </div>
+                    </div>
+                    <div
+                      className={`mt-1 truncate text-xs font-semibold ${
+                        t.strikethrough ? "text-zinc-500 line-through" : "text-zinc-100"
+                      }`}
+                    >
+                      {t.title}
+                    </div>
+                    {t.subtitle && (
+                      <div className="mt-0.5 truncate text-[10.5px] text-zinc-400">
+                        {t.subtitle}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        );
+      }
+
+      case "banner":
+        return (
+          <div
+            key={key}
+            className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/[0.07] bg-[#0b0e15] px-4 py-3 text-xs"
+          >
+            <div className="flex items-center gap-2.5">
+              <Flame className="h-4 w-4 shrink-0 text-rose-400" />
+              <div>
+                {node.label && <span className="text-zinc-400">{node.label}</span>}
+                <span className="font-semibold text-zinc-100">{node.text ?? ""}</span>
+              </div>
+            </div>
+            {node.rightText && (
+              <div className="font-mono text-[11px] text-zinc-400">{node.rightText}</div>
+            )}
+          </div>
+        );
 
       case "text":
         return (
@@ -263,13 +600,18 @@ export function ScriptUiView({
                 ? "需要连接游戏桥后才能执行"
                 : undefined
             }
-            onClick={() =>
-              node.action &&
-              dispatchAction(node.action, node.payload, {
-                exclusive: node.exclusive,
-                needsGame: node.needsGame,
-              })
-            }
+            onClick={() => {
+              if (node.openLua) {
+                onOpenLua(node.openLua);
+                return;
+              }
+              if (node.action) {
+                dispatchAction(node.action, node.payload, {
+                  exclusive: node.exclusive,
+                  needsGame: node.needsGame,
+                });
+              }
+            }}
             className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${buttonClasses(
               node.tone,
             )}`}
@@ -293,7 +635,7 @@ export function ScriptUiView({
                 <span className="truncate text-xs font-medium text-zinc-100">
                   {node.label ?? ""}
                 </span>
-                {(node.badges || []).map((b, bi) => (
+                {asArray<{ text: string; tone?: string }>(node.badges).map((b, bi) => (
                   <Badge key={bi} tone={asTone(b.tone)}>
                     {b.text}
                   </Badge>
@@ -342,7 +684,7 @@ export function ScriptUiView({
               <div className="text-xs font-medium text-zinc-300">{node.label}</div>
             )}
             <div className="flex flex-wrap gap-1.5">
-              {(node.options || []).map((opt) => {
+              {asArray<{ value: string; label: string }>(node.options).map((opt) => {
                 const active = cur === opt.value;
                 return (
                   <button
@@ -408,7 +750,11 @@ export function ScriptUiView({
       }
 
       case "list": {
-        const items = node.items || node.children || [];
+        const items = Array.isArray(node.items)
+          ? node.items
+          : Array.isArray(node.children)
+            ? node.children
+            : [];
         if (items.length === 0) {
           return (
             <div
@@ -436,10 +782,20 @@ export function ScriptUiView({
           </pre>
         );
     }
+    } catch (err) {
+      return (
+        <div
+          key={key}
+          className="rounded-xl border border-rose-500/35 bg-rose-500/12 p-3 text-xs text-rose-200"
+        >
+          组件渲染异常 ({node.type}): {String(err)}
+        </div>
+      );
+    }
   };
 
   return (
-    <div className="mx-auto max-w-5xl space-y-4">
+    <div className="space-y-4">
       {/* Extension Header */}
       <Card className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
         <div className="min-w-0">
@@ -449,6 +805,11 @@ export function ScriptUiView({
             </h2>
             <Badge tone="indigo">Lua SDUI</Badge>
             <Badge tone="neutral">{manifest.relPath}</Badge>
+            {manifest.ui?.pollMs && connected && (
+              <Badge tone="emerald" dot pulse>
+                实时轮询
+              </Badge>
+            )}
           </div>
           {(manifest.ui?.subtitle || manifest.description) && (
             <p className="mt-0.5 text-[11px] text-zinc-400">
@@ -474,7 +835,7 @@ export function ScriptUiView({
           </button>
           <button
             disabled={loading}
-            onClick={loadTree}
+            onClick={() => loadTree(false)}
             className="inline-flex items-center gap-1 rounded-lg border border-white/[0.08] bg-white/[0.03] px-2.5 py-1.5 text-xs text-zinc-300 hover:bg-white/[0.08]"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} /> 刷新

@@ -156,6 +156,9 @@ export interface ScriptUiDescriptor {
   subtitle?: string | null;
   icon?: string | null;
   placement?: string | null;
+  pollMs?: number | null;
+  liveReaders?: string[];
+  order?: number | null;
 }
 
 export interface ScriptManifest {
@@ -170,6 +173,28 @@ export interface ScriptManifest {
   ui?: ScriptUiDescriptor | null;
 }
 
+export interface SduiPillItem {
+  text: string;
+  sub?: string;
+  tone?: string;
+  highlight?: boolean;
+  muted?: boolean;
+  action?: string;
+  payload?: Record<string, unknown>;
+  openLua?: string;
+}
+
+export interface SduiTileItem {
+  title: string;
+  subtitle?: string;
+  tag?: string;
+  tone?: string;
+  badges?: { text: string; tone?: string }[];
+  muted?: boolean;
+  strikethrough?: boolean;
+  highlight?: boolean;
+}
+
 export interface SduiNode {
   type: string;
   title?: string;
@@ -178,7 +203,7 @@ export interface SduiNode {
   label?: string;
   value?: unknown;
   sub?: string;
-  tone?: "neutral" | "emerald" | "rose" | "amber" | "sky" | "violet" | string;
+  tone?: "neutral" | "emerald" | "rose" | "amber" | "sky" | "indigo" | "violet" | string;
   columns?: number;
   gap?: number;
   action?: string;
@@ -192,10 +217,23 @@ export interface SduiNode {
   badges?: { text: string; tone?: string }[];
   rows?: SduiNode[];
   items?: SduiNode[];
+  pills?: SduiPillItem[];
+  tiles?: SduiTileItem[];
   columnsSpec?: { key: string; label: string }[];
   children?: SduiNode[];
   badge?: string;
   actionLabel?: string;
+  min?: number;
+  max?: number;
+  step?: number;
+  unit?: string;
+  leftSpan?: number;
+  rightSpan?: number;
+  left?: SduiNode;
+  right?: SduiNode;
+  emptyText?: string;
+  rightText?: string;
+  openLua?: string;
 }
 
 export interface UiActionOutput {
@@ -205,6 +243,7 @@ export interface UiActionOutput {
   result: unknown;
   message?: string | null;
   tone?: string | null;
+  openLua?: string | null;
   uiTree?: SduiNode | null;
 }
 

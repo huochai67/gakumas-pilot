@@ -479,7 +479,59 @@ namespace GakumasPilotBridge
                 }
             }
             catch { }
-            return new { inClub, requestReceivable = reqReceivable, requestActive = reqActive, remainingDonations = remDonations };
+            var requestItems = new List<object>();
+            try
+            {
+                var overlays = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.GuildRequestItemSelectOverlayPresenter>();
+                if (overlays != null)
+                {
+                    for (int o = 0; o < overlays.Length; o++)
+                    {
+                        if (overlays[o] == null || !overlays[o].gameObject.activeInHierarchy) continue;
+                        var ilist = overlays[o]._list?.ItemModels;
+                        if (ilist != null)
+                        {
+                            for (int i = 0; i < 64; i++)
+                            {
+                                Campus.OutGame.GuildRequestItemListItemModel entry;
+                                try { entry = ilist[i]; } catch { break; }
+                                if (entry == null) break;
+                                var (eid, ename) = GameActions.ResolveResourceIdName(entry.Item);
+                                requestItems.Add(new
+                                {
+                                    index = i,
+                                    itemId = eid,
+                                    name = ename,
+                                    selected = entry.IsSelected
+                                });
+                            }
+                        }
+                        break;
+                    }
+                }
+                if (requestItems.Count == 0)
+                {
+                    var allDon = Campus.Common.Master.MasterManager.GuildDonationItemMaster?.GetAllWithSortByKey(Campus.Common.Master.GuildDonationItemSortType.ItemId_Asc);
+                    if (allDon != null)
+                    {
+                        for (int i = 0; i < allDon.Count && i < 64; i++)
+                        {
+                            var d = allDon[i];
+                            if (d == null) continue;
+                            var it = d.GetItem();
+                            requestItems.Add(new
+                            {
+                                index = i,
+                                itemId = d.ItemId ?? it?.Id ?? "",
+                                name = it?.Name ?? d.NameCache ?? d.ItemId ?? "",
+                                selected = false
+                            });
+                        }
+                    }
+                }
+            }
+            catch { }
+            return new { inClub, requestReceivable = reqReceivable, requestActive = reqActive, remainingDonations = remDonations, requestItems };
         }
 
         internal static object ReadCapsuleState()

@@ -259,16 +259,101 @@ namespace GakumasPilotBridge
             return "WORK_SHEET_NOT_OPEN";
         }
 
-        internal static string WorkStart(int durationIndex)
+        internal static string WorkStart(int durationIndex, string preferredCharacter = "")
         {
             var selects = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.WorkSelectScreenPresenter>();
             if (selects != null)
             {
                 for (int i = 0; i < selects.Length; i++)
                 {
-                    if (selects[i] != null && selects[i].gameObject.activeInHierarchy &&
-                        PresenterUtil.TryInvoke(selects[i], "WorkStartRequestAsync", out _, PresenterUtil.GetCt(selects[i])))
-                        return "work_started";
+                    if (selects[i] == null || !selects[i].gameObject.activeInHierarchy) continue;
+
+                    string chosenCharId = "";
+                    string chosenCharName = "";
+                    bool chosenFine = false;
+                    int chosenMinutes = 0;
+
+                    try
+                    {
+                        var model = selects[i]._model;
+                        if (model != null)
+                        {
+                            // 1. Select character from WorkCharacterSelectListPresenter.ItemModels:
+                            //    preferred character if available; otherwise prioritize IsFine (絶好調)
+                            var charModels = selects[i]._characterList?.ItemModels;
+                            if (charModels != null)
+                            {
+                                string pref = (preferredCharacter ?? "").Trim();
+                                if (string.Equals(pref, "auto", StringComparison.OrdinalIgnoreCase)) pref = "";
+
+                                Campus.OutGame.Work.WorkCharacterSelectListItemModel prefHit = null;
+                                Campus.OutGame.Work.WorkCharacterSelectListItemModel fineHit = null;
+                                Campus.OutGame.Work.WorkCharacterSelectListItemModel firstAvail = null;
+
+                                for (int c = 0; c < 64; c++)
+                                {
+                                    Campus.OutGame.Work.WorkCharacterSelectListItemModel cm;
+                                    try { cm = charModels[c]; } catch { break; }
+                                    if (cm == null) break;
+                                    if (cm.IsWorking) continue;
+
+                                    string cid = cm.Character?.Id ?? "";
+                                    string cname = cm.Character?.Name ?? "";
+                                    if (firstAvail == null) firstAvail = cm;
+                                    if (cm.IsFine && fineHit == null) fineHit = cm;
+
+                                    if (!string.IsNullOrEmpty(pref) && prefHit == null)
+                                    {
+                                        if (string.Equals(cid, pref, StringComparison.OrdinalIgnoreCase)
+                                            || string.Equals(cname, pref, StringComparison.OrdinalIgnoreCase)
+                                            || (!string.IsNullOrEmpty(cname) && cname.IndexOf(pref, StringComparison.OrdinalIgnoreCase) >= 0)
+                                            || (!string.IsNullOrEmpty(cid) && cid.IndexOf(pref, StringComparison.OrdinalIgnoreCase) >= 0))
+                                        {
+                                            prefHit = cm;
+                                        }
+                                    }
+                                }
+
+                                var pick = prefHit ?? fineHit ?? firstAvail;
+                                if (pick?.Character != null && !string.IsNullOrEmpty(pick.Character.Id))
+                                {
+                                    chosenCharId = pick.Character.Id;
+                                    chosenCharName = pick.Character.Name ?? chosenCharId;
+                                    chosenFine = pick.IsFine;
+                                    model.SetCharacter(chosenCharId);
+                                }
+                            }
+
+                            // 2. Select work duration if requested (0=4h, 1=8h, 2=12h)
+                            if (durationIndex >= 0)
+                            {
+                                var times = model.WorkTimes;
+                                if (times != null)
+                                {
+                                    try
+                                    {
+                                        var tm = times[durationIndex];
+                                        if (tm != null && tm.DurationMinutes > 0)
+                                            chosenMinutes = tm.DurationMinutes;
+                                    }
+                                    catch { }
+                                }
+                                if (chosenMinutes <= 0)
+                                {
+                                    int[] fallbackMins = { 240, 480, 720 };
+                                    if (durationIndex < fallbackMins.Length) chosenMinutes = fallbackMins[durationIndex];
+                                }
+                                if (chosenMinutes > 0)
+                                {
+                                    model.SetWorkTime(new Il2CppSystem.Nullable<int>(chosenMinutes));
+                                }
+                            }
+                        }
+                    }
+                    catch { }
+
+                    if (PresenterUtil.TryInvoke(selects[i], "WorkStartRequestAsync", out _, PresenterUtil.GetCt(selects[i])))
+                        return $"work_started char={chosenCharId}({chosenCharName}) fine={chosenFine} mins={chosenMinutes}";
                 }
             }
             return "WORK_SELECTION_NOT_OPEN";
@@ -418,6 +503,109 @@ namespace GakumasPilotBridge
                 return "club_request requested";
             }
             return "GUILD_NOT_OPEN";
+        }
+
+        internal static (string id, string name) ResolveResourceIdName(Campus.Common.Data.IResourceData res)
+        {
+            if (res == null) return ("", "");
+            try
+            {
+                var gdi = res.TryCast<Campus.Common.Proto.Client.Master.GuildDonationItem>();
+                if (gdi != null)
+                {
+                    var it = gdi.GetItem();
+                    return (gdi.ItemId ?? it?.Id ?? "", it?.Name ?? gdi.NameCache ?? gdi.ItemId ?? "");
+                }
+            }
+            catch { }
+            string rid = PresenterUtil.Member(res, "ResourceId")?.ToString()
+                ?? PresenterUtil.Member(res, "ItemId")?.ToString()
+                ?? PresenterUtil.Member(res, "Id")?.ToString()
+                ?? "";
+            string rname = PresenterUtil.Member(res, "Name")?.ToString()
+                ?? PresenterUtil.Member(res, "NameCache")?.ToString()
+                ?? "";
+            if (string.IsNullOrEmpty(rname) && !string.IsNullOrEmpty(rid))
+            {
+                try
+                {
+                    var allDon = Campus.Common.Master.MasterManager.GuildDonationItemMaster?.GetAllWithSortByKey(Campus.Common.Master.GuildDonationItemSortType.ItemId_Asc);
+                    if (allDon != null)
+                    {
+                        for (int k = 0; k < allDon.Count && k < 64; k++)
+                        {
+                            var d = allDon[k];
+                            if (d != null && string.Equals(d.ItemId, rid, StringComparison.OrdinalIgnoreCase))
+                            {
+                                rname = d.GetItem()?.Name ?? d.NameCache ?? rid;
+                                break;
+                            }
+                        }
+                    }
+                }
+                catch { }
+            }
+            return (rid, string.IsNullOrEmpty(rname) ? rid : rname);
+        }
+
+        internal static string ClubSelectItem(string itemId, string name, int index)
+        {
+            var overlays = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.GuildRequestItemSelectOverlayPresenter>();
+            if (overlays == null || overlays.Length == 0) return "CLUB_PICKER_NOT_OPEN";
+            Campus.OutGame.GuildRequestItemSelectOverlayPresenter active = null;
+            for (int i = 0; i < overlays.Length; i++)
+            {
+                if (overlays[i] != null && overlays[i].gameObject.activeInHierarchy)
+                {
+                    active = overlays[i];
+                    break;
+                }
+            }
+            if (active == null) return "CLUB_PICKER_NOT_OPEN";
+
+            var itemModels = active._list?.ItemModels;
+            if (itemModels == null) return "CLUB_PICKER_EMPTY";
+
+            int matched = -1;
+            string matchedName = "";
+            string matchedId = "";
+            string wantId = (itemId ?? "").Trim();
+            string wantName = (name ?? "").Trim();
+
+            for (int i = 0; i < 64; i++)
+            {
+                Campus.OutGame.GuildRequestItemListItemModel entry;
+                try { entry = itemModels[i]; } catch { break; }
+                if (entry == null) break;
+                var (eid, ename) = ResolveResourceIdName(entry.Item);
+
+                bool hit = false;
+                if (index >= 0 && i == index) hit = true;
+                else if (!string.IsNullOrEmpty(wantId) && string.Equals(eid, wantId, StringComparison.OrdinalIgnoreCase)) hit = true;
+                else if (!string.IsNullOrEmpty(wantName) &&
+                    (string.Equals(ename, wantName, StringComparison.OrdinalIgnoreCase)
+                     || (!string.IsNullOrEmpty(ename) && ename.IndexOf(wantName, StringComparison.OrdinalIgnoreCase) >= 0)
+                     || (!string.IsNullOrEmpty(eid) && eid.IndexOf(wantName, StringComparison.OrdinalIgnoreCase) >= 0))) hit = true;
+
+                if (hit)
+                {
+                    matched = i;
+                    matchedId = eid;
+                    matchedName = ename;
+                    break;
+                }
+            }
+
+            if (matched < 0) return $"CLUB_ITEM_NOT_FOUND(id={wantId},name={wantName},idx={index})";
+            try
+            {
+                active.SelectIndex(matched);
+                return $"club_item_selected idx={matched} id={matchedId} name={matchedName}";
+            }
+            catch (Exception e)
+            {
+                return "CLUB_SELECT_FAILED: " + e.Message;
+            }
         }
 
         internal static string ClubDonate()

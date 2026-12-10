@@ -9,6 +9,20 @@ M.namespace = "produce.run"
 
 M.schema = {
     {
+        key = "scenario",
+        label = "目标培育剧本",
+        type = "select",
+        section = "考试求解器",
+        description = "选择 auto 将自动根据当前进行中的培育识别初 / N.I.A / H.I.F 预设参数。",
+        default = "auto",
+        options = {
+            { value = "auto", label = "自动识别" },
+            { value = "hajime", label = "初 (Hajime)" },
+            { value = "nia", label = "N.I.A" },
+            { value = "hif", label = "H.I.F" },
+        },
+    },
+    {
         key = "solverMode",
         label = "考试求解器后端",
         type = "select",
@@ -172,9 +186,18 @@ function M.resolve(args, produceState)
     local cfg = {}
     for k, v in pairs(M.defaults) do cfg[k] = v end
 
+    local saved = nil
+    if pilot and pilot.config and pilot.config.read then
+        local ok, s = pcall(pilot.config.read, M.namespace)
+        if ok and type(s) == "table" then
+            saved = s
+        end
+    end
+
     local scen = "hajime"
-    if args and args.scenario then
-        scen = string.lower(tostring(args.scenario))
+    local explicit_scen = (args and args.scenario) or (saved and saved.scenario)
+    if explicit_scen and explicit_scen ~= "" and explicit_scen ~= "auto" then
+        scen = string.lower(tostring(explicit_scen))
     elseif produceState and produceState.produceName then
         local nm = string.lower(produceState.produceName)
         if nm:find("n.i.a") or nm:find("nia") then
@@ -190,12 +213,9 @@ function M.resolve(args, produceState)
     end
 
     -- Overlay persisted user overrides from config/produce.run.json (if present)
-    if pilot and pilot.config and pilot.config.read then
-        local ok, saved = pcall(pilot.config.read, M.namespace)
-        if ok and type(saved) == "table" then
-            for k, v in pairs(saved) do
-                if cfg[k] ~= nil then cfg[k] = v end
-            end
+    if saved then
+        for k, v in pairs(saved) do
+            if k ~= "scenario" and cfg[k] ~= nil then cfg[k] = v end
         end
     end
 

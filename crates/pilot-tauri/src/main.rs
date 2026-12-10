@@ -113,6 +113,7 @@ async fn render_script_ui(state: State<'_, AppState>, rel_path: String) -> Resul
     state
         .runner
         .render_script_ui(&rel_path, snap, st.connected, busy)
+        .await
         .map_err(|e| e.to_string())
 }
 
