@@ -28,15 +28,49 @@ local function wait_work_state(work_type, want_state, timeout_ms)
   return false, nil
 end
 
+local function dismiss_work_overlay_or_sheet()
+  local st = pilot.state()
+  if not st.layersActive then
+    return false
+  end
+  local layer = tostring(st.topLayer or "")
+  if layer:find("WorkStartConfirm") then
+    return false
+  end
+  -- WorkResultOverlayPresenter & other overlays are NOT SheetPresenters, so sheet_close() ignores them!
+  if layer:find("Overlay") or layer:find("Result") then
+    local lay = pilot.read.layout()
+    for _, n in ipairs((lay and lay.nodes) or {}) do
+      if n.active and n.clickable and type(n.path) == "string" then
+        local nm = tostring(n.name or "")
+        if nm:find("CloseButton") or nm:find("NextButton") or nm:find("ExecuteButton")
+          or nm:find("MainButton") or nm:find("OkButton") or nm:find("BackgroundTap")
+          or nm:find("TapArea") then
+          pilot.log("[work] dismissing overlay " .. layer .. " -> " .. n.path)
+          pilot.act.click_path({ path = n.path })
+          pilot.sleep(600)
+          return true
+        end
+      end
+    end
+    pilot.log("[work] tapping overlay " .. layer .. " fallback")
+    pilot.act.tap_at({ x = 0.5, y = 0.85 })
+    pilot.sleep(600)
+    return true
+  end
+  pilot.act.sheet_close()
+  pilot.sleep(450)
+  return true
+end
+
 local function ensure_work_top(timeout_ms)
   local elapsed = 0
-  while elapsed < (timeout_ms or 10000) do
+  while elapsed < (timeout_ms or 12000) do
     local st = pilot.state()
     if st.loading then
       pcall(pilot.wait.loading_done, 8000)
     elseif st.layersActive and st.topLayer and not tostring(st.topLayer):find("WorkStartConfirm") then
-      pilot.act.sheet_close()
-      pilot.sleep(400)
+      dismiss_work_overlay_or_sheet()
     elseif st.screenState == "WorkTop" and not st.layersActive then
       return true
     elseif st.screenState == "WorkSelect" then
@@ -57,27 +91,46 @@ local function ensure_work_top(timeout_ms)
 end
 
 local function confirm_work_start_sheet(work_type)
-  for _ = 1, 10 do
-    pilot.sleep(300)
+  local sheet_seen_once = false
+  local clicks = 0
+  for _ = 1, 14 do
+    pilot.sleep(350)
     local cur = find_work((pilot.read.daily_state() or {}).works, work_type)
     if cur and cur.state == "Working" then
       return true
     end
     local st = pilot.state()
-    if st.layersActive and tostring(st.topLayer or ""):find("WorkStartConfirm") then
-      -- Use real pointer click (`click_path`) on ExecuteButton rather than IL2CPP callback (`sheet_confirm`),
-      -- which can dismiss WorkStartConfirmSheetPresenter without submitting the work start!
-      local r = pilot.act.click_path({
-        path = "Canvas/UIContentArea/SheetMoveRoot/SheetRoot/Buttons/ExecuteButton"
-      })
-      local msg = tostring(r and r.message or "")
-      if not msg:find("clicked") then
-        pilot.act.sheet_confirm()
+    if st.loading then
+      pcall(pilot.wait.loading_done, 8000)
+    elseif st.layersActive then
+      local layer = tostring(st.topLayer or "")
+      if layer:find("WorkStartConfirm") or layer:find("Confirm") or layer:find("SheetPresenter") then
+        if not sheet_seen_once then
+          -- Let the confirm sheet open-transition animation finish so ExecuteButton is interactable!
+          sheet_seen_once = true
+          pilot.sleep(550)
+        end
+        if clicks < 4 then
+          clicks = clicks + 1
+          local r = pilot.act.click_path({
+            path = "Canvas/UIContentArea/SheetMoveRoot/SheetRoot/Buttons/ExecuteButton"
+          })
+          local msg = tostring(r and r.message or "")
+          pilot.log(string.format("[work] confirm %s click #%d -> %s", layer, clicks, msg))
+          if not msg:find("clicked") then
+            pilot.act.sheet_confirm()
+          end
+          pilot.sleep(800)
+          pcall(pilot.wait.loading_done, 10000)
+        end
       end
-      return true
+    elseif clicks > 0 then
+      -- Confirm sheet closed after clicking; check state on next poll
+      pilot.sleep(400)
     end
   end
-  return false
+  local final = find_work((pilot.read.daily_state() or {}).works, work_type)
+  return final ~= nil and final.state == "Working"
 end
 
 local M = {
@@ -107,6 +160,7 @@ local M = {
         { value = "jsna", label = "十王 星南 (jsna)" },
         { value = "hmsz", label = "秦谷 美鈴 (hmsz)" },
         { value = "atbm", label = "雨夜 燕 (atbm)" },
+        { value = "hkne", label = "氷渡 香名江 (hkne)" },
       },
     },
     {
@@ -167,9 +221,12 @@ M.run = function(ctx)
         local sel = pilot.act.work_select({ work = w.workType })
         local sel_msg = tostring(sel and sel.message or "")
         if sel_msg:find("work_selected") then
-          pilot.sleep(800)
-          pilot.wait.loading_done(10000)
-          common.close_modals(4)
+          pilot.sleep(900)
+          pcall(pilot.wait.loading_done, 10000)
+          for _ = 1, 6 do
+            if not dismiss_work_overlay_or_sheet() then break end
+          end
+          common.close_modals(3)
           wait_work_state(w.workType, "Acceptable", 8000)
           finished = finished + 1
         else
