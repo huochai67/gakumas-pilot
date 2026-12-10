@@ -1,23 +1,46 @@
+# gakumas-pilot 配置文件示例
+# 复制本文件为 `pilot.toml` 并按需修改（`pilot.toml` 已加入 .gitignore，不会提交到仓库）
+
+# BepInEx 游戏桥接本地环回地址
 bridge_addr = "127.0.0.1:18770"
+
+# CLI 自动附着运行中 Tauri GUI 的本地控制口
 control_addr = "127.0.0.1:18771"
+
+# 目录与静态数据包路径（相对工作目录或绝对路径）
 scripts_dir = "scripts"
+config_dir = "config"
 data_dir = "data"
 runs_dir = "runs"
 master_pack_path = "data/master.gkmp"
 
+# 是否在桌面端显示开发者选项（Lua 策略台、事件 & 原语、脚本源码跳转）
+developer_mode = false
+
 [safety]
+# 不可绕过安全护栏：默认拦截一切星石消费（0 星石免费周礼包自动放行）
 block_jewel_spend = true
+# 拦截放弃培育 / 破弃等不可逆破坏性操作
 block_destructive = true
+# 遇到未读剧情时暂停并请求人工接管
 handoff_on_unread_story = true
+# 遇到未知阻断弹窗时暂停并请求人工接管
 handoff_on_unknown_modal = true
+# 通信错误弹窗 (ErrorSheet) 最大自动重试次数
 max_error_sheet_retries = 3
+# Loading 卡死看门狗超时（秒）
 loading_stall_secs = 45
 
 [launch]
+# 可选：一键启动游戏的可执行文件或本地批处理路径（绝不保存账号凭证）
 # executable = "E:\\DMM\\gakumas\\gakumas.exe"
 args = []
+# working_dir = "E:\\DMM\\gakumas"
 
 [schedule]
+# 启用桌面端托盘每日定时自动执行
 enabled = false
+# 本地触发时间（24 小时制 HH:MM）
 daily_time = "05:05"
+# 定时执行的 Lua 脚本（相对 scripts_dir）
 script = "daily/run_all.lua"
