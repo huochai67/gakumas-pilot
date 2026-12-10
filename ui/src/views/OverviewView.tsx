@@ -38,7 +38,7 @@ interface OverviewViewProps {
   luaOutput: LuaRunOutput | null;
   onRefresh: () => Promise<void>;
   onRunScript: (relPath: string, args?: unknown) => Promise<void>;
-  onOpenLua: (relPath: string) => void;
+  onOpenLua?: (relPath: string) => void;
   onOpenConfig: (relPath: string) => void;
   onOpenExtension: (relPath: string) => void;
   notify: (msg: string, level?: "info" | "success" | "error") => void;
@@ -332,12 +332,18 @@ export function OverviewView({
                       )}
                     </div>
                     <div className="mt-3 flex items-center justify-between gap-2 border-t border-white/[0.05] pt-2">
-                      <button
-                        onClick={() => onOpenLua(sc.relPath)}
-                        className="truncate font-mono text-[10px] text-zinc-500 hover:text-zinc-300"
-                      >
-                        {sc.relPath}
-                      </button>
+                      {onOpenLua ? (
+                        <button
+                          onClick={() => onOpenLua(sc.relPath)}
+                          className="truncate font-mono text-[10px] text-zinc-500 hover:text-zinc-300"
+                        >
+                          {sc.relPath}
+                        </button>
+                      ) : (
+                        <span className="truncate font-mono text-[10px] text-zinc-500">
+                          {sc.relPath}
+                        </span>
+                      )}
                       <button
                         disabled={busy || !status?.connected}
                         onClick={() => onRunScript(sc.relPath)}

@@ -293,7 +293,7 @@ async fn launch_game(state: State<'_, AppState>) -> Result<String, String> {
 
 #[tauri::command]
 async fn get_config(state: State<'_, AppState>) -> Result<PilotConfig, String> {
-    Ok(state.engine.config().clone())
+    PilotConfig::load_or_default(&state.config_path).map_err(|e| e.to_string())
 }
 
 #[tauri::command]

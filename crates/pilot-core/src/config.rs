@@ -87,6 +87,8 @@ pub struct PilotConfig {
     pub safety: SafetyConfig,
     pub launch: LaunchConfig,
     pub schedule: ScheduleConfig,
+    /// Show developer tools (`Lua 策略台`, `事件 & 原语`) in the desktop GUI.
+    pub developer_mode: bool,
 }
 
 impl Default for PilotConfig {
@@ -102,6 +104,7 @@ impl Default for PilotConfig {
             safety: SafetyConfig::default(),
             launch: LaunchConfig::default(),
             schedule: ScheduleConfig::default(),
+            developer_mode: false,
         }
     }
 }

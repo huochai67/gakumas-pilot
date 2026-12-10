@@ -160,7 +160,19 @@ export default function App() {
     };
   }, [loadAll, notify]);
 
+  const devMode = Boolean(config?.developer_mode);
+
+  useEffect(() => {
+    if (!devMode && (nav === "lua" || nav === "inspector")) {
+      setNav("overview");
+    }
+  }, [devMode, nav]);
+
   const handleOpenScript = async (relPath: string, switchTab = false) => {
+    if (switchTab && !devMode) {
+      notify("请先在「设置 & 护栏」启用开发者选项以打开 Lua 策略台", "info");
+      return;
+    }
     setSelectedScript(relPath);
     if (switchTab) setNav("lua");
     try {
@@ -220,6 +232,10 @@ export default function App() {
     }
   };
 
+  const visibleNavItems = NAV_ITEMS.filter(
+    (item) => devMode || (item.id !== "lua" && item.id !== "inspector"),
+  );
+
   const extensionManifests = manifests
     .filter((m) => m.ui && m.ui.placement !== "hidden")
     .sort((a, b) => (a.ui?.order ?? 100) - (b.ui?.order ?? 100) || a.relPath.localeCompare(b.relPath));
@@ -255,7 +271,7 @@ export default function App() {
 
         {/* Navigation Links */}
         <nav className="flex-1 space-y-1 overflow-auto p-2.5">
-          {NAV_ITEMS.map((item) => {
+          {visibleNavItems.map((item) => {
             const Icon = item.icon;
             const active = nav === item.id;
             return (
@@ -460,7 +476,7 @@ export default function App() {
                 }
               }}
               onRunScript={handleRunScript}
-              onOpenLua={(p) => handleOpenScript(p, true)}
+              onOpenLua={devMode ? (p) => handleOpenScript(p, true) : undefined}
               onOpenConfig={handleOpenConfig}
               onOpenExtension={handleOpenExtension}
               notify={notify}
@@ -475,7 +491,7 @@ export default function App() {
                 await reloadManifests();
                 notify("脚本配置 Schema 已刷新", "info");
               }}
-              onOpenLua={(p) => handleOpenScript(p, true)}
+              onOpenLua={devMode ? (p) => handleOpenScript(p, true) : undefined}
               onOpenExtension={handleOpenExtension}
               notify={notify}
             />
@@ -488,14 +504,14 @@ export default function App() {
               busy={busy}
               onRefreshStatus={refreshStatus}
               onOpenConfig={handleOpenConfig}
-              onOpenLua={(p) => handleOpenScript(p, true)}
+              onOpenLua={devMode ? (p) => handleOpenScript(p, true) : undefined}
               notify={notify}
             />
           )}
 
           {nav === "runs" && <RunsView notify={notify} />}
 
-          {nav === "lua" && (
+          {devMode && nav === "lua" && (
             <LuaStudioView
               scripts={scripts}
               selectedScript={selectedScript}
@@ -516,7 +532,7 @@ export default function App() {
             />
           )}
 
-          {nav === "inspector" && (
+          {devMode && nav === "inspector" && (
             <InspectorView
               events={events}
               connected={Boolean(status?.connected)}

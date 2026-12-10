@@ -1,4 +1,4 @@
-import { CalendarClock, Network, Rocket, Save, ShieldCheck } from "lucide-react";
+import { CalendarClock, Code2, Network, Rocket, Save, ShieldCheck } from "lucide-react";
 import { api, PilotConfig } from "../api";
 import { Badge, Card, CardHeader, SwitchRow } from "../components/ui";
 
@@ -204,6 +204,23 @@ export function SettingsView({ config, onChangeConfig, notify }: SettingsViewPro
               </label>
             </div>
           </div>
+        </div>
+      </Card>
+
+      {/* Developer Options */}
+      <Card>
+        <CardHeader
+          title="界面与开发者选项"
+          subtitle="控制高级调试视图的显示状态"
+          icon={<Code2 className="h-4 w-4 text-indigo-400" />}
+        />
+        <div className="px-5 py-2">
+          <SwitchRow
+            label="启用开发者选项"
+            description="关闭时隐藏左侧栏「Lua 策略台」与「事件 & 原语」调试面板以及脚本源码跳转入口"
+            checked={Boolean(config.developer_mode)}
+            onChange={(v) => onChangeConfig({ ...config, developer_mode: v })}
+          />
         </div>
       </Card>
 

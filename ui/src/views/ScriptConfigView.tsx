@@ -17,7 +17,7 @@ interface ScriptConfigViewProps {
   manifests: ScriptManifest[];
   initialScript?: string | null;
   onReloadManifests: () => Promise<void>;
-  onOpenLua: (relPath: string) => void;
+  onOpenLua?: (relPath: string) => void;
   onOpenExtension?: (relPath: string) => void;
   notify: (msg: string, level?: "info" | "success" | "error") => void;
 }
@@ -512,12 +512,14 @@ export function ScriptConfigView({
                     <ExternalLink className="h-3.5 w-3.5" /> 打开独立面板
                   </button>
                 )}
-                <button
-                  onClick={() => onOpenLua(activeManifest.relPath)}
-                  className="inline-flex items-center gap-1 rounded-lg border border-white/[0.08] bg-white/[0.03] px-2.5 py-1.5 text-xs text-zinc-300 hover:bg-white/[0.08]"
-                >
-                  <Code2 className="h-3.5 w-3.5" /> 脚本源码
-                </button>
+                {onOpenLua && (
+                  <button
+                    onClick={() => onOpenLua(activeManifest.relPath)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-white/[0.08] bg-white/[0.03] px-2.5 py-1.5 text-xs text-zinc-300 hover:bg-white/[0.08]"
+                  >
+                    <Code2 className="h-3.5 w-3.5" /> 脚本源码
+                  </button>
+                )}
                 <div className="flex rounded-lg border border-white/[0.08] bg-black/35 p-0.5 text-[11px]">
                   <button
                     onClick={() => setMode("form")}

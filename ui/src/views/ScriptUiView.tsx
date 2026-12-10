@@ -18,7 +18,7 @@ interface ScriptUiViewProps {
   busy: boolean;
   onRefreshStatus: () => Promise<void>;
   onOpenConfig: (relPath: string) => void;
-  onOpenLua: (relPath: string) => void;
+  onOpenLua?: (relPath: string) => void;
   notify: (msg: string, level?: "info" | "success" | "error") => void;
 }
 
@@ -180,7 +180,11 @@ export function ScriptUiView({
       );
       setLastOutput(out);
       if (out.openLua) {
-        onOpenLua(out.openLua);
+        if (onOpenLua) {
+          onOpenLua(out.openLua);
+        } else {
+          notify("请先在「设置 & 护栏」启用开发者选项", "info");
+        }
         return;
       }
       if (out.uiTree) {
@@ -409,6 +413,14 @@ export function ScriptUiView({
                     p.muted,
                   )}`;
                   if (p.openLua) {
+                    if (!onOpenLua) {
+                      return (
+                        <span key={pi} className={cls}>
+                          {p.sub && <span className="text-[10px] opacity-75">{p.sub}</span>}
+                          <span className="font-semibold">{p.text}</span>
+                        </span>
+                      );
+                    }
                     return (
                       <button
                         key={pi}
@@ -602,7 +614,11 @@ export function ScriptUiView({
             }
             onClick={() => {
               if (node.openLua) {
-                onOpenLua(node.openLua);
+                if (onOpenLua) {
+                  onOpenLua(node.openLua);
+                } else {
+                  notify("请先在「设置 & 护栏」启用开发者选项", "info");
+                }
                 return;
               }
               if (node.action) {
@@ -827,12 +843,14 @@ export function ScriptUiView({
               <SlidersHorizontal className="h-3.5 w-3.5" /> 表单配置
             </button>
           )}
-          <button
-            onClick={() => onOpenLua(manifest.relPath)}
-            className="inline-flex items-center gap-1 rounded-lg border border-white/[0.08] bg-white/[0.03] px-2.5 py-1.5 text-xs text-zinc-300 hover:bg-white/[0.08]"
-          >
-            <Code2 className="h-3.5 w-3.5" /> 编辑源码
-          </button>
+          {onOpenLua && (
+            <button
+              onClick={() => onOpenLua(manifest.relPath)}
+              className="inline-flex items-center gap-1 rounded-lg border border-white/[0.08] bg-white/[0.03] px-2.5 py-1.5 text-xs text-zinc-300 hover:bg-white/[0.08]"
+            >
+              <Code2 className="h-3.5 w-3.5" /> 编辑源码
+            </button>
+          )}
           <button
             disabled={loading}
             onClick={() => loadTree(false)}

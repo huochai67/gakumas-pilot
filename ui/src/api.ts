@@ -73,6 +73,7 @@ export interface PilotConfig {
     daily_time: string;
     script: string;
   };
+  developer_mode: boolean;
 }
 
 export interface ExamSessionSummary {
