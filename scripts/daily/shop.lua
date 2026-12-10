@@ -51,10 +51,10 @@ local M = {
     },
     {
       key = "claimWeeklyFreePack",
-      label = "自动领取星石商店免费周礼包",
+      label = "自动领取礼包商店免费周/日礼包",
       type = "boolean",
-      section = "星石商店",
-      description = "仅领取 price = 0 的免费礼包，Rust SafetyGuard 强制拦截一切星石消费。",
+      section = "礼包商店",
+      description = "进入パック購入 (ShopList) 领取所有 price = 0 / isFree 的免费礼包；Rust SafetyGuard 强制拦截一切付费/星石消费。",
       default = true,
     },
   },
@@ -194,22 +194,51 @@ M.run = function(ctx)
     end
   end
 
-  -- 2. Weekly Free Pack in Jewel Shop (SafetyGuard enforces freeOnly=true, price=0)
+  -- 2. Weekly / Daily Free Packs in Pack Shop (`ShopList`) — SafetyGuard + C# bridge both enforce freeOnly=true, price=0.
+  local free_packs = {}
   if cfg.claimWeeklyFreePack ~= false then
-    common.goto_screen("jewel")
-    pilot.sleep(800)
+    common.goto_screen("shop_list")
+    pilot.sleep(1000)
+    pcall(pilot.wait.loading_done, 10000)
+    common.close_modals(2)
     local shop = pilot.read.shop_list()
+    pilot.log(string.format("Pack shop (%s): %d items", tostring(shop and shop.source or "?"), tonumber(shop and shop.count) or 0))
     for _, item in ipairs((shop and shop.items) or {}) do
-      if not item.soldOut and item.price == 0 then
+      -- Strictly require `item.isFree == true` (jewel/paid packs can have Price == 0 with TotalJewelQuantity > 0!)
+      local is_free = (item.isFree == true) and (tonumber(item.price) or 0) == 0
+      if not item.soldOut and item.unlocked ~= false and is_free then
         pilot.log("Claiming free pack: " .. tostring(item.name))
         local res = pilot.act.shop_buy_item({ itemId = item.id, name = item.name, price = 0, freeOnly = true })
+        pilot.log("shop_buy_item -> " .. tostring(res and res.message))
         if res and res.message and res.message:find("purchase_requested") then
+          -- Wait for ShopProductConfirmSheetPresenter slide-in animation to settle, then confirm via click_path.
           pilot.sleep(700)
-          pilot.act.sheet_confirm()
-          pilot.sleep(800)
-          pilot.wait.loading_done(10000)
-          common.close_modals(3)
+          for _ = 1, 8 do
+            local st = pilot.state()
+            if st.loading then
+              pcall(pilot.wait.loading_done, 10000)
+            elseif st.layersActive then
+              local layer = tostring(st.topLayer or "")
+              if layer:find("Confirm") then
+                pilot.sleep(450)
+                local cf = pilot.act.click_path({ path = "Canvas/UIContentArea/SheetMoveRoot/SheetRoot/Buttons/ExecuteButton" })
+                if not tostring(cf and cf.message or ""):find("clicked") then
+                  pilot.act.sheet_confirm()
+                end
+                pilot.sleep(900)
+                pcall(pilot.wait.loading_done, 10000)
+                break
+              else
+                break
+              end
+            end
+            pilot.sleep(300)
+          end
+          pilot.sleep(600)
+          pcall(pilot.wait.loading_done, 10000)
+          common.close_modals(4)
           table.insert(bought, item.name)
+          table.insert(free_packs, item.name)
         end
       end
     end
@@ -219,6 +248,7 @@ M.run = function(ctx)
     mode = cfg.dailyBuyMode,
     boughtCount = #bought,
     bought = bought,
+    freePacks = free_packs,
     skippedCount = #skipped,
   }
 end

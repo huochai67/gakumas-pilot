@@ -359,23 +359,86 @@ namespace GakumasPilotBridge
         internal static object ReadShopList()
         {
             var items = new List<object>();
+            string source = "";
             try
             {
-                var jewelPresenters = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.ShopJewelScreenPresenter>();
-                if (jewelPresenters != null && jewelPresenters.Length > 0 && jewelPresenters[0]._jewelProductGridList?.ItemModels != null)
+                // 1. Prefer active ShopListScreenPresenter (パック購入 / weekly & daily free packs)
+                var listPresenters = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.ShopListScreenPresenter>();
+                if (listPresenters != null)
                 {
-                    var models = jewelPresenters[0]._jewelProductGridList.ItemModels;
-                    for (int i = 0; i < 200; i++)
+                    for (int pi = 0; pi < listPresenters.Length; pi++)
                     {
-                        Campus.OutGame.ShopProductMenuListItemModel m;
-                        try { m = models[i]; } catch { break; }
-                        if (m?.ShopItem == null) break;
-                        items.Add(new { id = m.ShopItem.Id ?? "", name = m.ShopItem.Name ?? "", price = m.ShopItem.IsFree ? 0 : m.ShopItem.Price, soldOut = m.IsSoldOut, recommended = false });
+                        var lp = listPresenters[pi];
+                        if (lp == null || !lp.gameObject.activeInHierarchy || lp._premiumProductGridList?.ItemModels == null) continue;
+                        source = "ShopList";
+                        var models = lp._premiumProductGridList.ItemModels;
+                        for (int i = 0; i < 200; i++)
+                        {
+                            Campus.OutGame.ShopProductMenuListItemModel m;
+                            try { m = models[i]; } catch { break; }
+                            if (m?.ShopItem == null) break;
+                            int effectivePrice = m.ShopItem.IsFree
+                                ? 0
+                                : Math.Max(
+                                    Math.Max(m.ShopItem.Price, m.ShopItem.TotalJewelQuantity),
+                                    Math.Max(m.ShopItem.PaidOnlyJewelQuantity, m.ShopItem.ConsumptionResourceQuantity));
+                            items.Add(new
+                            {
+                                id = m.ShopItem.Id ?? "",
+                                name = m.ShopItem.Name ?? "",
+                                isFree = m.ShopItem.IsFree,
+                                price = effectivePrice,
+                                jewelCost = m.ShopItem.TotalJewelQuantity + m.ShopItem.PaidOnlyJewelQuantity,
+                                soldOut = m.IsSoldOut,
+                                unlocked = m.IsUnlocked,
+                                recommended = false
+                            });
+                        }
+                        break;
+                    }
+                }
+
+                // 2. Fallback: active ShopJewelScreenPresenter (ジュエル購入)
+                if (items.Count == 0)
+                {
+                    var jewelPresenters = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.ShopJewelScreenPresenter>();
+                    if (jewelPresenters != null)
+                    {
+                        for (int pi = 0; pi < jewelPresenters.Length; pi++)
+                        {
+                            var jp = jewelPresenters[pi];
+                            if (jp == null || !jp.gameObject.activeInHierarchy || jp._jewelProductGridList?.ItemModels == null) continue;
+                            source = "ShopJewel";
+                            var models = jp._jewelProductGridList.ItemModels;
+                            for (int i = 0; i < 200; i++)
+                            {
+                                Campus.OutGame.ShopProductMenuListItemModel m;
+                                try { m = models[i]; } catch { break; }
+                                if (m?.ShopItem == null) break;
+                                int effectivePrice = m.ShopItem.IsFree
+                                    ? 0
+                                    : Math.Max(
+                                        Math.Max(m.ShopItem.Price, m.ShopItem.TotalJewelQuantity),
+                                        Math.Max(m.ShopItem.PaidOnlyJewelQuantity, m.ShopItem.ConsumptionResourceQuantity));
+                                items.Add(new
+                                {
+                                    id = m.ShopItem.Id ?? "",
+                                    name = m.ShopItem.Name ?? "",
+                                    isFree = m.ShopItem.IsFree,
+                                    price = effectivePrice,
+                                    jewelCost = m.ShopItem.TotalJewelQuantity + m.ShopItem.PaidOnlyJewelQuantity,
+                                    soldOut = m.IsSoldOut,
+                                    unlocked = m.IsUnlocked,
+                                    recommended = false
+                                });
+                            }
+                            break;
+                        }
                     }
                 }
             }
             catch { }
-            return new { count = items.Count, items };
+            return new { source, count = items.Count, items };
         }
 
         internal static object ReadExchangeItems()

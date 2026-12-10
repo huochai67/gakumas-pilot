@@ -12,6 +12,7 @@ namespace GakumasPilotBridge
         internal static readonly Dictionary<string, string> ScreenAliases = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
             { "home", "HomeTop" }, { "shop", "ShopTop" }, { "jewel", "ShopJewel" },
+            { "shop_list", "ShopList" }, { "shop_pack", "ShopList" },
             { "exchange", "ExchangeItemSelect" }, { "exchange_daily", "ExchangeDailyList" },
             { "present", "PresentTop" }, { "gift", "PresentTop" }, { "mission", "MissionTop" },
             { "work", "WorkTop" }, { "produce", "ProduceTop" }, { "pvp", "PvpRateTop" },
@@ -25,7 +26,7 @@ namespace GakumasPilotBridge
 
         internal static readonly Dictionary<string, string> ScreenStateToAlias = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
-            { "HomeTop", "home" }, { "ShopTop", "shop" }, { "ShopJewel", "jewel" },
+            { "HomeTop", "home" }, { "ShopTop", "shop" }, { "ShopJewel", "jewel" }, { "ShopList", "shop_list" },
             { "ExchangeItemSelect", "exchange" }, { "ExchangeItemList", "exchange" },
             { "ExchangeDailyList", "exchange_daily" }, { "PresentTop", "present" },
             { "MissionTop", "mission" }, { "WorkTop", "work" }, { "WorkSelect", "work" },
@@ -52,6 +53,7 @@ namespace GakumasPilotBridge
                 return "already on " + targetName;
 
             if (targetName == "ShopJewel") { Campus.OutGame.OutGameTransitionUtility.To(new Campus.OutGame.ShopJewelLinkData(), true); return "opened ShopJewel"; }
+            if (targetName == "ShopList") { Campus.OutGame.OutGameTransitionUtility.To(new Campus.OutGame.ShopListLinkData(), true); return "opened ShopList"; }
             if (targetName == "GuildTop")
             {
                 var link = Campus.Common.MenuButtonTypeExtensions.GetLinkData(Campus.Common.MenuButtonType.Guild);
@@ -400,27 +402,65 @@ namespace GakumasPilotBridge
             return "MISSION_RECEIVE_NOT_FOUND";
         }
 
-        internal static string ShopEnter(string target) => ScreenGoto(target == "jewel" ? "jewel" : "shop");
+        internal static string ShopEnter(string target)
+        {
+            if (string.Equals(target, "jewel", StringComparison.OrdinalIgnoreCase)) return ScreenGoto("jewel");
+            if (string.Equals(target, "list", StringComparison.OrdinalIgnoreCase) || string.Equals(target, "pack", StringComparison.OrdinalIgnoreCase)) return ScreenGoto("shop_list");
+            return ScreenGoto("shop");
+        }
 
         internal static string ShopBuyItem(string itemId, string name, bool freeOnly)
         {
-            var jewelPresenters = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.ShopJewelScreenPresenter>();
-            if (jewelPresenters != null && jewelPresenters.Length > 0 && jewelPresenters[0]._jewelProductGridList?.ItemModels != null)
+            // 1. Check active ShopListScreenPresenter (パック購入 / weekly & daily free packs)
+            var listPresenters = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.ShopListScreenPresenter>();
+            if (listPresenters != null)
             {
-                var models = jewelPresenters[0]._jewelProductGridList.ItemModels;
-                for (int i = 0; i < 200; i++)
+                for (int pi = 0; pi < listPresenters.Length; pi++)
                 {
-                    Campus.OutGame.ShopProductMenuListItemModel m;
-                    try { m = models[i]; } catch { break; }
-                    if (m?.ShopItem == null) break;
-                    if (freeOnly && !m.ShopItem.IsFree) continue;
-                    if (m.IsSoldOut || !m.IsUnlocked) continue;
-                    if ((!string.IsNullOrEmpty(itemId) && m.ShopItem.Id == itemId) ||
-                        (!string.IsNullOrEmpty(name) && (m.ShopItem.Name ?? "").Contains(name)))
+                    var lp = listPresenters[pi];
+                    if (lp == null || !lp.gameObject.activeInHierarchy || lp._premiumProductGridList?.ItemModels == null) continue;
+                    var models = lp._premiumProductGridList.ItemModels;
+                    for (int i = 0; i < 200; i++)
                     {
-                        if (PresenterUtil.TryInvoke(jewelPresenters[0], "ShopProductPurchaseAsync", out var err, m.ShopItem, m.IsSoldOut, PresenterUtil.GetCt(jewelPresenters[0])))
-                            return "purchase_requested: " + m.ShopItem.Name;
-                        return "shop_buy_item failed: " + err;
+                        Campus.OutGame.ShopProductMenuListItemModel m;
+                        try { m = models[i]; } catch { break; }
+                        if (m?.ShopItem == null) break;
+                        if (freeOnly && (!m.ShopItem.IsFree || m.ShopItem.Price > 0 || m.ShopItem.TotalJewelQuantity > 0 || m.ShopItem.PaidOnlyJewelQuantity > 0 || m.ShopItem.ConsumptionResourceQuantity > 0)) continue;
+                        if (m.IsSoldOut || !m.IsUnlocked) continue;
+                        if ((!string.IsNullOrEmpty(itemId) && m.ShopItem.Id == itemId) ||
+                            (!string.IsNullOrEmpty(name) && (m.ShopItem.Name ?? "").Contains(name)))
+                        {
+                            if (PresenterUtil.TryInvoke(lp, "ShopProductPurchaseAsync", out var err, m.ShopItem, m.IsSoldOut, PresenterUtil.GetCt(lp)))
+                                return "purchase_requested: " + m.ShopItem.Name;
+                            return "shop_buy_item failed: " + err;
+                        }
+                    }
+                }
+            }
+
+            // 2. Fallback: active ShopJewelScreenPresenter (ジュエル購入)
+            var jewelPresenters = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.ShopJewelScreenPresenter>();
+            if (jewelPresenters != null)
+            {
+                for (int pi = 0; pi < jewelPresenters.Length; pi++)
+                {
+                    var jp = jewelPresenters[pi];
+                    if (jp == null || !jp.gameObject.activeInHierarchy || jp._jewelProductGridList?.ItemModels == null) continue;
+                    var models = jp._jewelProductGridList.ItemModels;
+                    for (int i = 0; i < 200; i++)
+                    {
+                        Campus.OutGame.ShopProductMenuListItemModel m;
+                        try { m = models[i]; } catch { break; }
+                        if (m?.ShopItem == null) break;
+                        if (freeOnly && (!m.ShopItem.IsFree || m.ShopItem.Price > 0 || m.ShopItem.TotalJewelQuantity > 0 || m.ShopItem.PaidOnlyJewelQuantity > 0 || m.ShopItem.ConsumptionResourceQuantity > 0)) continue;
+                        if (m.IsSoldOut || !m.IsUnlocked) continue;
+                        if ((!string.IsNullOrEmpty(itemId) && m.ShopItem.Id == itemId) ||
+                            (!string.IsNullOrEmpty(name) && (m.ShopItem.Name ?? "").Contains(name)))
+                        {
+                            if (PresenterUtil.TryInvoke(jp, "ShopProductPurchaseAsync", out var err, m.ShopItem, m.IsSoldOut, PresenterUtil.GetCt(jp)))
+                                return "purchase_requested: " + m.ShopItem.Name;
+                            return "shop_buy_item failed: " + err;
+                        }
                     }
                 }
             }
