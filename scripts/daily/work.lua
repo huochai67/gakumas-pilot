@@ -80,16 +80,44 @@ local function confirm_work_start_sheet(work_type)
   return false
 end
 
-return {
+local M = {
   id = "daily.work",
   name = "外出工作收发",
-  run = function(ctx)
+  description = "自动收取已完成的外出工作并按设定时长重新派遣",
+  configSchema = {
+    {
+      key = "durationMode",
+      label = "派遣时长档位",
+      type = "select",
+      section = "外出设置",
+      description = "auto 会根据当前本地时段自动选择最合适的时长档位。",
+      default = "auto",
+      options = {
+        { value = "auto", label = "按时段自动选择 (推荐)" },
+        { value = "0", label = "第 1 档 (4 小时)" },
+        { value = "1", label = "第 2 档 (8 小时)" },
+        { value = "2", label = "第 3 档 (12 小时)" },
+      },
+    },
+  },
+}
+
+M.run = function(ctx)
+    local cfg = pilot.config.from_schema(M.id, M.configSchema, ctx and ctx.args)
     common.goto_screen("home")
     local d = pilot.read.daily_state()
     local works = d.works or {}
     local finished = 0
     local started = 0
-    local duration_idx = (ctx.args and ctx.args.durationIndex) or common.pick_work_duration_index()
+    local duration_idx = tonumber(cfg.durationIndex)
+    if duration_idx == nil then
+      if cfg.durationMode and cfg.durationMode ~= "auto" then
+        duration_idx = tonumber(cfg.durationMode)
+      end
+    end
+    if duration_idx == nil then
+      duration_idx = common.pick_work_duration_index()
+    end
 
     local need_work_screen = false
     for _, w in ipairs(works) do
@@ -176,5 +204,6 @@ return {
     end
 
     return { finished = finished, started = started, durationIndex = duration_idx }
-  end,
-}
+end
+
+return M

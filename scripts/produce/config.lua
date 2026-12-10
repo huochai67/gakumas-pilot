@@ -1,7 +1,115 @@
 -- 0-LLM Produce & Exam strategy configuration.
 -- Edit freely in the GUI Lua editor; changes take effect immediately on next run.
 
+local pilot = require("pilot")
+
 local M = {}
+
+M.namespace = "produce.run"
+
+M.schema = {
+    {
+        key = "solverMode",
+        label = "考试求解器后端",
+        type = "select",
+        section = "考试求解器",
+        description = "open-gnrpa 直接读取全知牌库与随机态，开局一次性求解并 0ms 回放；seedlock-fast 为盲扫种子锁。",
+        default = "open-gnrpa",
+        options = {
+            { value = "open-gnrpa", label = "Open-GNRPA (推荐)" },
+            { value = "seedlock-fast", label = "Seedlock Fast" },
+            { value = "ismcts", label = "ISMCTS" },
+        },
+    },
+    {
+        key = "solverBudgetMs",
+        label = "求解时间预算 (ms)",
+        type = "integer",
+        section = "考试求解器",
+        description = "12 回合 N.I.A / H.I.F 建议 1200-1500ms 以解锁 Level 3 GNRPA。",
+        default = 350,
+        min = 100,
+        max = 5000,
+        step = 50,
+    },
+    {
+        key = "skipUnreadStory",
+        label = "自动跳过未读培育剧情",
+        type = "boolean",
+        section = "培育流程",
+        default = true,
+    },
+    {
+        key = "maxProduceTicks",
+        label = "单局最大步进循环上限",
+        type = "integer",
+        section = "培育流程",
+        default = 600,
+        min = 100,
+        max = 2000,
+        step = 50,
+    },
+    {
+        key = "restBelowRatio",
+        label = "常规休息体力阈值比例",
+        type = "number",
+        section = "体力与经济策略",
+        default = 0.35,
+        min = 0.1,
+        max = 0.8,
+        step = 0.01,
+    },
+    {
+        key = "preExamRestBelowRatio",
+        label = "考试前休息体力阈值比例",
+        type = "number",
+        section = "体力与经济策略",
+        default = 0.55,
+        min = 0.2,
+        max = 0.9,
+        step = 0.01,
+    },
+    {
+        key = "shopMinPP",
+        label = "进培育商店最低 P 点数",
+        type = "integer",
+        section = "体力与经济策略",
+        default = 150,
+        min = 0,
+        max = 600,
+        step = 10,
+    },
+    {
+        key = "shopReservePP",
+        label = "培育商店保留 P 点数",
+        type = "integer",
+        section = "体力与经济策略",
+        default = 40,
+        min = 0,
+        max = 300,
+        step = 10,
+    },
+    {
+        key = "customizeMinPP",
+        label = "强化/自定义最低 P 点数",
+        type = "integer",
+        section = "体力与经济策略",
+        default = 100,
+        min = 0,
+        max = 400,
+        step = 10,
+    },
+    {
+        key = "spLessonBonus",
+        label = "SP 课程优先加权分",
+        type = "integer",
+        section = "体力与经济策略",
+        default = 45,
+        min = 0,
+        max = 200,
+        step = 5,
+    },
+}
 
 M.defaults = {
     -- Exam solver backend:
@@ -80,6 +188,17 @@ function M.resolve(args, produceState)
     if preset then
         for k, v in pairs(preset) do cfg[k] = v end
     end
+
+    -- Overlay persisted user overrides from config/produce.run.json (if present)
+    if pilot and pilot.config and pilot.config.read then
+        local ok, saved = pcall(pilot.config.read, M.namespace)
+        if ok and type(saved) == "table" then
+            for k, v in pairs(saved) do
+                if cfg[k] ~= nil then cfg[k] = v end
+            end
+        end
+    end
+
     if args then
         for k, v in pairs(args) do
             if cfg[k] ~= nil then cfg[k] = v end

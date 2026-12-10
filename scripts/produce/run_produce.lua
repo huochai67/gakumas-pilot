@@ -8,7 +8,13 @@ local planner = require("produce.planner")
 local handlers = require("produce.handlers")
 local exam_loop = require("produce.exam_loop")
 
-local M = {}
+local M = {
+    id = "produce.run",
+    name = "0-LLM 培育自动闭环",
+    description = "完整培育日程规划 + Open-GNRPA 考试求解器配置",
+    configNamespace = config.namespace,
+    configSchema = config.schema,
+}
 
 local function has_active_node(pattern)
     local res = pilot.read.find({ pattern = pattern })

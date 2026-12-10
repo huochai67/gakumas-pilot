@@ -54,6 +54,13 @@ enum Commands {
     },
     /// List discovered Lua scripts under scripts/.
     Scripts,
+    /// List discovered script manifests (configSchema & SDUI panels).
+    Manifests,
+    /// Inspect or modify managed script configs under config/.
+    Config {
+        #[command(subcommand)]
+        action: ConfigSubcmd,
+    },
     /// Execute a Lua 5.4 script (hot-reloaded on every run).
     Run {
         script: String,
@@ -97,6 +104,24 @@ enum Commands {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+}
+
+#[derive(Subcommand, Debug)]
+enum ConfigSubcmd {
+    /// List all persisted script config namespaces.
+    List,
+    /// Print the JSON config for a namespace.
+    Get { namespace: String },
+    /// Overwrite or patch a namespace config with a JSON object.
+    Set {
+        namespace: String,
+        json_value: String,
+        /// Deep-merge patch instead of full overwrite.
+        #[arg(long)]
+        patch: bool,
+    },
+    /// Delete a persisted namespace config file.
+    Reset { namespace: String },
 }
 
 #[tokio::main]
@@ -147,6 +172,49 @@ async fn main() -> ExitCode {
             Ok(list) => print_ok(json!({ "scripts": list })),
             Err(e) => print_err(&e),
         },
+        Commands::Manifests => match runner.discover_manifests() {
+            Ok(list) => print_ok(json!({ "manifests": list })),
+            Err(e) => print_err(&e),
+        },
+        Commands::Config { action } => {
+            let store = runner.config_store();
+            match action {
+                ConfigSubcmd::List => match store.list() {
+                    Ok(list) => print_ok(json!({ "dir": store.root_dir().display().to_string(), "namespaces": list })),
+                    Err(e) => print_err(&e),
+                },
+                ConfigSubcmd::Get { namespace } => match store.load_raw(&namespace) {
+                    Ok(Some(v)) => print_ok(json!({ "namespace": namespace, "exists": true, "config": v })),
+                    Ok(None) => print_ok(json!({ "namespace": namespace, "exists": false, "config": {} })),
+                    Err(e) => print_err(&e),
+                },
+                ConfigSubcmd::Set {
+                    namespace,
+                    json_value,
+                    patch,
+                } => {
+                    let parsed: Value = match serde_json::from_str(&json_value) {
+                        Ok(v) => v,
+                        Err(e) => return print_err(&PilotError::Json(e)),
+                    };
+                    if patch {
+                        match store.patch(&namespace, &parsed) {
+                            Ok(v) => print_ok(json!({ "namespace": namespace, "config": v })),
+                            Err(e) => print_err(&e),
+                        }
+                    } else {
+                        match store.save(&namespace, &parsed) {
+                            Ok(()) => print_ok(json!({ "namespace": namespace, "config": parsed })),
+                            Err(e) => print_err(&e),
+                        }
+                    }
+                }
+                ConfigSubcmd::Reset { namespace } => match store.delete(&namespace) {
+                    Ok(deleted) => print_ok(json!({ "namespace": namespace, "deleted": deleted })),
+                    Err(e) => print_err(&e),
+                },
+            }
+        }
         Commands::ExportBundle { run_id, out } => {
             match engine.export_bundle(run_id.as_deref(), out.as_deref()) {
                 Ok(p) => print_ok(json!({ "bundlePath": p.display().to_string() })),
@@ -315,7 +383,7 @@ fn to_control_request(cmd: &Commands) -> Option<ControlRequest> {
             run_id: run_id.clone(),
             out_path: out.as_ref().map(|p| p.display().to_string()),
         }),
-        Commands::MasterSync { .. } => None,
+        Commands::MasterSync { .. } | Commands::Manifests | Commands::Config { .. } => None,
     }
 }
 

@@ -94,14 +94,51 @@ local function finish_active_contest_match()
   return false
 end
 
-return {
+local M = {
   id = "daily.contest",
   name = "竞技场 (Contest)",
-  run = function(ctx)
-    local args = (ctx and ctx.args) or {}
-    local policy = args.rivalPolicy or "min_power"
-    local only_for_mission = args.onlyForMission == true
-    local max_matches_arg = tonumber(args.maxMatches)
+  description = "自动挑战竞技场对手并跳过演出，支持选择战力策略与每日次数上限",
+  configSchema = {
+    {
+      key = "rivalPolicy",
+      label = "对手选择策略",
+      type = "select",
+      section = "挑战策略",
+      default = "min_power",
+      options = {
+        { value = "min_power", label = "最低战力优先 (推荐)" },
+        { value = "low", label = "固定下位对手 (low)" },
+        { value = "middle", label = "固定中位对手 (middle)" },
+        { value = "high", label = "固定上位对手 (high)" },
+      },
+    },
+    {
+      key = "onlyForMission",
+      label = "仅在日常任务未完成时挑战",
+      type = "boolean",
+      section = "挑战策略",
+      description = "开启后若每日竞技场任务已达成/已领取，将直接跳过。",
+      default = false,
+    },
+    {
+      key = "maxMatches",
+      label = "单次最多挑战场次 (0 = 打完所有剩余次数)",
+      type = "integer",
+      section = "挑战策略",
+      default = 0,
+      min = 0,
+      max = 10,
+      step = 1,
+    },
+  },
+}
+
+M.run = function(ctx)
+    local cfg = pilot.config.from_schema(M.id, M.configSchema, ctx and ctx.args)
+    local policy = cfg.rivalPolicy or "min_power"
+    local only_for_mission = cfg.onlyForMission == true
+    local raw_max = tonumber(cfg.maxMatches) or 0
+    local max_matches_arg = raw_max > 0 and raw_max or nil
 
     if only_for_mission and daily_contest_mission_done() then
       pilot.log("[contest] Daily contest mission already completed/receivable; skipping.")
@@ -209,5 +246,6 @@ return {
 
     local final_rem = read_live_remaining_challenges(pilot.read.pvp_state())
     return { challenged = challenged, remaining = final_rem }
-  end,
-}
+end
+
+return M

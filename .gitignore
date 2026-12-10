@@ -16,6 +16,7 @@
 Directory.Build.props
 
 # Runtime data & local traces
+/config/
 /data/
 /runs/
 /.pilot/

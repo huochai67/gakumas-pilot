@@ -11,6 +11,7 @@ import {
   RefreshCw,
   Shield,
   ShoppingBag,
+  SlidersHorizontal,
   Sparkles,
   Swords,
   Terminal,
@@ -19,17 +20,27 @@ import {
   Briefcase,
   X,
 } from "lucide-react";
-import { api, LuaRunOutput, RunStatusDto, ScreenshotDto, ScriptEntry } from "../api";
+import {
+  api,
+  LuaRunOutput,
+  RunStatusDto,
+  ScreenshotDto,
+  ScriptEntry,
+  ScriptManifest,
+} from "../api";
 import { Badge, Card, CardHeader, MetricTile } from "../components/ui";
 
 interface OverviewViewProps {
   status: RunStatusDto | null;
   scripts: ScriptEntry[];
+  manifests: ScriptManifest[];
   busy: boolean;
   luaOutput: LuaRunOutput | null;
   onRefresh: () => Promise<void>;
   onRunScript: (relPath: string, args?: unknown) => Promise<void>;
   onOpenLua: (relPath: string) => void;
+  onOpenConfig: (relPath: string) => void;
+  onOpenExtension: (relPath: string) => void;
   notify: (msg: string, level?: "info" | "success" | "error") => void;
 }
 
@@ -118,11 +129,14 @@ function resolveDailyMeta(relPath: string) {
 export function OverviewView({
   status,
   scripts,
+  manifests,
   busy,
   luaOutput,
   onRefresh,
   onRunScript,
   onOpenLua,
+  onOpenConfig,
+  onOpenExtension,
   notify,
 }: OverviewViewProps) {
   const [screenshot, setScreenshot] = useState<ScreenshotDto | null>(null);
@@ -281,6 +295,9 @@ export function OverviewView({
             <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
               {dailyScripts.map((sc) => {
                 const meta = resolveDailyMeta(sc.relPath);
+                const mf = manifests.find((m) => m.relPath === sc.relPath);
+                const hasPanel = Boolean(mf?.ui);
+                const hasConfig = Boolean(mf && mf.configSchema.length > 0);
                 return (
                   <div
                     key={sc.relPath}
@@ -300,6 +317,19 @@ export function OverviewView({
                           {meta.desc}
                         </div>
                       </div>
+                      {(hasPanel || hasConfig) && (
+                        <button
+                          onClick={() =>
+                            hasPanel
+                              ? onOpenExtension(sc.relPath)
+                              : onOpenConfig(sc.relPath)
+                          }
+                          title={hasPanel ? "打开脚本独立面板" : "配置脚本策略"}
+                          className="rounded-lg border border-white/[0.08] bg-white/[0.03] p-1.5 text-zinc-400 transition hover:border-rose-500/40 hover:bg-rose-500/15 hover:text-rose-200"
+                        >
+                          <SlidersHorizontal className="h-3 w-3" />
+                        </button>
+                      )}
                     </div>
                     <div className="mt-3 flex items-center justify-between gap-2 border-t border-white/[0.05] pt-2">
                       <button

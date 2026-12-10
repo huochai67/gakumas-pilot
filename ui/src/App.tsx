@@ -8,8 +8,11 @@ import {
   LayoutDashboard,
   Plug,
   PlugZap,
+  Puzzle,
   Rocket,
   Settings,
+  ShoppingBag,
+  SlidersHorizontal,
   Sparkles,
   Square,
 } from "lucide-react";
@@ -21,6 +24,7 @@ import {
   PilotConfig,
   RunStatusDto,
   ScriptEntry,
+  ScriptManifest,
 } from "./api";
 import { Badge, ToastItem, ToastLevel, ToastStack } from "./components/ui";
 import { OverviewView } from "./views/OverviewView";
@@ -29,22 +33,53 @@ import { RunsView } from "./views/RunsView";
 import { LuaStudioView } from "./views/LuaStudioView";
 import { InspectorView } from "./views/InspectorView";
 import { SettingsView } from "./views/SettingsView";
+import { ScriptConfigView } from "./views/ScriptConfigView";
+import { ScriptUiView } from "./views/ScriptUiView";
 
-type NavKey = "overview" | "produce" | "runs" | "lua" | "inspector" | "settings";
+type NavKey =
+  | "overview"
+  | "produce"
+  | "configs"
+  | "runs"
+  | "lua"
+  | "inspector"
+  | "settings"
+  | `ext:${string}`;
 
-const NAV_ITEMS: { id: NavKey; label: string; sub: string; icon: React.ComponentType<{ className?: string }> }[] = [
+const NAV_ITEMS: {
+  id: Exclude<NavKey, `ext:${string}`>;
+  label: string;
+  sub: string;
+  icon: React.ComponentType<{ className?: string }>;
+}[] = [
   { id: "overview", label: "总览 & 日常", sub: "控制中心与日常闭环", icon: LayoutDashboard },
   { id: "produce", label: "培育 & 考试", sub: "Open-GNRPA 实时求解", icon: Sparkles },
+  { id: "configs", label: "脚本配置", sub: "声明式策略与 JSON", icon: SlidersHorizontal },
   { id: "runs", label: "运行记录", sub: "任务轨迹与排障导出", icon: Clock },
   { id: "lua", label: "Lua 策略台", sub: "热重载编辑器与调试", icon: Code2 },
   { id: "inspector", label: "事件 & 原语", sub: "NDJSON 流与直调台", icon: Activity },
   { id: "settings", label: "设置 & 护栏", sub: "SafetyGuard 与定时", icon: Settings },
 ];
 
+function resolveExtensionIcon(icon?: string | null) {
+  switch (icon) {
+    case "shopping-bag":
+      return ShoppingBag;
+    case "sparkles":
+      return Sparkles;
+    case "sliders":
+      return SlidersHorizontal;
+    default:
+      return Puzzle;
+  }
+}
+
 export default function App() {
   const [nav, setNav] = useState<NavKey>("overview");
   const [status, setStatus] = useState<RunStatusDto | null>(null);
   const [scripts, setScripts] = useState<ScriptEntry[]>([]);
+  const [manifests, setManifests] = useState<ScriptManifest[]>([]);
+  const [configInitialScript, setConfigInitialScript] = useState<string | null>(null);
   const [selectedScript, setSelectedScript] = useState<string>("produce/config.lua");
   const [editorCode, setEditorCode] = useState<string>("");
   const [savedCode, setSavedCode] = useState<string>("");
@@ -97,15 +132,26 @@ export default function App() {
     }
   }, [status?.connected]);
 
+  const reloadManifests = useCallback(async () => {
+    try {
+      const m = await api.listScriptManifests();
+      setManifests(m);
+    } catch (e) {
+      notify(`扫描脚本 Schema 失败: ${e}`, "error");
+    }
+  }, [notify]);
+
   const loadAll = useCallback(async () => {
     try {
-      const [st, sc, cfg] = await Promise.all([
+      const [st, sc, mf, cfg] = await Promise.all([
         api.getStatus(),
         api.listScripts(),
+        api.listScriptManifests().catch(() => [] as ScriptManifest[]),
         api.getConfig(),
       ]);
       setStatus(st);
       setScripts(sc);
+      setManifests(mf);
       setConfig(cfg);
       if (sc.length > 0) {
         const initial =
@@ -165,10 +211,20 @@ export default function App() {
     try {
       await api.saveScript(selectedScript, editorCode);
       setSavedCode(editorCode);
+      await reloadManifests();
       notify(`已保存并热重载: ${selectedScript}`, "success");
     } catch (e) {
       notify(`保存失败: ${e}`, "error");
     }
+  };
+
+  const handleOpenConfig = (relPath: string) => {
+    setConfigInitialScript(relPath);
+    setNav("configs");
+  };
+
+  const handleOpenExtension = (relPath: string) => {
+    setNav(`ext:${relPath}`);
   };
 
   const handleRunScript = async (relPath: string, args?: unknown) => {
@@ -199,7 +255,19 @@ export default function App() {
     }
   };
 
-  const currentNavMeta = NAV_ITEMS.find((n) => n.id === nav) ?? NAV_ITEMS[0];
+  const extensionManifests = manifests.filter(
+    (m) => m.ui && m.ui.placement !== "hidden",
+  );
+  const activeExtension = nav.startsWith("ext:")
+    ? extensionManifests.find((m) => `ext:${m.relPath}` === nav) ?? null
+    : null;
+
+  const currentNavMeta = activeExtension
+    ? {
+        label: activeExtension.ui?.title ?? activeExtension.name,
+        sub: activeExtension.ui?.subtitle ?? activeExtension.relPath,
+      }
+    : NAV_ITEMS.find((n) => n.id === nav) ?? NAV_ITEMS[0];
 
   return (
     <div className="app-bg flex h-screen w-screen overflow-hidden text-zinc-100">
@@ -247,6 +315,48 @@ export default function App() {
               </button>
             );
           })}
+
+          {extensionManifests.length > 0 && (
+            <div className="pt-3">
+              <div className="mb-1.5 px-3 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                脚本扩展
+              </div>
+              <div className="space-y-1">
+                {extensionManifests.map((m) => {
+                  const key: NavKey = `ext:${m.relPath}`;
+                  const active = nav === key;
+                  const ExtIcon = resolveExtensionIcon(m.ui?.icon);
+                  return (
+                    <button
+                      key={key}
+                      onClick={() => setNav(key)}
+                      className={`group flex w-full items-center gap-3 rounded-xl px-3 py-2 text-left transition ${
+                        active
+                          ? "bg-gradient-to-r from-violet-500/20 to-rose-500/12 text-white ring-1 ring-violet-500/35"
+                          : "text-zinc-400 hover:bg-white/[0.045] hover:text-zinc-100"
+                      }`}
+                    >
+                      <ExtIcon
+                        className={`h-4 w-4 shrink-0 ${
+                          active
+                            ? "text-violet-300"
+                            : "text-zinc-500 group-hover:text-zinc-300"
+                        }`}
+                      />
+                      <div className="min-w-0">
+                        <div className="truncate text-xs font-semibold">
+                          {m.ui?.title ?? m.name}
+                        </div>
+                        <div className="truncate text-[10px] text-zinc-500">
+                          {m.ui?.subtitle ?? m.id}
+                        </div>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </nav>
 
         {/* Sidebar Connection Card */}
@@ -373,6 +483,7 @@ export default function App() {
             <OverviewView
               status={status}
               scripts={scripts}
+              manifests={manifests}
               busy={busy}
               luaOutput={luaOutput}
               onRefresh={async () => {
@@ -384,6 +495,34 @@ export default function App() {
                 }
               }}
               onRunScript={handleRunScript}
+              onOpenLua={(p) => handleOpenScript(p, true)}
+              onOpenConfig={handleOpenConfig}
+              onOpenExtension={handleOpenExtension}
+              notify={notify}
+            />
+          )}
+
+          {nav === "configs" && (
+            <ScriptConfigView
+              manifests={manifests}
+              initialScript={configInitialScript}
+              onReloadManifests={async () => {
+                await reloadManifests();
+                notify("脚本配置 Schema 已刷新", "info");
+              }}
+              onOpenLua={(p) => handleOpenScript(p, true)}
+              onOpenExtension={handleOpenExtension}
+              notify={notify}
+            />
+          )}
+
+          {activeExtension && (
+            <ScriptUiView
+              manifest={activeExtension}
+              connected={Boolean(status?.connected)}
+              busy={busy}
+              onRefreshStatus={refreshStatus}
+              onOpenConfig={handleOpenConfig}
               onOpenLua={(p) => handleOpenScript(p, true)}
               notify={notify}
             />
@@ -421,7 +560,8 @@ export default function App() {
               onEval={handleEvalSnippet}
               onReloadList={async () => {
                 setScripts(await api.listScripts());
-                notify("脚本列表已刷新", "info");
+                await reloadManifests();
+                notify("脚本列表与配置 Schema 已刷新", "info");
               }}
             />
           )}

@@ -112,6 +112,34 @@
 ---@class PilotTime
 ---@field now_local fun(): { hour: integer, minute: integer, second: integer, timestampMs: integer }
 
+---@class PilotConfigApi
+---@field load fun(namespace: string, defaults?: table, args_override?: table): table
+---@field from_schema fun(namespace: string, schema: ConfigFieldSchema[], args_override?: table): table
+---@field read fun(namespace: string): table|nil
+---@field save fun(namespace: string, data: table): boolean
+---@field patch fun(namespace: string, partial: table): table
+---@field exists fun(namespace: string): boolean
+---@field delete fun(namespace: string): boolean
+---@field list fun(): string[]
+---@field array fun(tbl?: table): table
+
+---@class ConfigFieldOption
+---@field value string
+---@field label string
+
+---@class ConfigFieldSchema
+---@field key string
+---@field label string
+---@field type "boolean"|"integer"|"number"|"string"|"select"|"multiselect"|"string_list"
+---@field description? string
+---@field section? string
+---@field default any
+---@field min? number
+---@field max? number
+---@field step? number
+---@field placeholder? string
+---@field options? ConfigFieldOption[]
+
 ---@class PilotApi
 ---@field log fun(...: any)
 ---@field warn fun(...: any)
@@ -120,6 +148,7 @@
 ---@field call fun(method: string, params?: table, opts?: { timeout_ms?: integer, confirm_danger?: boolean }): any
 ---@field recover fun(): boolean
 ---@field handoff fun(kind: string, reason: string)
+---@field config PilotConfigApi
 ---@field nav PilotNav
 ---@field wait PilotWait
 ---@field read PilotRead

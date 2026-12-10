@@ -1,7 +1,19 @@
 local pilot = require("pilot")
 local common = require("lib.common")
 
-local STEPS = {
+local ALL_STEPS = {
+  { value = "daily.activity_fee", label = "收取活动费" },
+  { value = "daily.work", label = "外出工作收发" },
+  { value = "daily.gifts", label = "领取礼物箱" },
+  { value = "daily.shop", label = "每日兑换所与免费周礼包" },
+  { value = "daily.contest", label = "竞技场 (Contest)" },
+  { value = "daily.club", label = "社团求助与捐赠" },
+  { value = "daily.support", label = "支援卡升级" },
+  { value = "daily.capsule", label = "硬币扭蛋机" },
+  { value = "daily.missions", label = "领取每日/周任务" },
+}
+
+local DEFAULT_STEPS = {
   "daily.activity_fee",
   "daily.work",
   "daily.gifts",
@@ -12,32 +24,79 @@ local STEPS = {
   "daily.missions",
 }
 
-return {
+local M = {
   id = "daily.run_all",
   name = "全套 0-LLM 日常闭环",
-  run = function(ctx)
-    common.ensure_ready()
-    local steps = {}
-    for _, s in ipairs(STEPS) do table.insert(steps, s) end
-    if ctx.args and ctx.args.runCapsule then
-      table.insert(steps, #steps, "daily.capsule")
-    end
-
-    local summary = {}
-    for _, mod_name in ipairs(steps) do
-      local mod = require(mod_name)
-      pilot.log("=== Running " .. (mod.name or mod_name) .. " ===")
-      local ok, res = pcall(mod.run, ctx)
-      if ok then
-        summary[mod_name] = { ok = true, result = res }
-      else
-        pilot.warn("Step " .. mod_name .. " failed: " .. tostring(res))
-        summary[mod_name] = { ok = false, error = tostring(res) }
-        pcall(pilot.recover)
-      end
-    end
-    pcall(common.goto_screen, "home")
-    pilot.log("=== Daily routine complete ===")
-    return summary
-  end,
+  description = "按顺序编排执行各项日常自动化模块，单个步骤异常会自动恢复并继续",
+  configSchema = {
+    {
+      key = "enabledSteps",
+      label = "启用的日常模块",
+      type = "multiselect",
+      section = "步骤编排",
+      description = "勾选需要在一键日常中自动执行的子模块（按标准 KAA 顺序运行）。",
+      default = DEFAULT_STEPS,
+      options = ALL_STEPS,
+    },
+    {
+      key = "runCapsule",
+      label = "同时抽取硬币扭蛋机",
+      type = "boolean",
+      section = "步骤编排",
+      description = "开启后会自动在任务结算前执行 daily.capsule（兼容旧参数 runCapsule）。",
+      default = false,
+    },
+    {
+      key = "returnHomeAfter",
+      label = "全部完成后返回主页",
+      type = "boolean",
+      section = "收尾行为",
+      default = true,
+    },
+  },
 }
+
+local function list_has(list, target)
+  for _, v in ipairs(list or {}) do
+    if v == target then return true end
+  end
+  return false
+end
+
+M.run = function(ctx)
+  local cfg = pilot.config.from_schema(M.id, M.configSchema, ctx and ctx.args)
+  common.ensure_ready()
+
+  local enabled = cfg.enabledSteps or DEFAULT_STEPS
+  local steps = {}
+  for _, s in ipairs(ALL_STEPS) do
+    local want = list_has(enabled, s.value)
+    if s.value == "daily.capsule" and cfg.runCapsule == true then
+      want = true
+    end
+    if want then
+      table.insert(steps, s.value)
+    end
+  end
+
+  local summary = {}
+  for _, mod_name in ipairs(steps) do
+    local mod = require(mod_name)
+    pilot.log("=== Running " .. (mod.name or mod_name) .. " ===")
+    local ok, res = pcall(mod.run, { args = {}, script = mod_name })
+    if ok then
+      summary[mod_name] = { ok = true, result = res }
+    else
+      pilot.warn("Step " .. mod_name .. " failed: " .. tostring(res))
+      summary[mod_name] = { ok = false, error = tostring(res) }
+      pcall(pilot.recover)
+    end
+  end
+  if cfg.returnHomeAfter ~= false then
+    pcall(common.goto_screen, "home")
+  end
+  pilot.log("=== Daily routine complete ===")
+  return summary
+end
+
+return M

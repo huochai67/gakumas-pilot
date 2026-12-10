@@ -10,7 +10,9 @@ use chrono::{Local, Timelike};
 use pilot_core::{
     BepInExTcpBackend, ControlServer, HandoffMode, LiveExamStepOptions, PilotConfig, PilotEngine,
 };
-use pilot_lua::{LuaRunOutput, LuaRunner, ScriptEntry, ScriptWatcher};
+use pilot_lua::{
+    LuaRunOutput, LuaRunner, ScriptEntry, ScriptManifest, ScriptWatcher, UiActionOutput,
+};
 use pilot_protocol::{
     ControlRequest, ControlResponse, ExamSessionSummary, GameSnapshot, RunStatusDto,
 };
@@ -54,6 +56,113 @@ async fn refresh_state(state: State<'_, AppState>) -> Result<GameSnapshot, Strin
 #[tauri::command]
 async fn list_scripts(state: State<'_, AppState>) -> Result<Vec<ScriptEntry>, String> {
     state.runner.list_scripts().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn list_script_manifests(state: State<'_, AppState>) -> Result<Vec<ScriptManifest>, String> {
+    state.runner.discover_manifests().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_script_config(
+    state: State<'_, AppState>,
+    namespace: String,
+    defaults: Option<Value>,
+) -> Result<Value, String> {
+    state
+        .runner
+        .config_store()
+        .load_merged(&namespace, defaults.as_ref(), None, false)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn save_script_config(
+    state: State<'_, AppState>,
+    namespace: String,
+    value: Value,
+) -> Result<(), String> {
+    state
+        .runner
+        .config_store()
+        .save(&namespace, &value)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn reset_script_config(
+    state: State<'_, AppState>,
+    namespace: String,
+    defaults: Option<Value>,
+) -> Result<Value, String> {
+    let store = state.runner.config_store();
+    if let Some(defs) = defaults {
+        store.save(&namespace, &defs).map_err(|e| e.to_string())?;
+        Ok(defs)
+    } else {
+        store.delete(&namespace).map_err(|e| e.to_string())?;
+        Ok(json!({}))
+    }
+}
+
+#[tauri::command]
+async fn render_script_ui(state: State<'_, AppState>, rel_path: String) -> Result<Value, String> {
+    let st = state.engine.status().await;
+    let snap = serde_json::to_value(st.state).unwrap_or(Value::Null);
+    let busy = st.running_task.is_some();
+    state
+        .runner
+        .render_script_ui(&rel_path, snap, st.connected, busy)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn invoke_script_ui_action(
+    state: State<'_, AppState>,
+    rel_path: String,
+    action: String,
+    payload: Option<Value>,
+    exclusive: Option<bool>,
+    confirm_danger: Option<bool>,
+) -> Result<UiActionOutput, String> {
+    let is_exclusive = exclusive.unwrap_or(false);
+    let _guard = if is_exclusive {
+        Some(
+            state
+                .task_lock
+                .try_lock()
+                .map_err(|_| "another task is already running".to_string())?,
+        )
+    } else {
+        None
+    };
+
+    if is_exclusive {
+        state
+            .engine
+            .set_running_task(Some(format!("ui:{rel_path}:{action}")))
+            .await;
+    }
+
+    let st = state.engine.status().await;
+    let snap = serde_json::to_value(st.state).unwrap_or(Value::Null);
+    let res = state
+        .runner
+        .invoke_script_ui_action(
+            &rel_path,
+            &action,
+            payload.unwrap_or_else(|| json!({})),
+            confirm_danger.unwrap_or(false),
+            snap,
+            st.connected,
+        )
+        .await
+        .map_err(|e| e.to_string());
+
+    if is_exclusive {
+        state.engine.set_running_task(None).await;
+    }
+    res
 }
 
 #[tauri::command]
@@ -638,6 +747,12 @@ fn main() {
             disconnect_bridge,
             refresh_state,
             list_scripts,
+            list_script_manifests,
+            get_script_config,
+            save_script_config,
+            reset_script_config,
+            render_script_ui,
+            invoke_script_ui_action,
             read_script,
             save_script,
             run_script,

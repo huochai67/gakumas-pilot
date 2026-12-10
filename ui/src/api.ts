@@ -51,6 +51,7 @@ export interface PilotConfig {
   bridge_addr: string;
   control_addr: string;
   scripts_dir: string;
+  config_dir?: string;
   data_dir: string;
   runs_dir: string;
   master_pack_path: string;
@@ -131,12 +132,110 @@ export interface ScreenshotDto {
   dataUrl: string;
 }
 
+export interface ConfigFieldOption {
+  value: string;
+  label: string;
+}
+
+export interface ConfigFieldSchema {
+  key: string;
+  label: string;
+  type: "boolean" | "integer" | "number" | "string" | "select" | "multiselect" | "string_list" | string;
+  description?: string | null;
+  section?: string | null;
+  default: unknown;
+  min?: number | null;
+  max?: number | null;
+  step?: number | null;
+  placeholder?: string | null;
+  options: ConfigFieldOption[];
+}
+
+export interface ScriptUiDescriptor {
+  title: string;
+  subtitle?: string | null;
+  icon?: string | null;
+  placement?: string | null;
+}
+
+export interface ScriptManifest {
+  id: string;
+  name: string;
+  description?: string | null;
+  relPath: string;
+  category: string;
+  configNamespace: string;
+  configSchema: ConfigFieldSchema[];
+  configDefaults: Record<string, unknown>;
+  ui?: ScriptUiDescriptor | null;
+}
+
+export interface SduiNode {
+  type: string;
+  title?: string;
+  subtitle?: string;
+  text?: string;
+  label?: string;
+  value?: unknown;
+  sub?: string;
+  tone?: "neutral" | "emerald" | "rose" | "amber" | "sky" | "violet" | string;
+  columns?: number;
+  gap?: number;
+  action?: string;
+  payload?: Record<string, unknown>;
+  needsGame?: boolean;
+  exclusive?: boolean;
+  disabled?: boolean;
+  placeholder?: string;
+  checked?: boolean;
+  options?: ConfigFieldOption[];
+  badges?: { text: string; tone?: string }[];
+  rows?: SduiNode[];
+  items?: SduiNode[];
+  columnsSpec?: { key: string; label: string }[];
+  children?: SduiNode[];
+  badge?: string;
+  actionLabel?: string;
+}
+
+export interface UiActionOutput {
+  script: string;
+  action: string;
+  logs: string[];
+  result: unknown;
+  message?: string | null;
+  tone?: string | null;
+  uiTree?: SduiNode | null;
+}
+
 export const api = {
   getStatus: () => invoke<RunStatusDto>("get_status"),
   connectBridge: () => invoke<unknown>("connect_bridge"),
   disconnectBridge: () => invoke<void>("disconnect_bridge"),
   refreshState: () => invoke<GameSnapshot>("refresh_state"),
   listScripts: () => invoke<ScriptEntry[]>("list_scripts"),
+  listScriptManifests: () => invoke<ScriptManifest[]>("list_script_manifests"),
+  getScriptConfig: (namespace: string, defaults?: Record<string, unknown>) =>
+    invoke<Record<string, unknown>>("get_script_config", { namespace, defaults }),
+  saveScriptConfig: (namespace: string, value: Record<string, unknown>) =>
+    invoke<void>("save_script_config", { namespace, value }),
+  resetScriptConfig: (namespace: string, defaults?: Record<string, unknown>) =>
+    invoke<Record<string, unknown>>("reset_script_config", { namespace, defaults }),
+  renderScriptUi: (relPath: string) => invoke<SduiNode>("render_script_ui", { relPath }),
+  invokeScriptUiAction: (
+    relPath: string,
+    action: string,
+    payload?: Record<string, unknown>,
+    exclusive?: boolean,
+    confirmDanger?: boolean,
+  ) =>
+    invoke<UiActionOutput>("invoke_script_ui_action", {
+      relPath,
+      action,
+      payload,
+      exclusive,
+      confirmDanger,
+    }),
   readScript: (relPath: string) => invoke<string>("read_script", { relPath }),
   saveScript: (relPath: string, content: string) =>
     invoke<void>("save_script", { relPath, content }),
