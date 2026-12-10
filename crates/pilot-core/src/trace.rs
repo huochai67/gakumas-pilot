@@ -46,14 +46,12 @@ struct TraceInner {
 impl TraceRecorder {
     pub fn new(runs_dir: impl Into<PathBuf>) -> PilotResult<Self> {
         let runs_dir = runs_dir.into();
-        fs::create_dir_all(&runs_dir)?;
         let run_id = format!(
             "{}_{}",
             Utc::now().format("%Y%m%d_%H%M%S"),
             &Uuid::new_v4().to_string()[..8]
         );
         let run_dir = runs_dir.join(&run_id);
-        fs::create_dir_all(&run_dir)?;
         Ok(Self {
             runs_dir,
             inner: Mutex::new(TraceInner {
@@ -81,7 +79,6 @@ impl TraceRecorder {
             &Uuid::new_v4().to_string()[..6]
         );
         let run_dir = self.runs_dir.join(&run_id);
-        fs::create_dir_all(&run_dir)?;
         let mut g = self.inner.lock().unwrap();
         g.run_id = run_id.clone();
         g.seq = 0;
@@ -116,6 +113,7 @@ impl TraceRecorder {
             error_code,
             summary,
         };
+        fs::create_dir_all(&g.run_dir)?;
         let path = g.run_dir.join("steps.jsonl");
         let mut f = OpenOptions::new().create(true).append(true).open(path)?;
         writeln!(f, "{}", serde_json::to_string(&rec)?)?;
@@ -131,6 +129,7 @@ impl TraceRecorder {
         screenshot_path: Option<&str>,
     ) -> PilotResult<PathBuf> {
         let g = self.inner.lock().unwrap();
+        fs::create_dir_all(&g.run_dir)?;
         let file = g
             .run_dir
             .join(format!("incident_{}.json", Utc::now().timestamp_millis()));
@@ -198,5 +197,39 @@ impl TraceRecorder {
         });
         fs::write(&dst, serde_json::to_vec_pretty(&bundle)?)?;
         Ok(dst)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lazy_run_dir_is_not_created_until_first_event() {
+        let tmp = std::env::temp_dir().join(format!("pilot_trace_lazy_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+
+        let rec = TraceRecorder::new(&tmp).unwrap();
+        let id1 = rec.current_run_id();
+        assert!(!tmp.join(&id1).exists(), "new() must not eagerly create run dir");
+
+        let id2 = rec.start_new_run("daily").unwrap();
+        assert!(!tmp.join(&id2).exists(), "start_new_run() must not eagerly create run dir");
+
+        rec.record_step(
+            "test",
+            "state",
+            json!({}),
+            true,
+            1,
+            &GameSnapshot::default(),
+            None,
+            "ok".into(),
+        )
+        .unwrap();
+        assert!(tmp.join(&id2).join("steps.jsonl").exists());
+        assert!(!tmp.join(&id1).exists());
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
