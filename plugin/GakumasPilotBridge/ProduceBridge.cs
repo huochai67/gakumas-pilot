@@ -3368,6 +3368,39 @@ namespace GakumasPilotBridge
             }
         }
 
+        private static unsafe void AddUnboxedBoolIntTuple(
+            Il2CppSystem.Collections.Generic.List<Il2CppSystem.ValueTuple<bool, int>> list,
+            bool item1,
+            int item2)
+        {
+            // Il2CppInterop's generated List<T>.Add(T) checks typeof(T).IsValueType (false for
+            // Il2CppSystem.ValueTuple<bool, int> because it is a managed wrapper class!) and passes
+            // the boxed Il2CppObject* header instead of il2cpp_object_unbox(ptr), corrupting every
+            // entry into (klass_ptr_low_byte, klass_ptr_high_dword), which discards all held drinks
+            // and sends an invalid selectIndex -> server Error 1001.
+            var vt = new Il2CppSystem.ValueTuple<bool, int>(item1, item2);
+            var addField = typeof(Il2CppSystem.Collections.Generic.List<Il2CppSystem.ValueTuple<bool, int>>)
+                .GetField("NativeMethodInfoPtr_Add_Public_Virtual_Final_New_Void_T_0",
+                    BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
+            if (addField == null)
+                throw new InvalidOperationException("List<ValueTuple<bool,int>>.NativeMethodInfoPtr_Add not found");
+            IntPtr addMethod = (IntPtr)addField.GetValue(null);
+            if (addMethod == IntPtr.Zero)
+                throw new InvalidOperationException("List<ValueTuple<bool,int>>.NativeMethodInfoPtr_Add is zero");
+            IntPtr unboxed = Il2CppInterop.Runtime.IL2CPP.il2cpp_object_unbox(
+                Il2CppInterop.Runtime.IL2CPP.Il2CppObjectBaseToPtrNotNull(vt));
+            void** args = stackalloc void*[1];
+            args[0] = (void*)unboxed;
+            IntPtr exc = IntPtr.Zero;
+            Il2CppInterop.Runtime.IL2CPP.il2cpp_runtime_invoke(
+                addMethod,
+                Il2CppInterop.Runtime.IL2CPP.Il2CppObjectBaseToPtrNotNull(list),
+                args,
+                ref exc);
+            GC.KeepAlive(vt);
+            Il2CppInterop.Runtime.Il2CppException.RaiseExceptionIfNecessary(exc);
+        }
+
         internal static string ProduceDrinkMaxDiscard(List<int> discardIndices0, int fallbackDiscardIndex0, List<int> keepIndices0 = null)
         {
             try
@@ -3440,6 +3473,7 @@ namespace GakumasPilotBridge
 
                 var keptSummary = new List<string>();
                 var discardedSummary = new List<string>();
+                var expectedTuples = new List<(bool isGet, int idx)>();
                 for (int i = 0; i < models.Count; i++)
                 {
                     var m = models[i];
@@ -3451,13 +3485,25 @@ namespace GakumasPilotBridge
                     try { rar = m.Drink != null ? m.Drink.Rarity.ToString() : ""; } catch { }
                     if (keep)
                     {
-                        selectedList.Add(new Il2CppSystem.ValueTuple<bool, int>(m.IsGetDrink, m.DrinkIndex));
+                        bool isGet = m.IsGetDrink;
+                        int drinkIdx = m.DrinkIndex;
+                        AddUnboxedBoolIntTuple(selectedList, isGet, drinkIdx);
+                        expectedTuples.Add((isGet, drinkIdx));
                         keptSummary.Add($"{i}:{nm}({rar})");
                     }
                     else
                     {
                         discardedSummary.Add($"{i}:{nm}({rar})");
                     }
+                }
+
+                if (selectedList.Count != expectedTuples.Count)
+                    return $"drink max selection count mismatch after add: got {selectedList.Count}, expected {expectedTuples.Count}";
+                for (int k = 0; k < expectedTuples.Count; k++)
+                {
+                    var actual = selectedList[k];
+                    if (actual == null || actual.Item1 != expectedTuples[k].isGet || actual.Item2 != expectedTuples[k].idx)
+                        return $"drink max tuple readback mismatch at {k}: got ({actual?.Item1},{actual?.Item2}), expected ({expectedTuples[k].isGet},{expectedTuples[k].idx})";
                 }
 
                 try { list.UpdateCells(); } catch { }
