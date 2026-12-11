@@ -1052,11 +1052,22 @@ local function build_dp_visual_card(cfg, ps, opts, sched)
             and ("实况规划 · 全程0休 (H=" .. tostring(dp_res.horizon or 1) .. ")")
             or string.format("实况规划 · 计划休%d次 (H=%d)", ref_n, tonumber(dp_res.horizon or 1))
         badge_tone = (ref_n == 0) and "emerald" or "amber"
+        local tgtStr = ""
+        if dp_res.statTargets and dp_res.statTargets.next and dp_res.projectedStats then
+            local nt = dp_res.statTargets.next
+            local pj = dp_res.projectedStats
+            tgtStr = string.format(
+                " · 预计三围 %d/%d/%d (考试标 %d/%d/%d)",
+                pj.vocal or 0, pj.dance or 0, pj.visual or 0,
+                nt.vocal or 0, nt.dance or 0, nt.visual or 0
+            )
+        end
         subtitle = string.format(
-            "当前 HP %d/%d · 考前自动回体 +%d · 优先全程不休息 · %s",
+            "当前 HP %d/%d · 考前自动回体 +%d%s · %s",
             tonumber(dp_res.currentStamina) or tonumber(ps.stamina) or 0,
             tonumber(dp_res.maxStamina) or tonumber(ps.maxStamina) or 30,
             tonumber(dp_res.preExamAutoRecovery) or 0,
+            tgtStr,
             tostring(dp_res.reason or "")
         )
     else

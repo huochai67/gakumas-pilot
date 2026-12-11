@@ -549,6 +549,7 @@ namespace GakumasPilotBridge
                 }
 
                 int remainingSteps = totalSteps > 0 && pendingStep > 0 ? Math.Max(0, totalSteps - pendingStep + 1) : 0;
+                var (nextExamTarget, finalExamTarget, auditionTargets) = ReadExamTargets(p, produceId, pendingStep, rawList);
 
                 return new
                 {
@@ -565,6 +566,9 @@ namespace GakumasPilotBridge
                     refreshRecoveryPermil,
                     beforeAuditionRefreshRecoveryPermil,
                     remainingSteps,
+                    nextExamTarget,
+                    finalExamTarget,
+                    auditionTargets,
                     days,
                     error = ""
                 };
@@ -573,6 +577,145 @@ namespace GakumasPilotBridge
             {
                 return new { inProgress = false, days, error = "produce_schedule failed: " + e.Message };
             }
+        }
+
+        private static (object nextExamTarget, object finalExamTarget, Dictionary<string, object> auditionTargets) ReadExamTargets(
+            Campus.Common.Proto.Client.Transaction.UserProduceProgress p,
+            string produceId,
+            int pendingStep,
+            List<Campus.Common.Proto.Client.Transaction.UserProduceProgressSchedule> rawList)
+        {
+            var byStepType = new Dictionary<string, object>();
+            object nextTarget = null;
+            object finalTarget = null;
+            try
+            {
+                if (p == null || string.IsNullOrEmpty(produceId))
+                    return (null, null, byStepType);
+
+                string idolCardId = "";
+                string characterId = "";
+                try { idolCardId = p.IdolCardId ?? ""; } catch { }
+                if (!string.IsNullOrEmpty(idolCardId))
+                {
+                    try
+                    {
+                        var ic = Campus.Common.Master.MasterManager.IdolCardMaster?.FindByKey(idolCardId);
+                        if (ic != null) characterId = ic.CharacterId ?? "";
+                    }
+                    catch { }
+                }
+
+                var adm = Campus.Common.Master.MasterManager.ProduceStepAuditionDifficultyMaster;
+                if (adm == null) return (null, null, byStepType);
+
+                Il2CppSystem.Collections.Generic.List<Campus.Common.Proto.Client.Master.ProduceStepAuditionDifficulty> rows = null;
+                if (!string.IsNullOrEmpty(idolCardId))
+                {
+                    try { rows = adm.FindByKey("p_step_audition_difficulty-" + idolCardId, produceId, null); } catch { }
+                }
+                if ((rows == null || rows.Count == 0) && !string.IsNullOrEmpty(characterId))
+                {
+                    try { rows = adm.FindByKey("p_step_audition_difficulty-" + characterId, produceId, null); } catch { }
+                }
+                if (rows == null || rows.Count == 0)
+                    return (null, null, byStepType);
+
+                // Pick the highest-Number row per StepType (FirstStar/HIF have Number=1; N.I.A targets Hard/VeryHard).
+                var bestRows = new Dictionary<string, Campus.Common.Proto.Client.Master.ProduceStepAuditionDifficulty>();
+                for (int i = 0; i < rows.Count; i++)
+                {
+                    var r = rows[i];
+                    if (r == null) continue;
+                    string st = r.StepType.ToString();
+                    if (!bestRows.TryGetValue(st, out var cur) || r.Number > cur.Number)
+                        bestRows[st] = r;
+                }
+
+                Dictionary<string, Campus.Common.Proto.Client.Master.ProduceExamBattleConfig> cfgById = null;
+                foreach (var kv in bestRows)
+                {
+                    var r = kv.Value;
+                    int vocal = 0, dance = 0, visual = 0, turn = 0;
+                    Campus.Common.Proto.Client.Master.ProduceExamBattleConfig bc = null;
+                    try { bc = r.ProduceExamBattleConfig; } catch { }
+                    if (bc == null)
+                    {
+                        string cid = "";
+                        try { cid = r.ProduceExamBattleConfigId ?? ""; } catch { }
+                        if (!string.IsNullOrEmpty(cid))
+                        {
+                            if (cfgById == null)
+                            {
+                                cfgById = new Dictionary<string, Campus.Common.Proto.Client.Master.ProduceExamBattleConfig>();
+                                try
+                                {
+                                    var allBc = Campus.Common.Master.MasterManager.ProduceExamBattleConfigMaster?
+                                        .GetAllWithSortByKey(Campus.Common.Master.ProduceExamBattleConfigSortType.Id_Asc);
+                                    if (allBc != null)
+                                    {
+                                        for (int j = 0; j < allBc.Count; j++)
+                                        {
+                                            var x = allBc[j];
+                                            if (x != null && !string.IsNullOrEmpty(x.Id)) cfgById[x.Id] = x;
+                                        }
+                                    }
+                                }
+                                catch { }
+                            }
+                            cfgById.TryGetValue(cid, out bc);
+                        }
+                    }
+                    if (bc != null)
+                    {
+                        try { vocal = bc.Vocal; } catch { }
+                        try { dance = bc.Dance; } catch { }
+                        try { visual = bc.Visual; } catch { }
+                        try { turn = bc.Turn; } catch { }
+                    }
+
+                    byStepType[kv.Key] = new
+                    {
+                        stepType = kv.Key,
+                        number = r.Number,
+                        auditionType = r.AuditionType.ToString(),
+                        parameterBaseLine = r.ParameterBaseLine,
+                        baseScore = r.BaseScore,
+                        forceEndScore = r.ForceEndScore,
+                        voteCountBaseLine = r.VoteCountBaseLine,
+                        rankThreshold = r.RankThreshold,
+                        vocal,
+                        dance,
+                        visual,
+                        turn
+                    };
+                }
+
+                byStepType.TryGetValue("AuditionFinal", out finalTarget);
+
+                if (rawList != null)
+                {
+                    foreach (var s in rawList)
+                    {
+                        if (s == null || s.StepNumber < pendingStep) continue;
+                        var stList = s.StepTypes;
+                        if (stList == null) continue;
+                        for (int k = 0; k < stList.Count; k++)
+                        {
+                            string stName = stList[k].ToString();
+                            if (byStepType.TryGetValue(stName, out var found))
+                            {
+                                nextTarget = found;
+                                break;
+                            }
+                        }
+                        if (nextTarget != null) break;
+                    }
+                }
+                if (nextTarget == null) nextTarget = finalTarget;
+            }
+            catch { }
+            return (nextTarget, finalTarget, byStepType);
         }
 
         private static Campus.InGame.Schedule.ScheduleScreenView FindReadyScheduleView()

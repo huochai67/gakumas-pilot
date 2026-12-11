@@ -205,37 +205,173 @@ local function parse_future_day(d)
     }
 end
 
-local function imm_value(action, ps, cfg, t, examTomorrow, S_max, s, rec)
+local function resolve_exam_targets(ps, schedule)
+    local nextT = schedule and schedule.nextExamTarget or nil
+    local finalT = schedule and schedule.finalExamTarget or nil
+
+    local function normalize_target(t)
+        if type(t) ~= "table" then return nil end
+        local vo = tonumber(t.vocal) or 0
+        local da = tonumber(t.dance) or 0
+        local vi = tonumber(t.visual) or 0
+        if vo <= 0 and da <= 0 and vi <= 0 then return nil end
+        return {
+            vocal = vo,
+            dance = da,
+            visual = vi,
+            stepType = t.stepType,
+            baseScore = tonumber(t.baseScore) or 0,
+            parameterBaseLine = tonumber(t.parameterBaseLine) or 0,
+        }
+    end
+
+    nextT = normalize_target(nextT)
+    finalT = normalize_target(finalT)
+
+    local voG = math.max(0, tonumber(ps.vocalGrowthRatePermil) or 0)
+    local daG = math.max(0, tonumber(ps.danceGrowthRatePermil) or 0)
+    local viG = math.max(0, tonumber(ps.visualGrowthRatePermil) or 0)
+    local voLim = tonumber(ps.vocalLimit) or 0
+    local daLim = tonumber(ps.danceLimit) or 0
+    local viLim = tonumber(ps.visualLimit) or 0
+
+    local function compute_weights(t)
+        if t then
+            local sum = t.vocal + t.dance + t.visual
+            if sum > 0 then
+                return {
+                    Vocal = t.vocal / sum,
+                    Dance = t.dance / sum,
+                    Visual = t.visual / sum,
+                }
+            end
+        end
+        local wVo = 1.0 + voG / 1000.0
+        local wDa = 1.0 + daG / 1000.0
+        local wVi = 1.0 + viG / 1000.0
+        local sum = wVo + wDa + wVi
+        return {
+            Vocal = wVo / sum,
+            Dance = wDa / sum,
+            Visual = wVi / sum,
+        }
+    end
+
+    return {
+        next = nextT,
+        final = finalT,
+        nextW = compute_weights(nextT or finalT),
+        finalW = compute_weights(finalT or nextT),
+        limits = {
+            Vocal = voLim,
+            Dance = daLim,
+            Visual = viLim,
+        },
+        growth = {
+            Vocal = voG,
+            Dance = daG,
+            Visual = viG,
+        },
+    }
+end
+
+local function estimate_lesson_gain(action, statCtx)
+    local st = action.stepType or ""
+    local param = infer_param(st, action.parameterType)
+    if param == "" then return "", 0 end
+    local isSp = st:find("Sp") ~= nil
+    local isLegend = st:find("Legend") ~= nil
+    local isHard = st:find("Hard") ~= nil
+    local isSelf = st:find("SelfLesson") ~= nil
+    local isStar = st:find("Star") ~= nil
+
+    local base
+    if isLegend then
+        base = isSp and 145 or 85
+    elseif isHard or isSelf then
+        base = isSp and 140 or 105
+    else
+        base = isSp and 110 or 65
+    end
+    if isStar then base = base + 12 end
+
+    local gr = (statCtx.growth and statCtx.growth[param]) or 0
+    return param, round(base * (1.0 + gr / 1000.0))
+end
+
+local function apply_stat_gain(vo, da, vi, param, gain, limits)
+    if gain <= 0 or param == "" then
+        return vo, da, vi, 0
+    end
+    if param == "Vocal" then
+        local lim = limits.Vocal or 0
+        local nxt = (lim > 0) and math.min(lim, vo + gain) or (vo + gain)
+        return nxt, da, vi, nxt - vo
+    elseif param == "Dance" then
+        local lim = limits.Dance or 0
+        local nxt = (lim > 0) and math.min(lim, da + gain) or (da + gain)
+        return vo, nxt, vi, nxt - da
+    elseif param == "Visual" then
+        local lim = limits.Visual or 0
+        local nxt = (lim > 0) and math.min(lim, vi + gain) or (vi + gain)
+        return vo, da, nxt, nxt - vi
+    end
+    return vo, da, vi, 0
+end
+
+--- Telescoping utility over `(vo, da, vi)` combining:
+--- 1. Direct evaluation-score value (Vo+Da+Vi up to stat limit),
+--- 2. Next-exam target deficit closure weighted by exact Master audition ratios,
+--- 3. Final-exam target deficit closure weighted by final audition ratios,
+--- 4. Fallback growth-weighted balance when Master targets are absent.
+local function stat_utility(vo, da, vi, statCtx, cfg)
+    local u = (vo + da + vi) * 0.42
+    local nextT = statCtx.next
+    local finalT = statCtx.final
+    local nextW = statCtx.nextW
+    local finalW = statCtx.finalW
+
+    if nextT then
+        local dVo = math.max(0, nextT.vocal - vo)
+        local dDa = math.max(0, nextT.dance - da)
+        local dVi = math.max(0, nextT.visual - vi)
+        u = u - dVo * (0.45 + 0.65 * nextW.Vocal)
+              - dDa * (0.45 + 0.65 * nextW.Dance)
+              - dVi * (0.45 + 0.65 * nextW.Visual)
+    end
+    if finalT then
+        local dVo = math.max(0, finalT.vocal - vo)
+        local dDa = math.max(0, finalT.dance - da)
+        local dVi = math.max(0, finalT.visual - vi)
+        u = u - dVo * (0.18 + 0.34 * finalW.Vocal)
+              - dDa * (0.18 + 0.34 * finalW.Dance)
+              - dVi * (0.18 + 0.34 * finalW.Visual)
+    end
+    if not nextT and not finalT then
+        local wSum = nextW.Vocal * vo + nextW.Dance * da + nextW.Visual * vi
+        u = u + wSum * 0.25
+        local deficitW = tonumber(cfg.statDeficitWeight) or 0.06
+        local spread = math.max(vo, da, vi) - math.min(vo, da, vi)
+        u = u - spread * deficitW * 0.35
+    end
+    return u
+end
+
+local function imm_value(action, ps, cfg, t, examTomorrow, S_max, s, rec, vo, da, vi, statCtx)
     local kind = action.kind
     local st = action.stepType or ""
     local pp = ps.producePoint or 0
 
     if kind == "lesson" then
-        local param = infer_param(st, action.parameterType)
-        local curVal, growth, limit = stat_of(ps, param)
-        local maxStat = math.max(ps.vocal or 0, ps.dance or 0, ps.visual or 0, 1)
-        local isSp = st:find("Sp") ~= nil
-        local isStar = st:find("Star") ~= nil
-        local isHard = st:find("Hard") ~= nil
-        local isSelf = st:find("SelfLesson") ~= nil
-
-        local val = 50
-        if isSp then val = val + (cfg.spLessonBonus or 45) end
-        if isStar then val = val + 10 end
-        if isHard or isSelf then val = val + 18 end
-        val = val + growth * (cfg.growthRateWeight or 0.04)
-        val = val + (maxStat - curVal) * (cfg.statDeficitWeight or 0.06)
-
-        -- Stat cap discounting so DP avoids wasting lessons on capped/near-capped stats
-        if limit and limit > 0 then
-            if curVal >= limit then
-                val = val * 0.15
-            elseif (limit - curVal) < 80 then
-                local factor = 0.15 + 0.85 * ((limit - curVal) / 80)
-                val = val * factor
-            end
+        local param, rawGain = estimate_lesson_gain(action, statCtx)
+        local nvo, nda, nvi, effGain = apply_stat_gain(vo, da, vi, param, rawGain, statCtx.limits)
+        if effGain <= 0 then
+            return 8.0, vo, da, vi
         end
-        return val
+        local deltaU = stat_utility(nvo, nda, nvi, statCtx, cfg) - stat_utility(vo, da, vi, statCtx, cfg)
+        local isSp = st:find("Sp") ~= nil
+        local spBonus = isSp and ((cfg.spLessonBonus or 45) * 0.35 * (effGain / math.max(1, rawGain))) or 0
+        return deltaU + spBonus, nvo, nda, nvi
     elseif kind == "shop" then
         local shopMinPP = cfg.shopMinPP or 150
         local val
@@ -247,44 +383,53 @@ local function imm_value(action, ps, cfg, t, examTomorrow, S_max, s, rec)
         if t > 0 then
             val = val * 0.85
         end
-        return val
+        return val, vo, da, vi
     elseif kind == "customize" then
         local custMinPP = cfg.customizeMinPP or 100
         local val = (pp >= custMinPP) and 68 or 15
         if t > 0 and pp < custMinPP * 2 then
             val = val * 0.85
         end
-        return val
+        return val, vo, da, vi
     elseif kind == "outing" then
-        return 46
+        return 46, vo, da, vi
     elseif kind == "business" then
-        return 54
+        return 54, vo, da, vi
     elseif kind == "present" then
-        return 48
+        return 48, vo, da, vi
     elseif kind == "event" then
-        return 56
+        return 56, vo, da, vi
     elseif kind == "interval" then
-        return 58
+        return 58, vo, da, vi
     elseif kind == "refresh" then
         local basePen = -math.abs(cfg.refreshPenalty or 12)
         if rec > 0 and (S_max - s) < (rec * 0.5) then
-            return basePen - 2.0
+            return basePen - 2.0, vo, da, vi
         end
-        return basePen
+        return basePen, vo, da, vi
     elseif kind == "exam" then
-        return 0
+        return 0, vo, da, vi
     else
-        return 30
+        return 30, vo, da, vi
     end
 end
 
-local function describe_action(action, ps)
+local function describe_action(action, ps, statCtx)
     local kind = action.kind
     local st = action.stepType or ""
     if kind == "lesson" then
         local param = infer_param(st, action.parameterType)
         local curVal, growth = stat_of(ps, param)
         local isSp = st:find("Sp") ~= nil
+        local tgt = nil
+        if statCtx and statCtx.next then
+            if param == "Vocal" then tgt = statCtx.next.vocal
+            elseif param == "Dance" then tgt = statCtx.next.dance
+            elseif param == "Visual" then tgt = statCtx.next.visual end
+        end
+        if tgt and tgt > 0 then
+            return string.format("%s(%s=%d/%d gr=%d sp=%s)", st, param, curVal, tgt, growth, tostring(isSp))
+        end
         return string.format("%s(%s=%d gr=%d sp=%s)", st, param, curVal, growth, tostring(isSp))
     elseif kind == "shop" then
         return string.format("shop(pp=%d)", ps.producePoint or 0)
@@ -601,162 +746,265 @@ function M.plan_dp(ps, opts, schedule, cfg)
         end
     end
 
-    -- 6. Backward induction for t = H-1 down to 0, r = 0..R_dim, s = 0..S_max.
-    local V = {}
-    local policy = {}
-    V[H] = {}
-    for r = 0, R_dim do
-        V[H][r] = {}
-        for s = 0, S_max do
-            V[H][r][s] = V_terminal(s)
-        end
-    end
+    -- 6. Joint Stamina + Refresh + Multi-Attribute Forward DP.
+    -- Evaluate every legal day-0 candidate independently by running forward DP over t = 1..H-1,
+    -- tracking exact evolving (vo, da, vi) along every surviving (r, s) path so mid-horizon
+    -- target completion and stat caps automatically pivot subsequent days to the next attribute.
+    local statCtx = resolve_exam_targets(ps, schedule)
+    local initVo = math.floor(ps.vocal or 0)
+    local initDa = math.floor(ps.dance or 0)
+    local initVi = math.floor(ps.visual or 0)
 
-    for t = H - 1, 0, -1 do
+    local pp = ps.producePoint or 0
+    local dayParams = {}
+    for t = 0, H - 1 do
         local day = days[t]
         local rec_mult = (t < disableTurn) and 0 or base_rec_mult
         local examTomorrow = (t + 1 < H and days[t + 1].isExam == true)
             or (t == H - 1 and not endsWithExam and is_exam_next_day(schedule, day.stepNumber))
-
         local refreshRec
         if day.refreshStamina and day.refreshStamina > 0 then
             refreshRec = round(day.refreshStamina * rec_mult)
         else
             refreshRec = round(S_max * (refreshPermil / 1000) * rec_mult)
         end
-        local pp = ps.producePoint or 0
         local outingPermil = (pp >= 50) and (cfg.outingRecoveryPermil or 400) or (cfg.outingFreeRecoveryPermil or 250)
         local outingGain = round(S_max * (outingPermil / 1000) * rec_mult)
         if (cfg.outingStaminaGain or 0) > 0 then
             outingGain = round(cfg.outingStaminaGain * rec_mult)
         end
-        local presentGain = round((cfg.presentStaminaGain or 0) * rec_mult)
-        local lessonNormalCost = round((cfg.lessonStaminaCost or 6) * cost_mult)
-        local lessonSpCost = round((cfg.spLessonStaminaCost or 8) * cost_mult)
-        local lessonSelfNormalCost = round((cfg.selfLessonStaminaCost or 6) * cost_mult)
-        local lessonSelfSpCost = round((cfg.spSelfLessonStaminaCost or 8) * cost_mult)
         local schoolMult = math.max(0.2, (1000 + (ps.eventSchoolStaminaPermil or 0)) / 1000)
-        local eventSchoolCost = round((cfg.eventSchoolStaminaCost or 5) * cost_mult * schoolMult)
+        dayParams[t] = {
+            examTomorrow = examTomorrow,
+            refreshRec = refreshRec,
+            outingGain = outingGain,
+            presentGain = round((cfg.presentStaminaGain or 0) * rec_mult),
+            lessonNormalCost = round((cfg.lessonStaminaCost or 6) * cost_mult),
+            lessonSpCost = round((cfg.spLessonStaminaCost or 8) * cost_mult),
+            lessonSelfNormalCost = round((cfg.selfLessonStaminaCost or 6) * cost_mult),
+            lessonSelfSpCost = round((cfg.spSelfLessonStaminaCost or 8) * cost_mult),
+            eventSchoolCost = round((cfg.eventSchoolStaminaCost or 5) * cost_mult * schoolMult),
+            examRec = (t < disableTurn) and 0 or preExamAutoRec,
+        }
+    end
 
-        V[t] = {}
-        policy[t] = {}
-        local actions = day.actions or {}
-        local day0Candidates = (t == 0) and {} or nil
+    local function step_transition(a, t, r, s, vo, da, vi)
+        local dp = dayParams[t]
+        local kind = a.kind
+        local next_s = s
+        local next_r = r
+        local pen = 0
 
-        for r = 0, R_dim do
-            V[t][r] = {}
-            policy[t][r] = {}
-            for s = 0, S_max do
-                local bestQ = nil
-                local bestChoice = nil
+        if kind == "interval" then
+            next_s = s
+            next_r = r
+        elseif kind == "refresh" then
+            if s >= S_max or (trackR and r >= R_max) then
+                return false
+            end
+            next_s = math.min(S_max, s + dp.refreshRec)
+            next_r = trackR and (r + 1) or 0
+        elseif kind == "lesson" then
+            local st = a.stepType or ""
+            local cost
+            if st:find("SelfLesson") or st:find("Hard") then
+                cost = st:find("Sp") and dp.lessonSelfSpCost or dp.lessonSelfNormalCost
+            elseif st:find("Sp") then
+                cost = dp.lessonSpCost
+            else
+                cost = dp.lessonNormalCost
+            end
+            if s < cost then
+                pen = pen - 90
+                next_s = 0
+            else
+                next_s = s - cost
+            end
+            if s < avoidBelow then
+                pen = pen - 15 * (avoidBelow - s)
+            end
+        elseif kind == "event" then
+            if s >= dp.eventSchoolCost and s >= avoidBelow then
+                next_s = s - dp.eventSchoolCost
+            else
+                next_s = s
+                pen = pen - 22
+            end
+        elseif kind == "outing" then
+            next_s = math.min(S_max, s + dp.outingGain)
+        elseif kind == "present" then
+            next_s = math.min(S_max, s + dp.presentGain)
+        elseif kind == "exam" then
+            next_s = math.min(S_max, s + dp.examRec)
+        else
+            next_s = s
+        end
 
-                for i = 1, #actions do
-                    local a = actions[i]
-                    local kind = a.kind
-                    local legal = true
-                    local next_s = s
-                    local next_r = r
-                    local pen = 0
+        local imm, nvo, nda, nvi = imm_value(a, ps, cfg, t, dp.examTomorrow, S_max, s, dp.refreshRec, vo, da, vi, statCtx)
+        return true, next_r, next_s, imm, pen, nvo, nda, nvi
+    end
 
-                    if kind == "interval" then
-                        next_s = s
-                        next_r = r
-                    elseif kind == "refresh" then
-                        if s >= S_max or (trackR and r >= R_max) then
-                            legal = false
-                        else
-                            next_s = math.min(S_max, s + refreshRec)
-                            next_r = trackR and (r + 1) or 0
+    local function solve_from_day0(a0, actionIdx)
+        local ok0, r1, s1, imm0, pen0, vo1, da1, vi1 = step_transition(a0, 0, 0, cur_s, initVo, initDa, initVi)
+        if not ok0 then return nil end
+
+        local layers = {}
+        layers[1] = {}
+        layers[1][r1] = {}
+        layers[1][r1][s1] = {
+            val = imm0 + pen0,
+            vo = vo1, da = da1, vi = vi1,
+            step = {
+                stepNumber = days[0].stepNumber,
+                stepType = a0.stepType,
+                kind = a0.kind,
+                startStamina = cur_s,
+                endStamina = s1,
+                imm = imm0,
+                vocal = vo1,
+                dance = da1,
+                visual = vi1,
+            },
+            prev = nil,
+        }
+
+        for t = 1, H - 1 do
+            local curLayer = layers[t]
+            local nxtLayer = {}
+            layers[t + 1] = nxtLayer
+            local actions = days[t].actions or {}
+
+            for r = 0, R_dim do
+                local rMap = curLayer and curLayer[r]
+                if rMap then
+                    for s, node in pairs(rMap) do
+                        local expanded = false
+                        for i = 1, #actions do
+                            local a = actions[i]
+                            local ok, nr, ns, imm, pen, nvo, nda, nvi = step_transition(a, t, r, s, node.vo, node.da, node.vi)
+                            if ok then
+                                expanded = true
+                                local nval = node.val + imm + pen
+                                local nrMap = nxtLayer[nr]
+                                if not nrMap then
+                                    nrMap = {}
+                                    nxtLayer[nr] = nrMap
+                                end
+                                local prevBest = nrMap[ns]
+                                if not prevBest or nval > prevBest.val then
+                                    nrMap[ns] = {
+                                        val = nval,
+                                        vo = nvo, da = nda, vi = nvi,
+                                        step = {
+                                            stepNumber = days[t].stepNumber,
+                                            stepType = a.stepType,
+                                            kind = a.kind,
+                                            startStamina = s,
+                                            endStamina = ns,
+                                            imm = imm,
+                                            vocal = nvo,
+                                            dance = nda,
+                                            visual = nvi,
+                                        },
+                                        prev = node,
+                                    }
+                                end
+                            end
                         end
-                    elseif kind == "lesson" then
-                        local st = a.stepType or ""
-                        local cost
-                        if st:find("SelfLesson") or st:find("Hard") then
-                            cost = st:find("Sp") and lessonSelfSpCost or lessonSelfNormalCost
-                        elseif st:find("Sp") then
-                            cost = lessonSpCost
-                        else
-                            cost = lessonNormalCost
+                        if not expanded then
+                            local nrMap = nxtLayer[r]
+                            if not nrMap then
+                                nrMap = {}
+                                nxtLayer[r] = nrMap
+                            end
+                            local prevBest = nrMap[s]
+                            if not prevBest or node.val > prevBest.val then
+                                nrMap[s] = {
+                                    val = node.val,
+                                    vo = node.vo, da = node.da, vi = node.vi,
+                                    step = nil,
+                                    prev = node,
+                                }
+                            end
                         end
-                        if s < cost then
-                            pen = pen - 90
-                            next_s = 0
-                        else
-                            next_s = s - cost
-                        end
-                        if s < avoidBelow then
-                            pen = pen - 15 * (avoidBelow - s)
-                        end
-                    elseif kind == "event" then
-                        -- EventSchool (授業): choices cost ~4-8 HP for high stats, with a 0-cost fallback for low stats.
-                        if s >= eventSchoolCost and s >= avoidBelow then
-                            next_s = s - eventSchoolCost
-                        else
-                            -- Forced into the 0-cost weak option when stamina is too low
-                            next_s = s
-                            pen = pen - 22
-                        end
-                    elseif kind == "outing" then
-                        -- EventActivity (おでかけ): recovers ~40% (or ~25% free) of maxStamina
-                        next_s = math.min(S_max, s + outingGain)
-                    elseif kind == "present" then
-                        next_s = math.min(S_max, s + presentGain)
-                    elseif kind == "exam" then
-                        -- Automatic pre-exam stamina recovery (~50% of maxStamina)
-                        local examRec = (t < disableTurn) and 0 or preExamAutoRec
-                        next_s = math.min(S_max, s + examRec)
-                    else
-                        next_s = s
                     end
-
-                    if legal then
-                        local imm = imm_value(a, ps, cfg, t, examTomorrow, S_max, s, refreshRec)
-                        local q = imm + pen + V[t + 1][next_r][next_s]
-                        if day0Candidates and r == 0 and s == cur_s then
-                            day0Candidates[#day0Candidates + 1] = {
-                                stepType = a.stepType,
-                                kind = a.kind,
-                                label = describe_action(a, ps),
-                                q = q,
-                                imm = imm,
-                                pen = pen,
-                                nextStamina = next_s,
-                                deltaStamina = next_s - s,
-                                chosen = false,
-                                _actionIndex = i,
-                            }
-                        end
-                        if bestQ == nil or q > bestQ then
-                            bestQ = q
-                            bestChoice = {
-                                action = a,
-                                actionIndex = i,
-                                next_s = next_s,
-                                next_r = next_r,
-                                imm = imm,
-                                q = q,
-                            }
-                        end
-                    end
-                end
-
-                if bestChoice then
-                    V[t][r][s] = bestQ
-                    policy[t][r][s] = bestChoice
-                else
-                    V[t][r][s] = V[t + 1][r][s]
-                    policy[t][r][s] = nil
                 end
             end
         end
-        if day0Candidates then
-            policy._day0Candidates = day0Candidates
+
+        local finalLayer = layers[H]
+        local bestEnd = nil
+        local bestTotal = nil
+        local bestEndS = s1
+        for r = 0, R_dim do
+            local rMap = finalLayer and finalLayer[r]
+            if rMap then
+                for s, node in pairs(rMap) do
+                    local total = node.val + V_terminal(s)
+                    if bestTotal == nil or total > bestTotal then
+                        bestTotal = total
+                        bestEnd = node
+                        bestEndS = s
+                    end
+                end
+            end
+        end
+        if not bestEnd then return nil end
+
+        local revPlan = {}
+        local cur = bestEnd
+        while cur do
+            if cur.step then
+                revPlan[#revPlan + 1] = cur.step
+            end
+            cur = cur.prev
+        end
+        local plan = {}
+        for k = #revPlan, 1, -1 do
+            plan[#plan + 1] = revPlan[k]
+        end
+
+        return {
+            action = a0,
+            actionIndex = actionIdx,
+            next_s = s1,
+            imm = imm0,
+            pen = pen0,
+            q = bestTotal,
+            end_s = bestEndS,
+            end_vo = bestEnd.vo,
+            end_da = bestEnd.da,
+            end_vi = bestEnd.vi,
+            plan = plan,
+        }
+    end
+
+    -- 7. Evaluate all day-0 candidates and pick the optimal trajectory.
+    local candidates = {}
+    local bestSol = nil
+    for i = 1, #day0Actions do
+        local a0 = day0Actions[i]
+        local sol = solve_from_day0(a0, i)
+        if sol then
+            candidates[#candidates + 1] = {
+                stepType = a0.stepType,
+                kind = a0.kind,
+                label = describe_action(a0, ps, statCtx),
+                q = sol.q,
+                imm = sol.imm,
+                pen = sol.pen,
+                nextStamina = sol.next_s,
+                deltaStamina = sol.next_s - cur_s,
+                chosen = false,
+                _actionIndex = i,
+            }
+            if bestSol == nil or sol.q > bestSol.q then
+                bestSol = sol
+            end
         end
     end
 
-    -- 7. Extract optimal day 0 action and reconstruct planned multi-day path.
-    local p0 = policy[0][0][cur_s]
-    if not p0 then
+    if not bestSol then
         local fallback = day0Actions[1] and day0Actions[1].stepType or selectable[1]
         local fbKind = (day0Actions[1] and day0Actions[1].kind) or infer_kind(fallback, "")
         local fbPlan = {}
@@ -769,6 +1017,9 @@ function M.plan_dp(ps, opts, schedule, cfg)
                 startStamina = cur_s,
                 endStamina = cur_s,
                 imm = 0,
+                vocal = initVo,
+                dance = initDa,
+                visual = initVi,
             }
             fbCandidates[1] = {
                 stepType = fallback,
@@ -796,35 +1047,21 @@ function M.plan_dp(ps, opts, schedule, cfg)
             plannedRefreshes = 0,
             remainRefreshCount = schedule.remainRefreshCount,
             refreshLimitReached = schedule.refreshLimitReached == true,
+            statTargets = { next = statCtx.next, final = statCtx.final },
+            projectedStats = { vocal = initVo, dance = initDa, visual = initVi },
             candidates = fbCandidates,
             plan = fbPlan,
         }
     end
 
-    local plan = {}
-    local sim_s = cur_s
-    local sim_r = 0
     local plannedRefreshes = 0
     local nextParts = {}
-    for t = 0, H - 1 do
-        local ch = policy[t] and policy[t][sim_r] and policy[t][sim_r][sim_s]
-        if ch then
-            if ch.action.kind == "refresh" then
-                plannedRefreshes = plannedRefreshes + 1
-            end
-            plan[#plan + 1] = {
-                stepNumber = days[t].stepNumber,
-                stepType = ch.action.stepType,
-                kind = ch.action.kind,
-                startStamina = sim_s,
-                endStamina = ch.next_s,
-                imm = ch.imm,
-            }
-            if t >= 1 and #nextParts < 3 then
-                nextParts[#nextParts + 1] = ch.action.stepType
-            end
-            sim_s = ch.next_s
-            sim_r = ch.next_r
+    for idx, step in ipairs(bestSol.plan) do
+        if step.kind == "refresh" then
+            plannedRefreshes = plannedRefreshes + 1
+        end
+        if idx >= 2 and #nextParts < 3 then
+            nextParts[#nextParts + 1] = step.stepType
         end
     end
 
@@ -832,16 +1069,24 @@ function M.plan_dp(ps, opts, schedule, cfg)
     if #nextParts > 0 then
         nextSuffix = " next=" .. table.concat(nextParts, "->")
     end
-    local examTag = endsWithExam and string.format(" examHP=%d", sim_s) or ""
+    local examTag = endsWithExam and string.format(" examHP=%d", bestSol.end_s) or ""
+    local statTag = ""
+    if statCtx.next then
+        statTag = string.format(
+            " Vo/Da/Vi:%d/%d/%d->%d/%d/%d(标%d/%d/%d)",
+            initVo, initDa, initVi,
+            bestSol.end_vo, bestSol.end_da, bestSol.end_vi,
+            statCtx.next.vocal, statCtx.next.dance, statCtx.next.visual
+        )
+    end
     local reason = string.format(
-        "%s [DP H=%d 休=%d V=%.1f HP:%d->%d%s%s]",
-        describe_action(p0.action, ps),
-        H, plannedRefreshes, p0.q, cur_s, p0.next_s, examTag, nextSuffix
+        "%s [DP H=%d 休=%d V=%.1f HP:%d->%d%s%s%s]",
+        describe_action(bestSol.action, ps, statCtx),
+        H, plannedRefreshes, bestSol.q, cur_s, bestSol.next_s, examTag, statTag, nextSuffix
     )
 
-    local candidates = policy._day0Candidates or {}
     for _, cand in ipairs(candidates) do
-        if cand._actionIndex == p0.actionIndex then
+        if cand._actionIndex == bestSol.actionIndex then
             cand.chosen = true
             break
         end
@@ -856,9 +1101,9 @@ function M.plan_dp(ps, opts, schedule, cfg)
     end
 
     return {
-        stepType = p0.action.stepType,
+        stepType = bestSol.action.stepType,
         reason = reason,
-        value = p0.q,
+        value = bestSol.q,
         horizon = H,
         endsWithExam = endsWithExam,
         maxStamina = S_max,
@@ -869,8 +1114,10 @@ function M.plan_dp(ps, opts, schedule, cfg)
         plannedRefreshes = plannedRefreshes,
         remainRefreshCount = schedule.remainRefreshCount,
         refreshLimitReached = schedule.refreshLimitReached == true,
+        statTargets = { next = statCtx.next, final = statCtx.final },
+        projectedStats = { vocal = bestSol.end_vo, dance = bestSol.end_da, visual = bestSol.end_vi },
         candidates = candidates,
-        plan = plan,
+        plan = bestSol.plan,
     }
 end
 

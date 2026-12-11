@@ -756,10 +756,10 @@ namespace GakumasPilotBridge
                     "ProduceItem", "ProduceItemEffect", "ProduceDrink", "ProduceDrinkEffect",
                     "ProduceExamGimmickEffectGroup", "EffectGroup", "ProduceEffect",
                     "ProduceExamAutoCardSelectEvaluation", "ProduceExamAutoTriggerEvaluation",
-                    "ProduceExamAutoPlayProduceCardEvaluation", "Produce", "IdolCard", "SupportCard"
+                    "ProduceExamAutoPlayProduceCardEvaluation", "Produce", "IdolCard", "SupportCard",
+                    "ProduceStepAuditionDifficulty", "ProduceExamBattleConfig", "ProduceGrade", "ProduceSetting"
                 }
                 : tablesRaw.Split(new[] { ',', ';', ' ' }, StringSplitOptions.RemoveEmptyEntries);
-
             var utf8 = new UTF8Encoding(false);
             var written = new List<object>();
             foreach (var table in names.Distinct())

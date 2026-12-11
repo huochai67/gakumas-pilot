@@ -2470,6 +2470,49 @@ return M
                 }
                 local okEv, evMsg = handlers.handle_event(evCost, psLow)
 
+                -- Case 11: Master exam target priority (shro produce-006: Vo=1827, Da=1360, Vi=1062).
+                -- Even though Visual is currently lowest (900), DP must prioritize Vocal (1000 vs 1827) over Visual!
+                local psTgt = {
+                    stamina = 28, maxStamina = 30, producePoint = 80,
+                    vocal = 1000, dance = 950, visual = 900,
+                    vocalGrowthRatePermil = 272, danceGrowthRatePermil = 344, visualGrowthRatePermil = 170,
+                    vocalLimit = 3000, danceLimit = 3000, visualLimit = 3000,
+                    pendingStepNumber = 14
+                }
+                local optsTgt = {
+                    pendingStepNumber = 14,
+                    refreshAvailable = true,
+                    selectableStepTypes = { "LegendLessonVocalNormal", "LegendLessonDanceNormal", "LegendLessonVisualNormal", "Refresh" },
+                    cells = {
+                        { index = 1, stepType = "LegendLessonVocalNormal", kind = "lesson", parameterType = "Vocal", selectable = true },
+                        { index = 2, stepType = "LegendLessonDanceNormal", kind = "lesson", parameterType = "Dance", selectable = true },
+                        { index = 3, stepType = "LegendLessonVisualNormal", kind = "lesson", parameterType = "Visual", selectable = true },
+                    }
+                }
+                local schedTgt = {
+                    refreshRecoveryPermil = 700,
+                    beforeAuditionRefreshRecoveryPermil = 700,
+                    remainRefreshCount = 2,
+                    nextExamTarget = { stepType = "AuditionFinal", vocal = 1827, dance = 1360, visual = 1062, baseScore = 173950 },
+                    finalExamTarget = { stepType = "AuditionFinal", vocal = 1827, dance = 1360, visual = 1062, baseScore = 173950 },
+                    days = {
+                        { stepNumber = 14, stepTypes = { "LegendLessonVocalNormal|lesson", "LegendLessonDanceNormal|lesson", "LegendLessonVisualNormal|lesson" } },
+                        { stepNumber = 15, stepTypes = { "LegendLessonVocalNormal|lesson", "LegendLessonDanceNormal|lesson", "LegendLessonVisualNormal|lesson" } },
+                        { stepNumber = 16, stepTypes = { "AuditionFinal|exam" } },
+                    }
+                }
+                local dpTgt = planner.plan_dp(psTgt, optsTgt, schedTgt, cfg)
+
+                -- Case 12: Multi-day stat cap & target pivot (Vocal near 3000 cap -> pivot to Dance to clear 1360 target).
+                local psCap = {
+                    stamina = 28, maxStamina = 30, producePoint = 80,
+                    vocal = 2940, dance = 1200, visual = 1100,
+                    vocalGrowthRatePermil = 272, danceGrowthRatePermil = 344, visualGrowthRatePermil = 170,
+                    vocalLimit = 3000, danceLimit = 3000, visualLimit = 3000,
+                    pendingStepNumber = 14
+                }
+                local dpCap = planner.plan_dp(psCap, optsTgt, schedTgt, cfg)
+
                 return {
                     dp1_step = dp1.stepType,
                     dp1_next = dp1.plan[2] and dp1.plan[2].stepType or "",
@@ -2497,6 +2540,10 @@ return M
                     dpPre_refreshDelta = preRefreshDelta,
                     okEv = okEv,
                     evMsg = evMsg,
+                    dpTgt_step = dpTgt.stepType,
+                    dpTgt_proj_vo = dpTgt.projectedStats and dpTgt.projectedStats.vocal or 0,
+                    dpCap_step = dpCap.stepType,
+                    dpCap_proj_da = dpCap.projectedStats and dpCap.projectedStats.dance or 0,
                 }
                 "#,
                 false,
@@ -2536,7 +2583,26 @@ return M
         assert_eq!(out.result["dpPre_refreshDelta"], 15);
 
         assert_eq!(out.result["okEv"], true);
-
+        assert_eq!(
+            out.result["dpTgt_step"], "LegendLessonVocalNormal",
+            "Master target Vo=1827 must beat lowest stat Visual=900: {:?}",
+            out.result
+        );
+        assert!(
+            out.result["dpTgt_proj_vo"].as_i64().unwrap() > 1100,
+            "Projected Vocal should grow across horizon: {:?}",
+            out.result
+        );
+        assert_eq!(
+            out.result["dpCap_step"], "LegendLessonDanceNormal",
+            "Near-capped Vocal (2940/3000) must pivot to Dance (1200 vs target 1360): {:?}",
+            out.result
+        );
+        assert!(
+            out.result["dpCap_proj_da"].as_i64().unwrap() >= 1360,
+            "Projected Dance should clear 1360 target: {:?}",
+            out.result
+        );
         let calls = mock.recorded_calls().await;
         let discard_call = calls
             .iter()
