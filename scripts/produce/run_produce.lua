@@ -394,6 +394,16 @@ function M.run(ctx)
             end
             goto continue_tick
         end
+        -- 3b. Dismiss any floating RewardGetView acquisition overlay (e.g. after shop purchase)
+        -- before attempting to click behind its DialogBackBlocking overlay.
+        if has_active_node("RewardGetView") then
+            stallCount = 0
+            blockedTicks = 0
+            pilot.log("[produce] clearing RewardGetView overlay")
+            pilot.act.produce_advance()
+            pilot.sleep(500)
+            goto continue_tick
+        end
 
         -- 4. Produce Event choice screen (only when UI choice buttons are actually rendered, ready, and not yet submitted)
         local ev = pilot.read.produce_event()

@@ -614,8 +614,8 @@ function M.handle_shop(shop, cfg, ps)
                 pilot.sleep(800)
                 pcall(function() pilot.wait.loading_done(10000) end)
             end
-            -- Clear any acquisition overlay / DrinkMax sheet before next action
-            for _ = 1, 4 do
+            -- Clear any acquisition overlay / DrinkMax sheet before exiting shop
+            for _ = 1, 8 do
                 local st2 = pilot.state()
                 if st2.errorSheetActive then break end
                 if st2.layersActive and tostring(st2.topLayer or ""):find("ProduceDrinkMax") then
@@ -623,7 +623,8 @@ function M.handle_shop(shop, cfg, ps)
                     pilot.sleep(400)
                 else
                     local adv = pilot.act.produce_advance()
-                    if tostring(adv and adv.message or "") == "nothing to advance" then break end
+                    local advMsg = tostring(adv and adv.message or "")
+                    if advMsg == "nothing to advance" then break end
                     pilot.sleep(500)
                 end
             end
