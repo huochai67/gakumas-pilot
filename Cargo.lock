@@ -680,7 +680,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d045de693cb712d0b22c6a64be5b953f67b3ce00ab5ad3dd5d8b441886ab8e1a"
 dependencies = [
  "quote",
- "syn 3.0.10",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -956,7 +956,7 @@ checksum = "4ef6b89e5b37196644d8796de5268852ff179b44e96276cf4290264843743bb7"
 [[package]]
 name = "engine-bench"
 version = "0.5.1"
-source = "git+https://github.com/huochai67/gakumas-engine.git?branch=main#e470c4a355d06033fadecf92814affa6094dff34"
+source = "git+https://github.com/huochai67/gakumas-engine.git?branch=main#925e1b7846a2232f3e724eba27f1edaa2eee4565"
 dependencies = [
  "engine-core",
  "engine-corpus",
@@ -970,7 +970,7 @@ dependencies = [
 [[package]]
 name = "engine-core"
 version = "0.5.1"
-source = "git+https://github.com/huochai67/gakumas-engine.git?branch=main#e470c4a355d06033fadecf92814affa6094dff34"
+source = "git+https://github.com/huochai67/gakumas-engine.git?branch=main#925e1b7846a2232f3e724eba27f1edaa2eee4565"
 dependencies = [
  "serde",
  "serde_json",
@@ -982,7 +982,7 @@ dependencies = [
 [[package]]
 name = "engine-corpus"
 version = "0.5.1"
-source = "git+https://github.com/huochai67/gakumas-engine.git?branch=main#e470c4a355d06033fadecf92814affa6094dff34"
+source = "git+https://github.com/huochai67/gakumas-engine.git?branch=main#925e1b7846a2232f3e724eba27f1edaa2eee4565"
 dependencies = [
  "cap-std",
  "crossbeam-channel",
@@ -4850,7 +4850,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]

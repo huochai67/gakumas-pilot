@@ -5,6 +5,8 @@ using Campus.Common.Proto.Client.Enums;
 using Campus.InGame.Card;
 using Campus.InGame.Drink;
 using Campus.InGame.Exam;
+using Il2CppInterop.Runtime.InteropTypes;
+using Il2CppInterop.Runtime.InteropTypes.Arrays;
 using UnityEngine;
 
 namespace GakumasPilotBridge
@@ -791,35 +793,92 @@ namespace GakumasPilotBridge
             var grows = new List<string>();
             try
             {
-                var src = c.CustomizeGrowEffectList;
-                if (src != null)
+                var custList = ReadExamList<IProduceCardGrowEffectData>(c.CustomizeGrowEffectList, 64);
+                foreach (var g in custList)
                 {
-                    var col = src.Cast<Il2CppSystem.Collections.Generic.IReadOnlyCollection<IProduceCardGrowEffectData>>();
-                    for (int i = 0; i < col.Count; i++)
-                    {
-                        var g = src[i];
-                        if (g != null && !string.IsNullOrEmpty(g.Id)) grows.Add(g.Id);
-                    }
+                    if (g == null) continue;
+                    string gid = "";
+                    try { gid = g.Id ?? ""; } catch { }
+                    if (!string.IsNullOrEmpty(gid)) grows.Add(gid);
                 }
             }
             catch { }
             d["customizeGrowEffectIds"] = grows;
             var dynGrows = new List<string>();
+            var dynGrowObjs = new List<object>();
+            int lessonValueAdd = 0;
+            int lessonHitAdd = 0;
+            int blockValueAdd = 0;
+            int costValueAdd = 0;
+            int costFullPowerPointAdd = 0;
             try
             {
-                var dsrc = c.GrowEffectExamStartAfterList;
-                if (dsrc != null)
+                object dynSrc = null;
+                try { dynSrc = c.GrowEffectExamStartAfterList; } catch { }
+                if (dynSrc == null)
                 {
-                    var dcol = dsrc.Cast<Il2CppSystem.Collections.Generic.IReadOnlyCollection<IProduceCardGrowEffectData>>();
-                    for (int i = 0; i < dcol.Count; i++)
+                    try { dynSrc = c._growEffectExamStartAfterList; } catch { }
+                }
+                var dynList = ReadExamList<ProduceCardGrowEffectData>(dynSrc, 64);
+                foreach (var g in dynList)
+                {
+                    if (g == null) continue;
+                    string gid = "";
+                    ProduceCardGrowEffectType effType = ProduceCardGrowEffectType.Unknown;
+                    int val = 0;
+                    try { gid = g.Id ?? ""; } catch { }
+                    try { effType = g.EffectType; } catch { }
+                    try { val = g.Value; } catch { }
+                    if (!string.IsNullOrEmpty(gid)) dynGrows.Add(gid);
+                    dynGrowObjs.Add(new
                     {
-                        var g = dsrc[i];
-                        if (g != null && !string.IsNullOrEmpty(g.Id)) dynGrows.Add(g.Id);
+                        id = gid,
+                        effectType = effType.ToString(),
+                        value = val
+                    });
+                    switch (effType)
+                    {
+                        case ProduceCardGrowEffectType.LessonAdd:
+                            lessonValueAdd += val;
+                            break;
+                        case ProduceCardGrowEffectType.LessonReduce:
+                            lessonValueAdd -= val;
+                            break;
+                        case ProduceCardGrowEffectType.LessonCountAdd:
+                            lessonHitAdd += val;
+                            break;
+                        case ProduceCardGrowEffectType.LessonCountReduce:
+                            lessonHitAdd -= val;
+                            break;
+                        case ProduceCardGrowEffectType.BlockAdd:
+                            blockValueAdd += val;
+                            break;
+                        case ProduceCardGrowEffectType.BlockReduce:
+                            blockValueAdd -= val;
+                            break;
+                        case ProduceCardGrowEffectType.CostAdd:
+                            costValueAdd += val;
+                            break;
+                        case ProduceCardGrowEffectType.CostReduce:
+                            costValueAdd -= val;
+                            break;
+                        case ProduceCardGrowEffectType.CostFullPowerPointAdd:
+                            costFullPowerPointAdd += val;
+                            break;
+                        case ProduceCardGrowEffectType.CostFullPowerPointReduce:
+                            costFullPowerPointAdd -= val;
+                            break;
                     }
                 }
             }
             catch { }
             d["dynamicGrowEffectIds"] = dynGrows;
+            d["dynamicGrowEffects"] = dynGrowObjs;
+            d["lessonValueAdd"] = lessonValueAdd;
+            d["lessonHitAdd"] = lessonHitAdd;
+            d["blockValueAdd"] = blockValueAdd;
+            d["costValueAdd"] = costValueAdd;
+            d["costFullPowerPointAdd"] = costFullPowerPointAdd;
             var supUpgrades = new List<string>();
             try
             {
@@ -863,6 +922,245 @@ namespace GakumasPilotBridge
                 try { if (src[i] == null) break; n++; } catch { break; }
             }
             return n;
+        }
+
+        private static class Il2CppObjectListHelpers<T> where T : class
+        {
+            internal static readonly Func<Il2CppObjectBase, int, List<T>> TryReadArray = Create(nameof(TryReadIl2CppReferenceArray));
+            internal static readonly Func<Il2CppObjectBase, int, List<T>> TryReadNonGenericEnumerable = Create(nameof(TryReadIl2CppNonGenericEnumerable));
+
+            private static Func<Il2CppObjectBase, int, List<T>> Create(string methodName)
+            {
+                if (!typeof(Il2CppObjectBase).IsAssignableFrom(typeof(T)))
+                    return null;
+                var m = typeof(ExamBridge).GetMethod(methodName, BindingFlags.NonPublic | BindingFlags.Static);
+                if (m == null) return null;
+                var gm = m.MakeGenericMethod(typeof(T));
+                return (Func<Il2CppObjectBase, int, List<T>>)Delegate.CreateDelegate(
+                    typeof(Func<Il2CppObjectBase, int, List<T>>), gm);
+            }
+        }
+
+        private static List<T> TryReadIl2CppReferenceArray<T>(Il2CppObjectBase il2, int max)
+            where T : Il2CppObjectBase
+        {
+            try
+            {
+                var arr = il2.TryCast<Il2CppReferenceArray<T>>();
+                if (arr != null)
+                {
+                    int n = Math.Min(arr.Length, max);
+                    var dst = new List<T>(n);
+                    for (int i = 0; i < n; i++)
+                    {
+                        var item = arr[i];
+                        if (item != null) dst.Add(item);
+                    }
+                    return dst;
+                }
+            }
+            catch { }
+
+            try
+            {
+                var sysArr = il2.TryCast<Il2CppSystem.Array>();
+                if (sysArr != null)
+                {
+                    int n = Math.Min(sysArr.Length, max);
+                    var dst = new List<T>(n);
+                    for (int i = 0; i < n; i++)
+                    {
+                        var raw = sysArr.GetValue(i);
+                        if (raw == null) continue;
+                        var item = raw.TryCast<T>();
+                        if (item != null) dst.Add(item);
+                    }
+                    return dst;
+                }
+            }
+            catch { }
+
+            return null;
+        }
+
+        private static List<T> TryReadIl2CppNonGenericEnumerable<T>(Il2CppObjectBase il2, int max)
+            where T : Il2CppObjectBase
+        {
+            try
+            {
+                var enbl = il2.TryCast<Il2CppSystem.Collections.IEnumerable>();
+                if (enbl == null) return null;
+                var en = enbl.GetEnumerator();
+                if (en == null) return null;
+                var dst = new List<T>();
+                try
+                {
+                    int guard = 0;
+                    while (guard < max && en.MoveNext())
+                    {
+                        guard++;
+                        var raw = en.Current;
+                        if (raw == null) continue;
+                        var item = raw.TryCast<T>();
+                        if (item != null) dst.Add(item);
+                    }
+                }
+                finally
+                {
+                    try { en.TryCast<Il2CppSystem.IDisposable>()?.Dispose(); } catch { }
+                }
+                return dst;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static List<T> ReadExamList<T>(object src, int max) where T : class
+        {
+            if (src == null || max <= 0) return new List<T>();
+
+            if (src is Il2CppArrayBase<T> directArr)
+            {
+                int n = Math.Min(directArr.Length, max);
+                var dst = new List<T>(n);
+                for (int i = 0; i < n; i++)
+                {
+                    try
+                    {
+                        var item = directArr[i];
+                        if (item != null) dst.Add(item);
+                    }
+                    catch { break; }
+                }
+                return dst;
+            }
+
+            if (src is Il2CppObjectBase il2)
+            {
+                var arrFn = Il2CppObjectListHelpers<T>.TryReadArray;
+                if (arrFn != null)
+                {
+                    var arrRes = arrFn(il2, max);
+                    if (arrRes != null) return arrRes;
+                }
+
+                try
+                {
+                    var list = (src as Il2CppSystem.Collections.Generic.List<T>)
+                        ?? il2.TryCast<Il2CppSystem.Collections.Generic.List<T>>();
+                    if (list != null)
+                    {
+                        int n = Math.Min(list.Count, max);
+                        var dst = new List<T>(n);
+                        for (int i = 0; i < n; i++)
+                        {
+                            try
+                            {
+                                var item = list[i];
+                                if (item != null) dst.Add(item);
+                            }
+                            catch { break; }
+                        }
+                        return dst;
+                    }
+                }
+                catch { }
+
+                try
+                {
+                    var rol = (src as Il2CppSystem.Collections.Generic.IReadOnlyList<T>)
+                        ?? il2.TryCast<Il2CppSystem.Collections.Generic.IReadOnlyList<T>>();
+                    if (rol != null)
+                    {
+                        var roc = il2.TryCast<Il2CppSystem.Collections.Generic.IReadOnlyCollection<T>>();
+                        if (roc != null)
+                        {
+                            int count = roc.Count;
+                            int n = Math.Min(count, max);
+                            var dst = new List<T>(n);
+                            bool ok = true;
+                            for (int i = 0; i < n; i++)
+                            {
+                                try
+                                {
+                                    var item = rol[i];
+                                    if (item != null) dst.Add(item);
+                                }
+                                catch
+                                {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if (ok && (dst.Count > 0 || count == 0)) return dst;
+                        }
+                    }
+                }
+                catch { }
+
+                try
+                {
+                    var enbl = (src as Il2CppSystem.Collections.Generic.IEnumerable<T>)
+                        ?? il2.TryCast<Il2CppSystem.Collections.Generic.IEnumerable<T>>();
+                    if (enbl != null)
+                    {
+                        var en = enbl.GetEnumerator();
+                        if (en != null)
+                        {
+                            try
+                            {
+                                var enBase = en.TryCast<Il2CppSystem.Collections.IEnumerator>();
+                                if (enBase != null)
+                                {
+                                    var dst = new List<T>();
+                                    int seen = 0;
+                                    while (seen < max && enBase.MoveNext())
+                                    {
+                                        seen++;
+                                        var item = en.Current;
+                                        if (item != null) dst.Add(item);
+                                    }
+                                    if (seen == 0 || dst.Count > 0) return dst;
+                                }
+                            }
+                            finally
+                            {
+                                try { en.TryCast<Il2CppSystem.IDisposable>()?.Dispose(); } catch { }
+                            }
+                        }
+                    }
+                }
+                catch { }
+
+                var nonGenFn = Il2CppObjectListHelpers<T>.TryReadNonGenericEnumerable;
+                if (nonGenFn != null)
+                {
+                    var enRes = nonGenFn(il2, max);
+                    if (enRes != null) return enRes;
+                }
+            }
+
+            if (src is IEnumerable<T> managed)
+            {
+                var dst = new List<T>();
+                foreach (var item in managed)
+                {
+                    if (dst.Count >= max) break;
+                    if (item != null) dst.Add(item);
+                }
+                return dst;
+            }
+
+            try
+            {
+                return ProduceBridge.ReadInteropList<T>(src, max);
+            }
+            catch
+            {
+                return new List<T>();
+            }
         }
 
         private static void FillHandPlayability(List<Dictionary<string, object>> hand)
@@ -984,13 +1282,17 @@ namespace GakumasPilotBridge
 
         private static void ReadItems(ExamParameterModel param, List<object> dst)
         {
-            var src = param.ItemList;
-            if (src == null) return;
-            for (int i = 0; i < 40; i++)
+            object src = null;
+            try { src = param.ItemList; } catch { }
+            if (src == null)
             {
-                Campus.InGame.Item.ProduceItemData it = null;
-                try { it = src[i]; } catch { break; }
-                if (it == null) break;
+                try { src = param._ItemList_k__BackingField; } catch { }
+            }
+            var list = ReadExamList<Campus.InGame.Item.ProduceItemData>(src, 40);
+            if (list == null || list.Count == 0) return;
+            foreach (var it in list)
+            {
+                if (it == null) continue;
                 var effIds = new List<string>();
                 try
                 {
@@ -1006,12 +1308,20 @@ namespace GakumasPilotBridge
                     }
                 }
                 catch { }
+                string id = "";
+                string name = "";
+                int fireCount = 0;
+                int fireLimit = 0;
+                try { id = it.Id ?? ""; } catch { }
+                try { name = it.Name ?? ""; } catch { }
+                try { fireCount = it.FireCount; } catch { }
+                try { fireLimit = it.FireLimit; } catch { }
                 dst.Add(new
                 {
-                    id = it.Id ?? "",
-                    name = it.Name ?? "",
-                    fireCount = it.FireCount,
-                    fireLimit = it.FireLimit,
+                    id,
+                    name,
+                    fireCount,
+                    fireLimit,
                     enchantIds = effIds
                 });
             }
@@ -1029,13 +1339,17 @@ namespace GakumasPilotBridge
 
         private static void ReadSupportCards(ExamParameterModel param, List<object> dst)
         {
-            var src = param.SupportCardList;
-            if (src == null) return;
-            for (int i = 0; i < 20; i++)
+            object src = null;
+            try { src = param.SupportCardList; } catch { }
+            if (src == null)
             {
-                ExamSupportCardData sc = null;
-                try { sc = src[i]; } catch { break; }
-                if (sc == null) break;
+                try { src = param._SupportCardList_k__BackingField; } catch { }
+            }
+            var list = ReadExamList<ExamSupportCardData>(src, 20);
+            if (list == null || list.Count == 0) return;
+            foreach (var sc in list)
+            {
+                if (sc == null) continue;
                 string id = "";
                 int permil = 0;
                 string cardSearchId = "";
@@ -1115,6 +1429,7 @@ namespace GakumasPilotBridge
                 int turn = 0; try { turn = eff.Turn; } catch { }
                 int iconValue = 0; try { iconValue = eff.IconValue; } catch { }
                 bool turnLimited = false; try { turnLimited = eff.IsTurnLimited; } catch { }
+                bool isPassingTurnStart = false; try { isPassingTurnStart = eff.IsPassingTurnStart; } catch { }
                 string cls = PresenterUtil.GetIl2CppTypeName(eff);
 
                 string originId = "";
@@ -1298,6 +1613,7 @@ namespace GakumasPilotBridge
                     uses,
                     turnCount,
                     isTurnLimited = turnLimited,
+                    isPassingTurnStart,
                     isCountLimited,
                     isCountInTurnLimited,
                     limitCountInTurn,

@@ -2,8 +2,8 @@ use std::sync::{Arc, Mutex};
 
 use engine_bench::policy::{decide_action, ObsTracker, PimcConfig};
 use engine_core::{
-    search, Engine, OpenBoardSnapshot, OpenCard, OpenDrink, OpenGnrpaSession, OpenItem,
-    OpenStatusCounters, OpenSupportCard, SearchObjective, SolveOptions,
+    search, Engine, OpenBoardSnapshot, OpenCard, OpenDrink, OpenGnrpaSession, OpenGrowEffect,
+    OpenItem, OpenStatusCounters, OpenSupportCard, SearchObjective, SolveOptions,
 };
 use pilot_protocol::ExamSessionSummary;
 use serde::{Deserialize, Serialize};
@@ -773,9 +773,68 @@ fn live_card_to_open_card(c: &Value) -> OpenCard {
     };
     let customize_grow_effect_ids = extract_str_list("customizeGrowEffectIds");
     let dynamic_grow_effect_ids = extract_str_list("dynamicGrowEffectIds");
+    let dynamic_grow_effects: Vec<OpenGrowEffect> = c
+        .get("dynamicGrowEffects")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|g| {
+                    let id = g.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+                    let effect_type = g
+                        .get("effectType")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let value = g.get("value").and_then(Value::as_i64).unwrap_or(0) as i32;
+                    if id.is_empty() && effect_type.is_empty() {
+                        None
+                    } else {
+                        Some(OpenGrowEffect {
+                            id,
+                            effect_type,
+                            value,
+                        })
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let support_upgrade_ids = extract_str_list("supportUpgradeIds");
-    let lesson_value_add = c.get("lessonValueAdd").and_then(Value::as_i64).unwrap_or(0) as i32;
-    let lesson_hit_add = c.get("lessonHitAdd").and_then(Value::as_i64).unwrap_or(0) as i32;
+    let raw_lesson_val = c
+        .get("lessonValueAdd")
+        .and_then(Value::as_i64)
+        .map(|v| v as i32);
+    let raw_lesson_hit = c
+        .get("lessonHitAdd")
+        .and_then(Value::as_i64)
+        .map(|v| v as i32);
+    let (mut lesson_value_add, mut lesson_hit_add) = (
+        raw_lesson_val.unwrap_or(0),
+        raw_lesson_hit.unwrap_or(0),
+    );
+    if (raw_lesson_val.is_none() || raw_lesson_hit.is_none()) && !dynamic_grow_effects.is_empty() {
+        let mut derived_val = 0i32;
+        let mut derived_hit = 0i32;
+        for g in &dynamic_grow_effects {
+            let eff_kind = g
+                .effect_type
+                .strip_prefix("ProduceCardGrowEffectType_")
+                .unwrap_or(&g.effect_type);
+            match eff_kind {
+                "LessonAdd" => derived_val += g.value,
+                "LessonReduce" => derived_val -= g.value,
+                "LessonCountAdd" => derived_hit += g.value,
+                "LessonCountReduce" => derived_hit -= g.value,
+                _ => {}
+            }
+        }
+        if raw_lesson_val.is_none() {
+            lesson_value_add = derived_val;
+        }
+        if raw_lesson_hit.is_none() {
+            lesson_hit_add = derived_hit;
+        }
+    }
     let playable = c.get("playable").and_then(Value::as_bool);
     OpenCard {
         id,
@@ -788,6 +847,7 @@ fn live_card_to_open_card(c: &Value) -> OpenCard {
         customize_count,
         customize_grow_effect_ids,
         dynamic_grow_effect_ids,
+        dynamic_grow_effects,
         support_upgrade_ids,
         lesson_value_add,
         lesson_hit_add,
@@ -1956,5 +2016,173 @@ mod tests {
         assert_eq!(sl_res.source, "open-gnrpa:plan-solve");
         assert!(sl_res.seed_locked);
         assert!(sl_res.expected_score.unwrap_or(0.0) > 0.0);
+    }
+
+    #[test]
+    fn live_card_dynamic_grow_values_and_battle7_turn2_score() {
+        // 1a. Direct lessonValueAdd / lessonHitAdd fields.
+        let direct = live_card_to_open_card(&json!({
+            "id": "p_card-03-sup-3_183",
+            "upgradeCount": 1,
+            "lessonValueAdd": 23,
+            "lessonHitAdd": 1,
+            "dynamicGrowEffectIds": ["g_effect-lesson_add-1"]
+        }));
+        assert_eq!(direct.lesson_value_add, 23);
+        assert_eq!(direct.lesson_hit_add, 1);
+
+        // 1b. Belt-and-suspenders fallback from dynamicGrowEffects when top-level adds are 0/omitted.
+        let derived = live_card_to_open_card(&json!({
+            "id": "p_card-03-sup-3_183",
+            "upgradeCount": 1,
+            "dynamicGrowEffectIds": ["g_effect-lesson_add-1"],
+            "dynamicGrowEffects": [
+                { "id": "g_effect-lesson_add-1", "effectType": "LessonAdd", "value": 25 },
+                { "id": "g_effect-lesson_reduce-2", "effectType": "LessonReduce", "value": 2 },
+                { "id": "g_effect-lesson_count_add-1", "effectType": "LessonCountAdd", "value": 2 },
+                { "id": "g_effect-lesson_count_reduce-1", "effectType": "LessonCountReduce", "value": 1 }
+            ]
+        }));
+        assert_eq!(derived.lesson_value_add, 23);
+        assert_eq!(derived.lesson_hit_add, 1);
+
+        // 1c. Explicit 0 and negative lessonValueAdd are preserved verbatim even when dynamicGrowEffects is present.
+        let explicit_zero = live_card_to_open_card(&json!({
+            "id": "p_card-03-sup-3_183",
+            "upgradeCount": 1,
+            "lessonValueAdd": 0,
+            "lessonHitAdd": 0,
+            "dynamicGrowEffects": [
+                { "id": "g_effect-lesson_add-1", "effectType": "LessonAdd", "value": 25 },
+                { "id": "g_effect-lesson_count_add-1", "effectType": "LessonCountAdd", "value": 2 }
+            ]
+        }));
+        assert_eq!(explicit_zero.lesson_value_add, 0);
+        assert_eq!(explicit_zero.lesson_hit_add, 0);
+
+        let explicit_neg = live_card_to_open_card(&json!({
+            "id": "p_card-03-sup-3_183",
+            "upgradeCount": 1,
+            "lessonValueAdd": -3,
+            "dynamicGrowEffects": [
+                { "id": "g_effect-lesson_add-1", "effectType": "LessonAdd", "value": 25 },
+                { "id": "g_effect-lesson_count_add-1", "effectType": "LessonCountAdd", "value": 2 }
+            ]
+        }));
+        assert_eq!(explicit_neg.lesson_value_add, -3);
+        assert_eq!(explicit_neg.lesson_hit_add, 2);
+
+        // 2. Battle #7 Turn 2 reproduction using master.gkmp (when present):
+        // p_card-03-sup-3_183+1 on dance turn (danceBonusPermil=14250), lessonParameterMultiple=250,
+        // Preservation:1, lessonValueAdd=23 (with merged dynamicGrowEffectIds=["g_effect-lesson_add-1"])
+        // must score exact 2224 (vs stale 656 when lessonValueAdd was missing/0).
+        let pack = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("data/master.gkmp");
+        if !pack.exists() {
+            return;
+        }
+        let mgr = Arc::new(MasterManager::new(&pack));
+        mgr.load_cached().unwrap();
+        let master = mgr.master().unwrap();
+
+        let base_live = |card: Value| {
+            json!({
+                "active": true,
+                "seed": 1u32,
+                "randomState": 1u32,
+                "settingId": "p_exam_setting-1",
+                "produceId": "produce-006",
+                "idolCardId": "i_card-kllj-3-015",
+                "planType": "Plan3",
+                "stepType": "AuditionFinal",
+                "statusType": "Unknown",
+                "currentTurn": 2,
+                "limitTurn": 12,
+                "clearBorder": 0,
+                "limitBorder": 0,
+                "score": 0,
+                "stamina": 40,
+                "maxStamina": 40,
+                "block": 0,
+                "fullPowerPoint": 3,
+                "stanceType": "Preservation",
+                "stanceStep": 1,
+                "vocalBonusPermil": 11390,
+                "danceBonusPermil": 14250,
+                "visualBonusPermil": 14760,
+                "turnTargets": [
+                    { "turn": 1, "type": "visual", "permil": 14760 },
+                    { "turn": 2, "type": "dance", "permil": 14250 },
+                    { "turn": 3, "type": "vocal", "permil": 11390 }
+                ],
+                "hand": [card],
+                "deck": [],
+                "grave": [],
+                "hold": [],
+                "lost": [],
+                "drinks": [],
+                "items": [],
+                "supportCards": [],
+                "statusEffects": [
+                    {
+                        "type": "LessonParameterMultiple",
+                        "value": 250,
+                        "turn": -1,
+                        "isTurnLimited": false,
+                        "isCountLimited": false
+                    }
+                ],
+                "selectOverlay": { "active": false, "min": 0, "max": 0, "cards": [] }
+            })
+        };
+
+        let with_val_live = base_live(json!({
+            "id": "p_card-03-sup-3_183",
+            "upgradeCount": 1,
+            "playable": true,
+            "lessonValueAdd": 23,
+            "dynamicGrowEffectIds": ["g_effect-lesson_add-1"]
+        }));
+        let snap = live_exam_to_open_snapshot(&with_val_live, false);
+        let (mut eng, _) = snap.build_engine(&master).unwrap();
+        eng.step(0).unwrap();
+        assert_eq!(eng.score_of(), 2224);
+
+        // Also verify dynamicGrowEffects fallback yields the same exact score 2224.
+        let fallback_live = base_live(json!({
+            "id": "p_card-03-sup-3_183",
+            "upgradeCount": 1,
+            "playable": true,
+            "dynamicGrowEffectIds": ["g_effect-lesson_add-1"],
+            "dynamicGrowEffects": [
+                { "id": "g_effect-lesson_add-1", "effectType": "LessonAdd", "value": 23 }
+            ]
+        }));
+        let snap_fb = live_exam_to_open_snapshot(&fallback_live, false);
+        assert_eq!(snap_fb.hand[0].dynamic_grow_effects.len(), 1);
+        assert_eq!(snap_fb.hand[0].dynamic_grow_effects[0].value, 23);
+        let (mut eng_fb, _) = snap_fb.build_engine(&master).unwrap();
+        eng_fb.step(0).unwrap();
+        assert_eq!(eng_fb.score_of(), 2224);
+
+        // Verify LessonReduce is NOT double-counted end-to-end (base=3, enth=5, reduce=2 -> (3+5-2)*1.25*2 = 15 -> ceil(15*14.25)*2 = 214*2 = 428).
+        let reduce_live = base_live(json!({
+            "id": "p_card-03-sup-3_183",
+            "upgradeCount": 1,
+            "playable": true,
+            "lessonValueAdd": -2,
+            "dynamicGrowEffectIds": ["g_effect-lesson_reduce-2"],
+            "dynamicGrowEffects": [
+                { "id": "g_effect-lesson_reduce-2", "effectType": "LessonReduce", "value": 2 }
+            ]
+        }));
+        let snap_red = live_exam_to_open_snapshot(&reduce_live, false);
+        let (mut eng_red, _) = snap_red.build_engine(&master).unwrap();
+        eng_red.step(0).unwrap();
+        assert_eq!(eng_red.score_of(), 428);
     }
 }
