@@ -4,6 +4,7 @@
 --   gkpilot run produce/run_produce.lua --args '{"scenario":"nia","solverBudgetMs":400}'
 
 local config = require("produce.config")
+local prepare = require("produce.prepare")
 local planner = require("produce.planner")
 local handlers = require("produce.handlers")
 local exam_loop = require("produce.exam_loop")
@@ -25,6 +26,34 @@ local function has_active_node(pattern)
     return false
 end
 
+local function is_produce_state_error(ps)
+    if not ps then
+        return true, "empty response"
+    end
+    local err = ps.error
+    if err ~= nil and tostring(err) ~= "" and not tostring(err):find("no produce in progress", 1, true) then
+        return true, tostring(err)
+    end
+    return false, nil
+end
+
+local function read_produce_state_checked(attempts)
+    local tries = attempts or 3
+    local last_err = "unknown error"
+    for i = 1, tries do
+        local ps = pilot.read.produce_state()
+        local failed, err_msg = is_produce_state_error(ps)
+        if not failed then
+            return ps, nil
+        end
+        last_err = err_msg or last_err
+        if i < tries then
+            pilot.sleep(300)
+        end
+    end
+    return nil, last_err
+end
+
 function M.run(ctx)
     local args = (ctx and ctx.args) or {}
     local ps0 = pilot.read.produce_state()
@@ -37,11 +66,30 @@ function M.run(ctx)
 
     local examsPlayed = 0
     local stepsChosen = 0
+    local sawProduceResult = false
     local stallCount = 0
     local sameAdvSkipCount = 0
     local lastChosenStep = -1
     local lastShopStep = -99
-
+    local lastOutingStep = -99
+    local outingRetries = 0
+    local outingRetryStep = -99
+    local cardSelectRetries = 0
+    local lastEventKey = ""
+    local customizeTicks = 0
+    local function record_stall(st, tick, detail)
+        stallCount = stallCount + 1
+        if stallCount >= 18 then
+            local suffix = (detail and detail ~= "") and (" (" .. tostring(detail) .. ")") or ""
+            pilot.handoff("produce_stalled", string.format(
+                "produce loop stalled on screen=%s layer=%s (tick=%d)%s",
+                tostring(st.screen), tostring(st.topLayer), tick, suffix
+            ))
+            stallCount = 0
+        else
+            pilot.sleep(600)
+        end
+    end
     for tick = 1, cfg.maxProduceTicks do
         pilot.recover()
 
@@ -73,13 +121,72 @@ function M.run(ctx)
                 pilot.sleep(2000)
                 pcall(function() pilot.wait.loading_done(15000) end)
                 goto continue_tick
-            elseif layer:find("SimpleSheet") or layer:find("SkipConfirm") then
-                if cfg.skipUnreadStory == false then
-                    pilot.handoff("unread_story", "SimpleSheet confirmation requires user input: " .. layer)
+            elseif layer:find("ProduceAuditionContinueWarningSheet") then
+                pilot.log("[produce] audition continue warning -> declining continue (プロデュース終了) to proceed to settlement")
+                pilot.act.sheet_close()
+                pilot.sleep(1000)
+                pcall(function() pilot.wait.loading_done(12000) end)
+                goto continue_tick
+            elseif layer:find("ProduceBulkRewardSelector") then
+                pilot.log("[produce] foreground ProduceBulkRewardSelector -> selecting first reward & executing")
+                pilot.sleep(450)
+                pilot.act.click_path({ path = "Canvas/UIContentArea/ContentRoot/ProduceRewardGridList/Scroll/Viewport/Content/ProduceRewardGridListCell(Clone)/ProduceRewardIconButton" })
+                pilot.sleep(400)
+                pilot.act.click_path({ path = "Canvas/FrontUIContentArea/ButtonRoot/ExecuteButton" })
+                pilot.sleep(700)
+                pcall(function() pilot.wait.loading_done(10000) end)
+                goto continue_tick
+            elseif layer:find("ProduceCardSelectorOverlay") then
+                local exChk = pilot.read.exam_state()
+                if not exChk or not exChk.active then
+                    local sel = exChk and exChk.selectOverlay
+                    local cards = (sel and sel.cards) or {}
+                    local minK = math.max(1, tonumber(sel and sel.min) or 1)
+                    if sel and sel.active and #cards >= minK then
+                        local indices = {}
+                        for i = 0, minK - 1 do
+                            indices[#indices + 1] = i
+                        end
+                        pilot.log(string.format("[produce] foreground non-exam ProduceCardSelectorOverlay -> selecting %d/%d cards", minK, #cards))
+                        pilot.sleep(500)
+                        local selRes = pilot.act.exam_select_cards({ indices = indices })
+                        local selMsg = tostring(selRes and selRes.message or "")
+                        pilot.log("[produce] exam_select_cards -> " .. selMsg)
+                        if selMsg:find("NOT confirmed") or string.lower(selMsg):find("failed") then
+                            cardSelectRetries = cardSelectRetries + 1
+                            if cardSelectRetries >= 3 then
+                                pilot.handoff("card_select", "ProduceCardSelectorOverlay selection failed: " .. selMsg)
+                                cardSelectRetries = 0
+                            end
+                        else
+                            cardSelectRetries = 0
+                        end
+                        pilot.sleep(700)
+                        pcall(function() pilot.wait.loading_done(10000) end)
+                    else
+                        cardSelectRetries = cardSelectRetries + 1
+                        pilot.warn(string.format(
+                            "[produce] ProduceCardSelectorOverlay unreadable/insufficient cards (active=%s, cards=%d, min=%d, attempt=%d/3)",
+                            tostring(sel and sel.active), #cards, minK, cardSelectRetries
+                        ))
+                        if cardSelectRetries >= 3 then
+                            pilot.handoff("card_select", "ProduceCardSelectorOverlay could not be resolved automatically")
+                            cardSelectRetries = 0
+                        else
+                            pilot.sleep(600)
+                        end
+                    end
+                    goto continue_tick
+                end
+            elseif layer:find("SimpleSheet") or layer:find("SkipConfirm")
+                or (layer:find("ConfirmSheet") and not layer:find("GiveUp") and not layer:find("Retire") and not layer:find("Suspend") and not layer:find("Interrupt") and not layer:find("Error")) then
+                if cfg.skipUnreadStory == false and (layer:find("SimpleSheet") or layer:find("SkipConfirm")) then
+                    pilot.handoff("unread_story", "Story skip confirmation requires user input: " .. layer)
                 else
                     pilot.log("[produce] confirming foreground sheet (" .. layer .. ")")
                     pilot.act.sheet_confirm()
-                    pilot.sleep(500)
+                    pilot.sleep(700)
+                    pcall(function() pilot.wait.loading_done(10000) end)
                 end
                 goto continue_tick
             end
@@ -159,8 +266,10 @@ function M.run(ctx)
 
         if st.screen == "ProduceResult" then
             stallCount = 0
+            sawProduceResult = true
             local resultButtons = {
                 "ScreenCanvas/MemoryDetail/MemoryDetailView/FixedHeaderLayout/Canvas/UIContentArea/MemoryDetailCloseButton",
+                "ScreenCanvas/ContentArea/RewardContent/Button/AchievementGoNextButton",
                 "ScreenCanvas/ContentArea/RewardContent/Button/RewardGoNextButton",
                 "ScreenCanvas/MemorySelect/MemorySelectContentArea/SelectButton",
                 "ScreenCanvas/MemoryCreate/MemoryCreateRoot/MemoryGenBeforeStartAnimation/Root/Button",
@@ -230,8 +339,13 @@ function M.run(ctx)
             -- First check if post-audition reward selector or RewardGetView overlay is on top!
             local rwOnTop = pilot.read.produce_reward()
             if rwOnTop and rwOnTop.active then
-                stallCount = 0
-                handlers.handle_reward(rwOnTop, cfg)
+                local okRw, rwMsg = handlers.handle_reward(rwOnTop, cfg)
+                if okRw then
+                    stallCount = 0
+                else
+                    pilot.warn("[produce] reward on AuditionBattleResult not handled: " .. tostring(rwMsg or ""))
+                    record_stall(st, tick, rwMsg)
+                end
                 goto continue_tick
             end
             if has_active_node("RewardGetView") then
@@ -261,18 +375,29 @@ function M.run(ctx)
         -- 3. Produce Reward selection screen
         local rw = pilot.read.produce_reward()
         if rw and rw.active then
-            stallCount = 0
-            handlers.handle_reward(rw, cfg)
+            local okRw, rwMsg = handlers.handle_reward(rw, cfg)
+            if okRw then
+                stallCount = 0
+            else
+                pilot.warn("[produce] reward not handled: " .. tostring(rwMsg or ""))
+                record_stall(st, tick, rwMsg)
+            end
             goto continue_tick
         end
 
-        -- 4. Produce Event choice screen (only when UI choice buttons are actually rendered, index >= 1)
+        -- 4. Produce Event choice screen (only when UI choice buttons are actually rendered, ready, and not yet submitted)
         local ev = pilot.read.produce_event()
         if handlers.has_ready_event_choice(ev) then
-            stallCount = 0
             local ps = pilot.read.produce_state()
-            handlers.handle_event(ev, ps)
-            goto continue_tick
+            local evKey = string.format("%d:%s", tonumber(ps and ps.stepNumber) or -1, tostring(ev.eventId or ""))
+            if evKey ~= lastEventKey or tostring(ev.eventId or "") == "" then
+                stallCount = 0
+                local okEv = handlers.handle_event(ev, ps)
+                if okEv and tostring(ev.eventId or "") ~= "" then
+                    lastEventKey = evKey
+                end
+                goto continue_tick
+            end
         end
 
         -- 5. Produce Shop (相談)
@@ -298,23 +423,75 @@ function M.run(ctx)
         -- 6. Produce Outing (おでかけ / 営業)
         local outing = pilot.read.produce_outing()
         if outing and outing.outingScreenOpen then
-            stallCount = 0
             local ps = pilot.read.produce_state()
-            handlers.handle_outing(outing, ps)
-            goto continue_tick
+            local stepNum = (ps and ps.stepNumber) or -1
+            if stepNum ~= lastOutingStep then
+                if stepNum ~= outingRetryStep then
+                    outingRetryStep = stepNum
+                    outingRetries = 0
+                end
+                local okOut, outMsg = handlers.handle_outing(outing, ps)
+                if okOut then
+                    stallCount = 0
+                    lastOutingStep = stepNum
+                    outingRetries = 0
+                else
+                    outingRetries = outingRetries + 1
+                    pilot.warn(string.format("[produce] outing failed (attempt %d/3): %s", outingRetries, tostring(outMsg or "")))
+                    if outingRetries >= 3 then
+                        pilot.handoff("outing_failed", "おでかけ/営業选择多次失败: " .. tostring(outMsg or ""))
+                        outingRetries = 0
+                    else
+                        pilot.sleep(800)
+                    end
+                end
+                goto continue_tick
+            end
         end
 
         -- 7. Produce Customize (特別指導)
         local cards = pilot.read.produce_cards()
         if cards and cards.customizeScreenOpen then
             stallCount = 0
-            handlers.handle_customize(cards)
+            customizeTicks = customizeTicks + 1
+            handlers.handle_customize(cards, customizeTicks > 12)
             goto continue_tick
+        else
+            customizeTicks = 0
         end
 
         -- 8. Produce Schedule step selection
-        local ps = pilot.read.produce_state()
+        local ps, ps_err = read_produce_state_checked(3)
+        if ps_err then
+            pilot.warn("[produce] produce_state read failed: " .. ps_err)
+            return {
+                ok = false,
+                completed = false,
+                stage = "check_produce_state",
+                error = "produce_state_read_failed",
+                message = "produce_state read failed: " .. ps_err,
+            }
+        end
         if not ps or not ps.inProgress then
+            if stepsChosen == 0 and examsPlayed == 0 and not sawProduceResult then
+                pilot.log("[produce] no active produce run -> running scenario & idol selection")
+                local prep_res = prepare.select_scenario_and_idol(cfg, { confirmIdol = true })
+                if not prep_res or not prep_res.ok then
+                    local err_msg = tostring(prep_res and prep_res.message or "开局选剧本/角色失败")
+                    pilot.warn("[produce] prepare failed: " .. err_msg)
+                    return {
+                        ok = false,
+                        completed = false,
+                        stage = prep_res and prep_res.stage or "prepare",
+                        error = prep_res and prep_res.error or err_msg,
+                        message = err_msg,
+                    }
+                end
+                pilot.log("[produce] " .. tostring(prep_res.message))
+                pilot.handoff("produce_prepare_ready", "已完成剧本与角色选择，请在支援卡/回忆编成确认开始培育后继续")
+                stallCount = 0
+                goto continue_tick
+            end
             if st.screen == "home" or st.screen == "produce" then
                 pilot.log("[produce] no active produce run in progress (completed or not started)")
                 return {
@@ -361,8 +538,12 @@ function M.run(ctx)
             pilot.sleep(600)
         elseif msg:find("SHEET_OPEN") then
             stallCount = 0
-            pilot.act.sheet_confirm()
-            pilot.sleep(600)
+            if cfg.skipUnreadStory == false and (msg:find("SimpleSheet") or msg:find("SkipConfirm")) then
+                pilot.handoff("unread_story", "Story skip confirmation requires user input: " .. msg)
+            else
+                pilot.act.sheet_confirm()
+                pilot.sleep(600)
+            end
         elseif msg ~= "nothing to advance" and msg ~= "" then
             stallCount = 0
             if msg:find("story skip") then
@@ -383,16 +564,7 @@ function M.run(ctx)
             end
         else
             sameAdvSkipCount = 0
-            stallCount = stallCount + 1
-            if stallCount >= 18 then
-                pilot.handoff("produce_stalled", string.format(
-                    "produce loop stalled on screen=%s layer=%s (tick=%d)",
-                    tostring(st.screen), tostring(st.topLayer), tick
-                ))
-                stallCount = 0
-            else
-                pilot.sleep(600)
-            end
+            record_stall(st, tick)
         end
 
         ::continue_tick::
@@ -435,6 +607,302 @@ local function attr_pill_style(attr)
     end
 end
 
+local function rarity_tone(rarity)
+    local r = string.upper(tostring(rarity or ""))
+    if r == "SSR" then return "amber"
+    elseif r == "SR" then return "indigo"
+    else return "neutral" end
+end
+
+local function plan_tone(plan)
+    local p = string.lower(tostring(plan or ""))
+    if p:find("sense") or p == "plan1" then return "rose"
+    elseif p:find("logic") or p == "plan2" then return "sky"
+    elseif p:find("anomaly") or p == "plan3" then return "indigo"
+    else return "neutral" end
+end
+
+local function build_setup_card(cfg, cat)
+    local groups = (cat and type(cat.groups) == "table") and cat.groups or {}
+    local chars = (cat and type(cat.characters) == "table") and cat.characters or {}
+    local cards = (cat and type(cat.idolCards) == "table") and cat.idolCards or {}
+    local prep = (cat and type(cat.prepare) == "table") and cat.prepare or nil
+    local has_catalog = (#groups > 0 or #chars > 0)
+
+    local sel_group_id = tostring(cfg.produceGroupId or "")
+    local sel_prod_id = tostring(cfg.produceId or "")
+    local sel_scen = tostring(cfg.scenario or "auto")
+    local sel_char_id = tostring(cfg.targetCharacterId or "")
+    local sel_card_id = tostring(cfg.targetIdolCardId or "")
+
+    -- Resolve active group & produce from live catalog
+    local active_group = nil
+    local active_prod = nil
+    for _, g in ipairs(groups) do
+        if sel_prod_id ~= "" and type(g.produces) == "table" then
+            for _, p in ipairs(g.produces) do
+                if tostring(p.id) == sel_prod_id then
+                    active_group = g
+                    active_prod = p
+                    break
+                end
+            end
+        end
+        if active_group then break end
+    end
+    if not active_group then
+        for _, g in ipairs(groups) do
+            if sel_group_id ~= "" and tostring(g.id) == sel_group_id then
+                active_group = g
+                break
+            end
+        end
+    end
+    if not active_group and sel_scen ~= "auto" and sel_scen ~= "" then
+        for _, g in ipairs(groups) do
+            if tostring(g.scenarioKey or "") == sel_scen then
+                active_group = g
+                break
+            end
+        end
+    end
+
+    -- Resolve active character & card from live catalog
+    local active_card = nil
+    if sel_card_id ~= "" then
+        for _, c in ipairs(cards) do
+            if tostring(c.idolCardId) == sel_card_id then
+                active_card = c
+                if sel_char_id == "" then
+                    sel_char_id = tostring(c.characterId or "")
+                end
+                break
+            end
+        end
+    end
+    local active_char = nil
+    if sel_char_id ~= "" then
+        for _, ch in ipairs(chars) do
+            if tostring(ch.id) == sel_char_id then
+                active_char = ch
+                break
+            end
+        end
+    end
+
+    -- Header summary badges
+    local badges = {}
+    if active_group then
+        local lbl = tostring(active_group.name or active_group.id)
+        if active_prod then
+            lbl = lbl .. " · " .. tostring(active_prod.name or active_prod.id)
+        else
+            lbl = lbl .. " · 最高难度"
+        end
+        table.insert(badges, { text = lbl, tone = "indigo" })
+    elseif sel_scen ~= "auto" then
+        table.insert(badges, { text = "剧本 " .. sel_scen, tone = "indigo" })
+    else
+        table.insert(badges, { text = "剧本 自动", tone = "neutral" })
+    end
+
+    if active_card then
+        table.insert(badges, {
+            text = string.format("%s · %s", tostring(active_card.characterName or sel_char_id), tostring(active_card.name or sel_card_id)),
+            tone = "rose",
+        })
+    elseif active_char then
+        table.insert(badges, {
+            text = tostring(active_char.name or sel_char_id) .. " · 自动最强卡",
+            tone = "rose",
+        })
+    elseif sel_char_id ~= "" then
+        table.insert(badges, { text = "角色 " .. sel_char_id, tone = "rose" })
+    else
+        table.insert(badges, { text = "角色 游戏默认", tone = "neutral" })
+    end
+
+    local children = {}
+
+    if not has_catalog then
+        table.insert(children, {
+            type = "notice",
+            tone = "sky",
+            title = "等待同步游戏剧本与角色目录",
+            text = "连接游戏并部署最新 GakumasPilotBridge 插件后，此处将实时加载全部培育剧本/难度与已拥有的 P 偶像卡供一键点选。",
+        })
+    else
+        -- 1. Scenario group selector
+        local group_opts = {
+            { value = "", label = "自动（跟随当前）" },
+        }
+        for _, g in ipairs(groups) do
+            local label = tostring(g.name or g.id)
+            if g.unlocked == false then
+                label = label .. " [未解锁]"
+            end
+            table.insert(group_opts, {
+                value = tostring(g.id),
+                label = label,
+            })
+        end
+        table.insert(children, {
+            type = "select",
+            label = "1. 培育剧本",
+            value = active_group and tostring(active_group.id) or "",
+            action = "set_produce_group",
+            options = group_opts,
+        })
+
+        -- 2. Difficulty / specific produce selector for active group
+        if active_group and type(active_group.produces) == "table" and #active_group.produces > 0 then
+            local prod_opts = {
+                { value = "", label = "自动（最高已解锁难度）" },
+            }
+            for _, p in ipairs(active_group.produces) do
+                local ap = tonumber(p.actionPoint) or 0
+                local lbl = tostring(p.name or p.id)
+                if ap > 0 then
+                    lbl = string.format("%s (AP %d)", lbl, ap)
+                end
+                if p.unlocked == false then
+                    lbl = lbl .. " [未解锁]"
+                end
+                table.insert(prod_opts, {
+                    value = tostring(p.id),
+                    label = lbl,
+                })
+            end
+            table.insert(children, {
+                type = "select",
+                label = "2. 难度 / 路线",
+                value = active_prod and tostring(active_prod.id) or "",
+                action = "set_produce_id",
+                payload = {
+                    produceGroupId = tostring(active_group.id),
+                    scenarioKey = tostring(active_group.scenarioKey or "auto"),
+                },
+                options = prod_opts,
+            })
+        end
+
+        table.insert(children, { type = "divider" })
+
+        -- 3. Character filter pills
+        local char_pills = {
+            {
+                text = "不指定（沿用默认）",
+                tone = (sel_char_id == "" and sel_card_id == "") and "rose" or "neutral",
+                highlight = (sel_char_id == "" and sel_card_id == ""),
+                action = "set_target_character",
+                payload = { characterId = "" },
+            },
+        }
+        for _, ch in ipairs(chars) do
+            local cid = tostring(ch.id or "")
+            local is_sel = (cid == sel_char_id)
+            table.insert(char_pills, {
+                text = tostring(ch.name or cid),
+                sub = tostring(tonumber(ch.ownedCardCount) or 0),
+                tone = is_sel and "rose" or "neutral",
+                highlight = is_sel,
+                action = "set_target_character",
+                payload = { characterId = cid },
+            })
+        end
+        table.insert(children, {
+            type = "pills",
+            label = string.format("3. 选择培育角色（已拥有 %d 名角色 · %d 张 P 偶像卡）", #chars, #cards),
+            pills = char_pills,
+        })
+
+        -- 4. P-Idol card picker for selected character
+        if sel_char_id ~= "" then
+            local card_tiles = {
+                {
+                    tag = "AUTO",
+                    title = "自动选择最强卡",
+                    subtitle = "按稀有度 > 特训 > 才能开花自动选取",
+                    tone = (sel_card_id == "") and "indigo" or "neutral",
+                    highlight = (sel_card_id == ""),
+                    action = "set_target_idol_card",
+                    payload = { characterId = sel_char_id, idolCardId = "" },
+                },
+            }
+            for _, c in ipairs(cards) do
+                if tostring(c.characterId or "") == sel_char_id then
+                    local cid = tostring(c.idolCardId or "")
+                    local is_sel = (cid == sel_card_id)
+                    local rar = string.upper(tostring(c.rarity or ""))
+                    local plan = tostring(c.planLabel or c.planType or "")
+                    local badges_c = {
+                        { text = rar, tone = rarity_tone(rar) },
+                    }
+                    if plan ~= "" then
+                        table.insert(badges_c, { text = plan, tone = plan_tone(plan) })
+                    end
+                    if is_sel then
+                        table.insert(badges_c, { text = "已选", tone = "emerald" })
+                    end
+                    table.insert(card_tiles, {
+                        tag = string.format("★%d · 特训%d", tonumber(c.levelLimitRank) or 0, tonumber(c.potentialRank) or 0),
+                        title = tostring(c.name or cid),
+                        subtitle = string.format("Vo %d / Da %d / Vi %d · HP %d",
+                            tonumber(c.vocal) or 0, tonumber(c.dance) or 0, tonumber(c.visual) or 0, tonumber(c.stamina) or 0),
+                        badges = badges_c,
+                        tone = is_sel and "indigo" or "neutral",
+                        highlight = is_sel,
+                        action = "set_target_idol_card",
+                        payload = { characterId = sel_char_id, idolCardId = cid },
+                    })
+                end
+            end
+            table.insert(children, {
+                type = "tile_grid",
+                columns = 3,
+                label = string.format("4. 选择 %s 的 P 偶像卡（点击即保存）", tostring(active_char and active_char.name or sel_char_id)),
+                tiles = card_tiles,
+            })
+        end
+    end
+
+    -- Live preparation state banner when currently on setup screens
+    if prep and (prep.topOpen or prep.idolSelectOpen or prep.supportSelectOpen or prep.memorySelectOpen or prep.startConfirmOpen) then
+        local stage_text = tostring(prep.screenState or "")
+        if prep.idolSelectOpen then
+            stage_text = string.format(
+                "偶像选择画面 · %s · 当前选中 [%s]",
+                tostring(prep.selectedProduceName or prep.selectedProduceId or ""),
+                tostring(prep.selectedIdolCardName or prep.selectedIdolCardId or "-")
+            )
+            if prep.selectedIdolDisabled then
+                stage_text = stage_text .. " (不可用: " .. tostring(prep.selectedIdolDisableReason or "") .. ")"
+            end
+        elseif prep.topOpen then
+            stage_text = "培育首页 ProduceTop · 当前聚焦 " .. tostring(prep.currentProduceGroupId or "-")
+        elseif prep.supportSelectOpen then
+            stage_text = "支援卡编成画面（剧本与角色已确认）"
+        elseif prep.memorySelectOpen then
+            stage_text = "回忆编成画面"
+        elseif prep.startConfirmOpen then
+            stage_text = "最终培育确认画面"
+        end
+        table.insert(children, {
+            type = "banner",
+            label = "当前游戏准备进度：",
+            text = stage_text,
+        })
+    end
+
+    return {
+        type = "card",
+        title = "开局剧本 & 角色选择",
+        subtitle = "配置开新局时自动选中的剧本、难度与 P 偶像卡（点选即自动保存）",
+        badges = badges,
+        children = children,
+    }
+end
+
 M.ui = {
     title = "培育 & 考试",
     subtitle = "Open-GNRPA 实时求解",
@@ -442,13 +910,14 @@ M.ui = {
     placement = "sidebar",
     order = 10,
     pollMs = 2200,
-    liveReaders = { "produce_state", "exam_state" },
+    liveReaders = { "produce_state", "exam_state", "produce_catalog" },
 
     render = function(ctx)
         local cfg = ctx.config or {}
         local live = ctx.live or {}
         local ps = type(live.produce_state) == "table" and live.produce_state or nil
         local ex = type(live.exam_state) == "table" and live.exam_state or nil
+        local cat = type(live.produce_catalog) == "table" and live.produce_catalog or nil
         local sess = type(ctx.examSession) == "table" and ctx.examSession or {}
         local all_scripts = type(ctx.scripts) == "table" and ctx.scripts or {}
 
@@ -797,7 +1266,7 @@ M.ui = {
                                     label = "预算",
                                     value = budget_ms,
                                     min = 50,
-                                    max = 1500,
+                                    max = 30000,
                                     step = 50,
                                     unit = "ms",
                                     action = "set_budget",
@@ -813,6 +1282,14 @@ M.ui = {
                                     label = "启动培育闭环",
                                     tone = "rose",
                                     action = "run_produce",
+                                    needsGame = true,
+                                    exclusive = true,
+                                },
+                                {
+                                    type = "button",
+                                    label = "选剧本 & 角色",
+                                    tone = "sky",
+                                    action = "prepare_select",
                                     needsGame = true,
                                     exclusive = true,
                                 },
@@ -841,6 +1318,8 @@ M.ui = {
                         },
                     },
                 },
+                -- Scenario & Character/Idol Setup Card
+                build_setup_card(cfg, cat),
                 -- 5 + 7 Split: Produce State + Exam Tactical Board
                 {
                     type = "split",
@@ -879,12 +1358,80 @@ M.ui = {
 
         if action == "set_scenario" then
             cfg.scenario = tostring(payload.value or "auto")
+            cfg.produceGroupId = ""
+            cfg.produceId = ""
             pilot.config.save(M.configNamespace, cfg)
             return { message = "培育剧本已设为 " .. cfg.scenario, tone = "success" }
         end
 
+        if action == "set_produce_group" then
+            local gid = tostring(payload.value or "")
+            cfg.produceGroupId = gid
+            cfg.produceId = ""
+            if gid == "" then
+                cfg.scenario = "auto"
+            else
+                local ok_c, cat = pcall(pilot.read.produce_catalog)
+                if ok_c and type(cat) == "table" and type(cat.groups) == "table" then
+                    for _, g in ipairs(cat.groups) do
+                        if tostring(g.id) == gid and type(g.scenarioKey) == "string" and g.scenarioKey ~= "" then
+                            cfg.scenario = g.scenarioKey
+                            break
+                        end
+                    end
+                end
+            end
+            pilot.config.save(M.configNamespace, cfg)
+            return { message = gid ~= "" and ("已选择剧本组 " .. gid) or "已切换为自动剧本", tone = "success" }
+        end
+
+        if action == "set_produce_id" then
+            local pid = tostring(payload.value or "")
+            cfg.produceId = pid
+            if type(payload.produceGroupId) == "string" and payload.produceGroupId ~= "" then
+                cfg.produceGroupId = payload.produceGroupId
+            end
+            if type(payload.scenarioKey) == "string" and payload.scenarioKey ~= "" then
+                cfg.scenario = payload.scenarioKey
+            end
+            pilot.config.save(M.configNamespace, cfg)
+            return { message = pid ~= "" and ("已选定难度/剧本 " .. pid) or "已设为自动最高难度", tone = "success" }
+        end
+
+        if action == "set_target_character" then
+            local cid = tostring(payload.characterId or payload.value or "")
+            if cid == "" or cfg.targetCharacterId ~= cid then
+                cfg.targetCharacterId = cid
+                cfg.targetIdolCardId = ""
+            end
+            pilot.config.save(M.configNamespace, cfg)
+            return { message = cid ~= "" and ("目标角色已设为 " .. cid) or "已取消指定角色（沿用默认）", tone = "success" }
+        end
+
+        if action == "set_target_idol_card" then
+            local cid = tostring(payload.characterId or cfg.targetCharacterId or "")
+            local card_id = tostring(payload.idolCardId or payload.value or "")
+            cfg.targetCharacterId = cid
+            cfg.targetIdolCardId = card_id
+            pilot.config.save(M.configNamespace, cfg)
+            return {
+                message = card_id ~= "" and ("目标 P 偶像卡已设为 " .. card_id) or "已设为该角色自动最强卡",
+                tone = "success",
+            }
+        end
+
+        if action == "prepare_select" then
+            local resolved = config.resolve(nil, nil)
+            local res = prepare.select_scenario_and_idol(resolved, { confirmIdol = true })
+            return {
+                message = tostring(res and res.message or (res and res.ok and "已完成剧本与角色选择" or "选择剧本/角色失败")),
+                tone = (res and res.ok) and "success" or "error",
+                result = res,
+            }
+        end
+
         if action == "set_budget" then
-            local b = math.max(50, math.min(5000, tonumber(payload.value) or 350))
+            local b = math.max(50, math.min(30000, tonumber(payload.value) or 350))
             cfg.solverBudgetMs = b
             pilot.config.save(M.configNamespace, cfg)
             return { message = string.format("求解预算已更新为 %dms", b), tone = "info" }
@@ -896,10 +1443,10 @@ M.ui = {
         end
 
         if action == "solve_preview" then
-            local res = pilot.solver.solve_live_exam({
-                mode = cfg.solverMode or "open-gnrpa",
-                budgetMs = tonumber(cfg.solverBudgetMs) or 350,
-            })
+            local ex = pilot.read.exam_state()
+            local resolved = config.resolve(cfg, nil)
+            local solve_opts = exam_loop.build_solve_opts(ex, resolved)
+            local res = pilot.solver.solve_live_exam(solve_opts)
             return {
                 message = string.format(
                     "求解建议: %s · %.1fms",
@@ -936,9 +1483,12 @@ M.ui = {
                 run_args.scenario = cfg.scenario
             end
             local res = M.run({ args = run_args })
+            local ok = res and res.ok ~= false
             return {
-                message = res and res.completed and "本局培育已完成！" or "培育流程已结束",
-                tone = "success",
+                message = (not ok)
+                    and tostring(res and res.message or "培育流程失败")
+                    or (res and res.completed and "本局培育已完成！" or "培育流程已结束"),
+                tone = ok and "success" or "error",
                 result = res,
             }
         end

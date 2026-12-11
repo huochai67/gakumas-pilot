@@ -21,6 +21,8 @@ local function score_reward(r, cfg, drinkLimitWarning)
         if drinkLimitWarning then
             score = score - 15
         end
+    elseif rt:find("Item") then
+        score = score + 20
     end
     return score
 end
@@ -43,12 +45,30 @@ function M.handle_reward(rw, cfg)
         end
     end
 
-    -- Only reroll when all offered choices are very weak (e.g. only N / trouble cards)
-    if bestScore < 11 and rw.rerollEnabled then
+    -- Only reroll skill-card rewards when all offered choices are very weak (e.g. only N / trouble cards)
+    local isCardReward = tostring(rw.rewardType or ""):find("Card") ~= nil
+    if isCardReward and bestScore < 11 and rw.rerollEnabled then
         pilot.log(string.format("[produce.reward] best score %.1f too low -> reroll", bestScore))
         pilot.act.produce_reward_action({ action = "reroll", index = bestIdx })
         pilot.sleep(700)
         return true, "rerolled reward"
+    end
+
+    -- If Skip is already checked and ready to confirm, submit it directly (index=0 so we don't re-select a slot)
+    if rw.skipChecked and rw.receiveEnabled and rw.receiveReady ~= false then
+        local firstId = (rewards[1] and rewards[1].id) or ""
+        pilot.log("[produce.reward] confirming already-checked skip")
+        pilot.act.produce_reward_action({ action = "receive", index = 0 })
+        pilot.sleep(500)
+        pcall(function() pilot.wait.loading_done(10000) end)
+        for _ = 1, 10 do
+            local chk = pilot.read.produce_reward()
+            if not chk or not chk.active then break end
+            local curId = (chk.rewards and chk.rewards[1] and chk.rewards[1].id) or ""
+            if curId ~= firstId then break end
+            pilot.sleep(300)
+        end
+        return true, "confirmed skipped reward"
     end
 
     pilot.log(string.format("[produce.reward] selecting #%d %s (score=%.1f)", bestIdx, bestName, bestScore))
@@ -57,14 +77,51 @@ function M.handle_reward(rw, cfg)
 
     local after = pilot.read.produce_reward()
     if after and after.active then
-        if after.receiveEnabled then
-            pilot.act.produce_reward_action({ action = "receive", index = bestIdx })
-            pilot.sleep(500)
-            return true, "received reward #" .. tostring(bestIdx) .. " " .. bestName
-        elseif after.skipVisible then
-            pilot.act.produce_reward_action({ action = "skip", index = 0 })
-            pilot.sleep(500)
-            return true, "skipped unreceivable reward"
+        local firstId = (after.rewards and after.rewards[1] and after.rewards[1].id) or ""
+        if after.receiveEnabled and after.receiveReady == false then
+            for _ = 1, 6 do
+                pilot.sleep(250)
+                after = pilot.read.produce_reward()
+                if not after or not after.active or after.receiveReady ~= false or not after.receiveEnabled then
+                    break
+                end
+            end
+        end
+        if after and after.active then
+            if after.receiveEnabled and after.receiveReady ~= false then
+                pilot.act.produce_reward_action({ action = "receive", index = bestIdx })
+                pilot.sleep(500)
+                pcall(function() pilot.wait.loading_done(10000) end)
+                -- Wait for this reward offer view to dismiss or change so we never double-submit receive (Error 1001)!
+                for _ = 1, 10 do
+                    local chk = pilot.read.produce_reward()
+                    if not chk or not chk.active then break end
+                    local curId = (chk.rewards and chk.rewards[1] and chk.rewards[1].id) or ""
+                    if curId ~= firstId then break end
+                    pilot.sleep(300)
+                end
+                return true, "received reward #" .. tostring(bestIdx) .. " " .. bestName
+            elseif after.receiveEnabled == false and after.skipVisible and after.skipReady ~= false then
+                pilot.log("[produce.reward] receive disabled -> toggling skip & confirming (index=0)")
+                pilot.act.produce_reward_action({ action = "skip", index = 0 })
+                pilot.sleep(250)
+                local afterSkip = pilot.read.produce_reward()
+                if afterSkip and afterSkip.active and afterSkip.receiveEnabled and afterSkip.receiveReady ~= false then
+                    pilot.act.produce_reward_action({ action = "receive", index = 0 })
+                end
+                pilot.sleep(500)
+                pcall(function() pilot.wait.loading_done(10000) end)
+                for _ = 1, 10 do
+                    local chk = pilot.read.produce_reward()
+                    if not chk or not chk.active then break end
+                    local curId = (chk.rewards and chk.rewards[1] and chk.rewards[1].id) or ""
+                    if curId ~= firstId then break end
+                    pilot.sleep(300)
+                end
+                return true, "skipped unreceivable reward"
+            else
+                return false, "reward button not ready"
+            end
         end
     end
     return true, "reward selected"
@@ -72,8 +129,14 @@ end
 
 function M.has_ready_event_choice(ev)
     if not ev or not ev.active or not ev.choices then return false end
+    if ev.isEventExecuting == true or ev.isEventExecuted == true or ev.isBusy == true then
+        return false
+    end
+    if ev.choicesReady == false then
+        return false
+    end
     for _, c in ipairs(ev.choices) do
-        if (c.index or 0) >= 1 and c.active ~= false and c.valid ~= false and c.disabled ~= true then
+        if (c.index or 0) >= 1 and c.active ~= false and c.valid ~= false and c.disabled ~= true and c.ready ~= false then
             return true
         end
     end
@@ -91,7 +154,7 @@ function M.handle_event(ev, ps)
     local bestLabel = ""
 
     for _, c in ipairs(choices) do
-        if (c.index or 0) >= 1 and c.active ~= false and c.valid ~= false and c.disabled ~= true then
+        if (c.index or 0) >= 1 and c.active ~= false and c.valid ~= false and c.disabled ~= true and c.ready ~= false then
             local score = 0
             local badge = tostring(c.badge or "")
             local text = tostring(c.text or "")
@@ -138,8 +201,23 @@ function M.handle_event(ev, ps)
     end
 
     pilot.log(string.format("[produce.event] choosing #%d %s (score=%.1f)", bestIdx, bestLabel, bestScore))
-    pilot.act.produce_event_choose({ index = bestIdx })
-    pilot.sleep(700)
+    local res = pilot.act.produce_event_choose({ index = bestIdx })
+    local msg = tostring(res and res.message or "")
+    pilot.log("[produce.event] -> " .. msg)
+    if not msg:find("execution requested") then
+        pilot.sleep(500)
+        return false, msg
+    end
+    -- Wait for server request & animation to consume the choice so we never double-submit StepEvent (Error 1001)!
+    pilot.sleep(600)
+    pcall(function() pilot.wait.loading_done(10000) end)
+    for _ = 1, 12 do
+        local chk = pilot.read.produce_event()
+        if not chk or not chk.active or chk.isEventExecuted == true or chk.choicesReady == false then
+            break
+        end
+        pilot.sleep(300)
+    end
     return true, "chose event #" .. tostring(bestIdx)
 end
 
@@ -167,17 +245,34 @@ function M.handle_shop(shop, cfg)
             if want then
                 pilot.log(string.format("[produce.shop] buying #%d (pos=%d) %s (%d PP)", it.index or 0, it.position or 0, it.name or "?", price))
                 local res = pilot.act.produce_shop_buy({ index = it.index or 0 })
-                pilot.log("[produce.shop] -> " .. tostring(res and res.message or ""))
-                pilot.sleep(700)
-                local st = pilot.state()
-                if st.layersActive then
-                    pilot.act.sheet_confirm()
-                    pilot.sleep(1200)
+                local msg = tostring(res and res.message or "")
+                pilot.log("[produce.shop] -> " .. msg)
+                if not msg:find("produce shop buy clicked") then
+                    pilot.sleep(500)
+                    break
+                end
+                -- Wait for ScheduleShopConfirmSheetPresenter to open cleanly before confirming
+                local confirmed = false
+                for _ = 1, 8 do
+                    pilot.sleep(350)
+                    local st = pilot.state()
+                    if st.errorSheetActive then break end
+                    if st.layersActive and tostring(st.topLayer or ""):find("Confirm") then
+                        pilot.sleep(350)
+                        local cf = pilot.act.sheet_confirm()
+                        pilot.log("[produce.shop] confirm -> " .. tostring(cf and cf.message or ""))
+                        confirmed = true
+                        break
+                    end
+                end
+                if confirmed then
+                    pilot.sleep(800)
                     pcall(function() pilot.wait.loading_done(10000) end)
                 end
-                -- Clear any acquisition overlay / DrinkMax sheet before next purchase
-                for _ = 1, 3 do
+                -- Clear any acquisition overlay / DrinkMax sheet before next action
+                for _ = 1, 4 do
                     local st2 = pilot.state()
+                    if st2.errorSheetActive then break end
                     if st2.layersActive and tostring(st2.topLayer or ""):find("ProduceDrinkMax") then
                         pilot.act.produce_drink_max_discard({ index = 0 })
                         pilot.sleep(800)
@@ -231,22 +326,66 @@ function M.handle_outing(outing, ps)
     end
 
     pilot.log(string.format("[produce.outing] choosing %s (%s)", tostring(best.type), tostring(best.name)))
-    pilot.act.produce_outing_choose({ businessType = best.type, index = best.index or 1 })
-    pilot.sleep(900)
+    local res = pilot.act.produce_outing_choose({ businessType = best.type, index = best.index or 1 })
+    local msg = tostring(res and res.message or "")
+    pilot.log("[produce.outing] -> " .. msg)
+    if not res or not msg:find("requested", 1, true) then
+        pilot.warn("[produce.outing] choose failed: " .. (msg ~= "" and msg or "empty response"))
+        return false, msg ~= "" and msg or "produce_outing_choose failed"
+    end
+    pilot.sleep(700)
+    pcall(function() pilot.wait.loading_done(10000) end)
+    for _ = 1, 12 do
+        local chk = pilot.read.produce_outing()
+        if not chk or not chk.outingScreenOpen then break end
+        pilot.sleep(300)
+    end
     return true, "outing chose " .. tostring(best.type)
 end
 
-function M.handle_customize(cards)
-    pilot.log("[produce.customize] executing customize or exiting")
-    local res = pilot.act.produce_customize_choose({ customizeIndex = 0 })
-    pilot.sleep(700)
-    if res and tostring(res.message or ""):find("no customize") then
-        pilot.act.produce_shop_exit()
-    else
-        pilot.act.sheet_confirm()
+function M.handle_customize(cards, forceExit)
+    local phase = tostring((cards and cards.customizePhase) or "unknown")
+    if not forceExit and cards and cards.customizeListReady == false and not cards.overlayOpen
+        and (phase == "select_card" or phase == "transition") then
+        pilot.log("[produce.customize] customize list not ready yet -> waiting")
+        pilot.sleep(450)
+        return false, "customize list not ready"
     end
-    pilot.sleep(600)
-    return true, "customize handled"
+    local remain = (cards and cards.remainingCustomizeCount) or -1
+    local affordable = (cards and cards.affordableCardCount) or 0
+    local idx = 0
+    if forceExit or remain == 0 or (phase == "select_card" and affordable == 0) then
+        idx = -1
+    end
+    pilot.log(string.format("[produce.customize] phase=%s remain=%d affordable=%d idx=%d", phase, remain, affordable, idx))
+    local res = pilot.act.produce_customize_choose({ customizeIndex = idx })
+    local msg = tostring(res and res.message or "")
+    pilot.log("[produce.customize] -> " .. msg)
+
+    if msg:find("no customize") then
+        pilot.act.produce_shop_exit()
+        pilot.sleep(700)
+    elseif msg:find("execute") or msg:find("go_next") or msg:find("GoNextAsync") or msg:find("completed") then
+        -- Wait for confirmation sheet (e.g. ProduceReferenceConfirmSheet / exit confirm) or loading
+        for _ = 1, 5 do
+            pilot.sleep(350)
+            local st = pilot.state()
+            if st.errorSheetActive then break end
+            if st.layersActive and st.topLayer and st.topLayer ~= "(none)" then
+                pilot.log("[produce.customize] confirming sheet: " .. tostring(st.topLayer))
+                pilot.act.sheet_confirm()
+                pilot.sleep(700)
+                break
+            end
+            if st.loading then break end
+        end
+        pcall(function() pilot.wait.loading_done(10000) end)
+        pilot.sleep(500)
+    else
+        -- Card selection / Proceed / Option selection / Back animation settle
+        pilot.sleep(550)
+    end
+    return true, msg
 end
 
 return M

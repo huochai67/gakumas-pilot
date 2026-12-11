@@ -194,6 +194,8 @@ export interface SduiTileItem {
   muted?: boolean;
   strikethrough?: boolean;
   highlight?: boolean;
+  action?: string;
+  payload?: Record<string, unknown>;
 }
 
 export interface SduiNode {

@@ -16,7 +16,10 @@ use crate::config::PilotConfig;
 use crate::error::{PilotError, PilotResult};
 use crate::guard::{ActionRequest, SafetyGuard};
 use crate::master::{MasterManager, MasterMeta};
-use crate::solver::{ExamSolveRequest, ExamSolveResult, LiveExamStepOptions, SolverService};
+use crate::solver::{
+    validate_live_exam_step_options, ExamSolveRequest, ExamSolveResult, LiveExamStepOptions,
+    SolverService,
+};
 use crate::state::StateStore;
 use crate::trace::TraceRecorder;
 
@@ -270,16 +273,18 @@ impl PilotEngine {
                     }
                 }
                 let post_state = self.state.current();
-                let _ = self.tracer.record_step(
-                    source,
-                    method,
-                    params,
-                    true,
-                    elapsed_ms,
-                    &post_state,
-                    None,
-                    "ok".into(),
-                );
+                if source != "ui-render" {
+                    let _ = self.tracer.record_step(
+                        source,
+                        method,
+                        params,
+                        true,
+                        elapsed_ms,
+                        &post_state,
+                        None,
+                        "ok".into(),
+                    );
+                }
                 Ok(resp.result)
             }
             Ok(resp) => {
@@ -585,6 +590,8 @@ impl PilotEngine {
         exam_state: Value,
         opts: LiveExamStepOptions,
     ) -> PilotResult<ExamSolveResult> {
+        validate_live_exam_step_options(&opts)?;
+
         let turn = exam_state
             .get("currentTurn")
             .and_then(Value::as_i64)
@@ -598,7 +605,58 @@ impl PilotEngine {
 
         if self.ensure_master_loaded().await.is_ok() && self.master.is_loaded() {
             match self.solver.step_live_exam(exam_state.clone(), opts.clone()).await {
-                Ok(res) => return Ok(res),
+                Ok(res) => {
+                    let post_state = self.state.current();
+                    let drift = res
+                        .raw
+                        .get("driftReason")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    let score_diff = res.raw.get("scoreDiff").and_then(Value::as_i64);
+                    let mut summary = match &drift {
+                        Some(d) => format!("{} drift={d}", res.source),
+                        None => res.source.clone(),
+                    };
+                    if let Some(sd) = score_diff.filter(|&d| d != 0) {
+                        summary.push_str(&format!(" scoreDiff={sd:+}"));
+                    }
+                    let planned_lesson_mult_permil =
+                        res.raw.get("plannedLessonMult").and_then(Value::as_f64);
+                    let planned_mult = planned_lesson_mult_permil.map(|p| 1.0 + p / 1000.0);
+                    let _ = self.tracer.record_step(
+                        "solver",
+                        "solver_step",
+                        json!({
+                            "turn": turn,
+                            "score": exam_state.get("score").and_then(Value::as_i64).unwrap_or(0),
+                            "plannedScore": res.raw.get("plannedScore"),
+                            "scoreDiff": score_diff,
+                            "stamina": exam_state.get("stamina").and_then(Value::as_i64).unwrap_or(0),
+                            "plannedStamina": res.raw.get("plannedStamina"),
+                            "conc": exam_state.pointer("/statusValues/lessonBuff").and_then(Value::as_i64).unwrap_or(0),
+                            "plannedConc": res.raw.get("plannedConc"),
+                            "good": exam_state.pointer("/statusValues/parameterBuffTurn").and_then(Value::as_i64).unwrap_or(0),
+                            "plannedGood": res.raw.get("plannedGood"),
+                            "plannedExcellent": res.raw.get("plannedExcellent"),
+                            "mult": exam_state.pointer("/statusValues/lessonParameterMultiple"),
+                            "plannedMult": planned_mult,
+                            "plannedLessonMultPermil": res.raw.get("plannedLessonMult"),
+                            "plays": exam_state.get("turnCardPlayCount").and_then(Value::as_i64).unwrap_or(0),
+                            "add": exam_state.get("playableValueAddCount").and_then(Value::as_i64).unwrap_or(0),
+                            "playEnd": exam_state.get("isTurnCardPlayEnd").and_then(Value::as_bool).unwrap_or(false),
+                            "action": res.action,
+                            "card": res.raw.get("actionCardId"),
+                            "expectedScore": res.expected_score,
+                            "expectedStamina": res.raw.get("stamina").or_else(|| res.raw.get("expectedStamina")),
+                        }),
+                        true,
+                        res.elapsed_ms.round() as u64,
+                        &post_state,
+                        None,
+                        summary,
+                    );
+                    return Ok(res);
+                }
                 Err(e) => {
                     warn!("seedlock solver fallback triggered on turn {turn}: {e}");
                     let fallback = self.fallback_exam_decision(&exam_state, select_active, &e.to_string()).await;
@@ -709,5 +767,35 @@ impl PilotEngine {
 
     pub fn export_bundle(&self, run_id: Option<&str>, out_path: Option<&Path>) -> PilotResult<PathBuf> {
         self.tracer.export_bundle(run_id, out_path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::MockBackend;
+
+    #[tokio::test]
+    async fn solve_exam_state_propagates_invalid_ismcts_target_score_error() {
+        let tmp = std::env::temp_dir().join(format!("gkpilot-engine-test-{}", uuid::Uuid::new_v4()));
+        let mut cfg = PilotConfig::default();
+        cfg.runs_dir = tmp.clone();
+        cfg.master_pack_path = tmp.join("missing.gkmp");
+
+        let engine = PilotEngine::new(cfg, Arc::new(MockBackend::new()), HandoffMode::CliFailFast)
+            .unwrap();
+        let err = engine
+            .solve_exam_state(
+                json!({ "active": true, "currentTurn": 1, "hand": [] }),
+                LiveExamStepOptions {
+                    mode: "ismcts".into(),
+                    target_score: Some(2000),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(err.to_string().contains("ismcts"));
     }
 }

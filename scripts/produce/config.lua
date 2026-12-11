@@ -12,8 +12,8 @@ M.schema = {
         key = "scenario",
         label = "目标培育剧本",
         type = "select",
-        section = "考试求解器",
-        description = "选择 auto 将自动根据当前进行中的培育识别初 / N.I.A / H.I.F 预设参数。",
+        section = "开局配置",
+        description = "选择 auto 将自动根据当前进行中的培育识别初 / N.I.A / H.I.F 预设参数；若已选择具体剧本 ID 将自动同步。",
         default = "auto",
         options = {
             { value = "auto", label = "自动识别" },
@@ -21,6 +21,58 @@ M.schema = {
             { value = "nia", label = "N.I.A" },
             { value = "hif", label = "H.I.F" },
         },
+    },
+    {
+        key = "produceGroupId",
+        label = "目标剧本组 ID",
+        type = "string",
+        section = "开局配置",
+        description = "连接游戏后建议在「培育 & 考试」页面直接点选剧本组与难度；留空时按目标培育剧本自动匹配。",
+        placeholder = "留空则自动匹配…",
+        default = "",
+    },
+    {
+        key = "produceId",
+        label = "目标难度 / 剧本 ID",
+        type = "string",
+        section = "开局配置",
+        description = "指定具体难度（如 レギュラー / プロ / マスター / レジェンド）对应的 ProduceId；留空时自动选择该剧本组最高已解锁难度。",
+        placeholder = "留空则自动选择最高已解锁难度…",
+        default = "",
+    },
+    {
+        key = "targetCharacterId",
+        label = "目标培育角色",
+        type = "select",
+        section = "开局配置",
+        description = "开新局时自动选中的角色；若未指定下方 P 偶像卡 ID，将自动选择该角色稀有度与特训等级最高的卡。",
+        default = "",
+        options = {
+            { value = "", label = "不指定（沿用游戏默认）" },
+            { value = "hski", label = "花海 咲季 (hski)" },
+            { value = "ttmr", label = "月村 手毬 (ttmr)" },
+            { value = "fktn", label = "藤田 ことね (fktn)" },
+            { value = "amao", label = "有村 麻央 (amao)" },
+            { value = "kllj", label = "葛城 リーリヤ (kllj)" },
+            { value = "kcna", label = "倉本 千奈 (kcna)" },
+            { value = "ssmk", label = "紫雲 清夏 (ssmk)" },
+            { value = "shro", label = "篠澤 広 (shro)" },
+            { value = "hrnm", label = "姫崎 莉波 (hrnm)" },
+            { value = "hume", label = "花海 佑芽 (hume)" },
+            { value = "jsna", label = "十王 星南 (jsna)" },
+            { value = "hmsz", label = "秦谷 美鈴 (hmsz)" },
+            { value = "atbm", label = "雨夜 燕 (atbm)" },
+            { value = "hkne", label = "氷渡 香名江 (hkne)" },
+        },
+    },
+    {
+        key = "targetIdolCardId",
+        label = "目标 P 偶像卡 ID",
+        type = "string",
+        section = "开局配置",
+        description = "连接游戏后建议在「培育 & 考试」页面直接点选已有 P 偶像卡；留空时自动选择该角色最强卡。",
+        placeholder = "留空则按角色自动选择最强卡…",
+        default = "",
     },
     {
         key = "solverMode",
@@ -42,9 +94,47 @@ M.schema = {
         section = "考试求解器",
         description = "12 回合 N.I.A / H.I.F 建议 1200-1500ms 以解锁 Level 3 GNRPA。",
         default = 350,
-        min = 100,
-        max = 5000,
+        min = 50,
+        max = 30000,
         step = 50,
+    },
+    {
+        key = "lessonUseDrinks",
+        label = "课程允许使用饮料",
+        type = "boolean",
+        section = "考试求解器",
+        description = "关闭时不向求解器传入饮料，课程纯靠手牌达成上限分并最大化剩余体力。",
+        default = false,
+    },
+    {
+        key = "midtermTargetScore",
+        label = "期中目标分 (0=冲最高分)",
+        type = "integer",
+        section = "考试求解器",
+        description = "设为 >0 时启用规定分最小体力消耗搜索，达标后优先保留体力；设为 0 则冲最高分。",
+        default = 0,
+        min = 0,
+        max = 100000,
+        step = 100,
+    },
+    {
+        key = "midtermUseDrinks",
+        label = "期中允许使用饮料",
+        type = "boolean",
+        section = "考试求解器",
+        description = "关闭时期中不传饮料，纯靠手牌达标或冲分，保留饮料到期末。",
+        default = false,
+    },
+    {
+        key = "finalTargetScore",
+        label = "期末目标分 (0=冲最高分)",
+        type = "integer",
+        section = "考试求解器",
+        description = "设为 >0 时达标即转为保体力模式；默认 0 冲极限高分。",
+        default = 0,
+        min = 0,
+        max = 200000,
+        step = 500,
     },
     {
         key = "skipUnreadStory",
@@ -126,12 +216,22 @@ M.schema = {
 }
 
 M.defaults = {
+    -- New-run setup selection
+    produceGroupId = "",
+    produceId = "",
+    targetCharacterId = "",
+    targetIdolCardId = "",
+
     -- Exam solver backend:
     --   "open-gnrpa" (default, direct live-memory full-info board via exact randomState + deck, zero seed scan)
     --   "seedlock-fast" (Zero-NN blind seed-locking on Auditions + auto open-gnrpa on Lessons)
     --   "ismcts"
     solverMode = "open-gnrpa",
     solverBudgetMs = 350,
+    lessonUseDrinks = false,
+    midtermTargetScore = 0,
+    midtermUseDrinks = false,
+    finalTargetScore = 0,
     maxExamActions = 160,
     maxProduceTicks = 600,
     skipUnreadStory = true,
@@ -195,6 +295,11 @@ function M.resolve(args, produceState)
     end
 
     local scen = "hajime"
+    local raw_scen = (args and args.setupScenario) or (args and args.scenario) or (saved and saved.scenario)
+    local setup_scen = "auto"
+    if raw_scen ~= nil and tostring(raw_scen) ~= "" then
+        setup_scen = string.lower(tostring(raw_scen))
+    end
     local explicit_scen = (args and args.scenario) or (saved and saved.scenario)
     if explicit_scen and explicit_scen ~= "" and explicit_scen ~= "auto" then
         scen = string.lower(tostring(explicit_scen))
@@ -225,6 +330,7 @@ function M.resolve(args, produceState)
         end
     end
     cfg.scenario = scen
+    cfg.setupScenario = setup_scen
     return cfg
 end
 

@@ -1,0 +1,293 @@
+-- New-produce setup flow: enter ProduceTop -> select scenario/difficulty -> select character/P-Idol card.
+-- Keeps each screen transition verified via live `produce_prepare_state()` snapshots.
+
+local pilot = require("pilot")
+
+local M = {}
+
+local function now_ms()
+    local ts = pilot and pilot.time and pilot.time.now_local and (pilot.time.now_local() or {}).timestampMs
+    if type(ts) == "number" then
+        return ts
+    end
+    if os and os.time then
+        return os.time() * 1000
+    end
+    if os and os.clock then
+        return math.floor(os.clock() * 1000)
+    end
+    return 0
+end
+
+local function is_produce_state_error(ps)
+    if not ps then
+        return true, "empty response"
+    end
+    local err = ps.error
+    if err ~= nil and tostring(err) ~= "" and not tostring(err):find("no produce in progress", 1, true) then
+        return true, tostring(err)
+    end
+    return false, nil
+end
+
+local function read_produce_state_checked(attempts)
+    local tries = attempts or 3
+    local last_err = "unknown error"
+    for i = 1, tries do
+        local ps = pilot.read.produce_state()
+        local failed, err_msg = is_produce_state_error(ps)
+        if not failed then
+            return ps, nil
+        end
+        last_err = err_msg or last_err
+        if i < tries then
+            pilot.sleep(300)
+        end
+    end
+    return nil, last_err
+end
+
+local function wait_for_prepare(predicate, timeout_ms)
+    local limit = timeout_ms or 12000
+    local start_ms = now_ms()
+    local last_prep = nil
+    while (now_ms() - start_ms) < limit do
+        local st = pilot.state()
+        if st.loading then
+            local rem = math.max(0, math.floor(limit - (now_ms() - start_ms)))
+            if rem > 0 then
+                pcall(pilot.wait.loading_done, math.min(10000, rem))
+            end
+        end
+        last_prep = pilot.read.produce_prepare_state()
+        if last_prep and predicate(last_prep, st) then
+            return true, last_prep
+        end
+        local rem = math.max(0, math.floor(limit - (now_ms() - start_ms)))
+        if rem <= 0 then
+            break
+        end
+        pilot.sleep(math.min(350, rem))
+    end
+    return false, last_prep
+end
+
+local function trim_lower(v)
+    return string.lower(tostring(v or ""):match("^%s*(.-)%s*$"))
+end
+
+local function scenario_matches_prepare(cfg, prep)
+    if not prep or not prep.idolSelectOpen then
+        return false
+    end
+    local want_pid = trim_lower(cfg.produceId)
+    local want_gid = trim_lower(cfg.produceGroupId)
+    local want_scen = trim_lower(cfg.setupScenario)
+    if want_pid ~= "" then
+        return trim_lower(prep.selectedProduceId) == want_pid
+    end
+    if want_gid ~= "" then
+        return trim_lower(prep.selectedProduceGroupId) == want_gid
+    end
+    if want_scen ~= "" and want_scen ~= "auto" then
+        return trim_lower(prep.selectedScenarioKey) == want_scen
+    end
+    return true
+end
+
+--- Navigate to ProduceTop, select configured scenario/difficulty, then select configured character/P-Idol card.
+--- @param cfg table resolved produce config (produceGroupId, produceId, scenario, targetCharacterId, targetIdolCardId)
+--- @param opts table|nil { confirmIdol = true }
+function M.select_scenario_and_idol(cfg, opts)
+    opts = opts or {}
+    local confirm_idol = opts.confirmIdol ~= false
+
+    local ps, ps_err = read_produce_state_checked(3)
+    if ps_err then
+        return {
+            ok = false,
+            stage = "check_produce_state",
+            error = "produce_state_read_failed",
+            message = "produce_state read failed: " .. ps_err,
+        }
+    end
+    if ps and ps.inProgress then
+        return {
+            ok = false,
+            error = "produce_in_progress",
+            message = "当前已有进行中的培育，请先继续或完成当前培育",
+        }
+    end
+
+    local prep0 = pilot.read.produce_prepare_state() or {}
+    if prep0.supportSelectOpen or prep0.memorySelectOpen or prep0.startConfirmOpen then
+        local stage = prep0.startConfirmOpen and "start_confirm"
+            or (prep0.memorySelectOpen and "memory_select" or "support_select")
+        pilot.log("[prepare] already on formation stage=" .. stage .. " -> skipping ProduceTop/idol selection")
+        return {
+            ok = true,
+            alreadyAtFormation = true,
+            stage = stage,
+            message = "已在编成画面（" .. stage .. "），跳过剧本与角色选择",
+        }
+    end
+    local need_scenario = true
+    if prep0.idolSelectOpen and scenario_matches_prepare(cfg, prep0) then
+        pilot.log(string.format(
+            "[prepare] already on ProduceIdolSelect for %s (%s)",
+            tostring(prep0.selectedProduceName or ""), tostring(prep0.selectedProduceId or "")
+        ))
+        need_scenario = false
+    end
+
+    -- Step 1: Enter ProduceTop and pick scenario + difficulty
+    if need_scenario then
+        if not prep0.topOpen then
+            pilot.log("[prepare] entering ProduceTop...")
+            local enter_res = pilot.act.produce_enter()
+            pilot.log("[prepare] produce_enter -> " .. tostring(enter_res and enter_res.message or ""))
+            pilot.sleep(700)
+            local ok_top, prep_top = wait_for_prepare(function(p) return p.topOpen == true end, 15000)
+            if not ok_top then
+                return {
+                    ok = false,
+                    stage = "enter_produce_top",
+                    error = "enter_produce_top_timeout",
+                    message = "未能进入培育首页 (ProduceTop)，当前画面=" .. tostring(prep_top and prep_top.screenState or "?"),
+                }
+            end
+            pilot.sleep(450)
+        end
+
+        local setup_scen = tostring(cfg.setupScenario or "auto")
+        pilot.log(string.format(
+            "[prepare] selecting scenario (group=%s, produceId=%s, setupScenario=%s)",
+            tostring(cfg.produceGroupId or ""),
+            tostring(cfg.produceId or ""),
+            setup_scen
+        ))
+        local scen_res = pilot.act.produce_select_scenario({
+            produceId = tostring(cfg.produceId or ""),
+            produceGroupId = tostring(cfg.produceGroupId or ""),
+            scenario = setup_scen,
+        })
+        local scen_msg = tostring(scen_res and scen_res.message or "")
+        pilot.log("[prepare] produce_select_scenario -> " .. scen_msg)
+        if not scen_msg:find("^scenario selected:") then
+            return {
+                ok = false,
+                stage = "select_scenario",
+                error = scen_msg,
+                message = "选择剧本失败: " .. scen_msg,
+            }
+        end
+
+        pilot.sleep(600)
+        local ok_idol, prep_idol = wait_for_prepare(function(p, st)
+            -- Auto-confirm any informational/tutorial sheet popped on entering a scenario
+            if st and st.layersActive and st.topLayer and tostring(st.topLayer):find("SimpleSheet") then
+                pilot.act.sheet_confirm()
+                pilot.sleep(400)
+                return false
+            end
+            return p.idolSelectOpen == true
+        end, 15000)
+        if not ok_idol then
+            return {
+                ok = false,
+                stage = "wait_idol_select",
+                error = "wait_idol_select_timeout",
+                message = "选择剧本后未进入偶像选择画面，当前画面=" .. tostring(prep_idol and prep_idol.screenState or "?"),
+            }
+        end
+        if not scenario_matches_prepare(cfg, prep_idol) then
+            local err_detail = string.format(
+                "expected(produceId=%s, group=%s, scenario=%s) != actual(produceId=%s, group=%s, scenario=%s)",
+                tostring(cfg.produceId or ""),
+                tostring(cfg.produceGroupId or ""),
+                tostring(cfg.setupScenario or "auto"),
+                tostring(prep_idol and prep_idol.selectedProduceId or ""),
+                tostring(prep_idol and prep_idol.selectedProduceGroupId or ""),
+                tostring(prep_idol and prep_idol.selectedScenarioKey or "")
+            )
+            pilot.warn("[prepare] scenario mismatch on ProduceIdolSelect: " .. err_detail)
+            return {
+                ok = false,
+                stage = "verify_scenario",
+                error = "scenario_mismatch",
+                message = "进入的剧本与配置不符，已中止确认偶像: " .. err_detail,
+            }
+        end
+        pilot.sleep(450)
+    end
+
+    -- Step 2: Select character / P-Idol card on ProduceIdolSelect
+    local want_card = tostring(cfg.targetIdolCardId or "")
+    local want_char = tostring(cfg.targetCharacterId or "")
+    pilot.log(string.format(
+        "[prepare] selecting idol (characterId=%s, idolCardId=%s, confirm=%s)",
+        want_char ~= "" and want_char or "(default)",
+        want_card ~= "" and want_card or "(auto-best)",
+        tostring(confirm_idol)
+    ))
+    local idol_res = pilot.act.produce_select_idol({
+        idolCardId = want_card,
+        characterId = want_char,
+        confirm = confirm_idol,
+    })
+    local idol_msg = tostring(idol_res and idol_res.message or "")
+    pilot.log("[prepare] produce_select_idol -> " .. idol_msg)
+    if not idol_msg:find("^idol selected") then
+        return {
+            ok = false,
+            stage = "select_idol",
+            error = idol_msg,
+            message = "选择角色/偶像卡失败: " .. idol_msg,
+        }
+    end
+
+    if confirm_idol then
+        pilot.sleep(600)
+        local ok_next, prep_next = wait_for_prepare(function(p)
+            return p.supportSelectOpen == true
+                or p.memorySelectOpen == true
+                or p.startConfirmOpen == true
+        end, 12000)
+        local next_stage = (prep_next and prep_next.startConfirmOpen) and "start_confirm"
+            or ((prep_next and prep_next.memorySelectOpen) and "memory_select"
+                or ((prep_next and prep_next.supportSelectOpen) and "support_select"
+                    or tostring(prep_next and prep_next.screenState or "unknown")))
+        local diag = string.format(
+            "screen=%s, idolSelect=%s, top=%s, support=%s, memory=%s, confirm=%s",
+            tostring(prep_next and prep_next.screenState or "?"),
+            tostring(prep_next and prep_next.idolSelectOpen),
+            tostring(prep_next and prep_next.topOpen),
+            tostring(prep_next and prep_next.supportSelectOpen),
+            tostring(prep_next and prep_next.memorySelectOpen),
+            tostring(prep_next and prep_next.startConfirmOpen)
+        )
+        return {
+            ok = ok_next,
+            stage = next_stage,
+            error = (not ok_next) and "confirm_idol_timeout" or nil,
+            scenarioResult = cfg.produceId ~= "" and cfg.produceId or tostring(cfg.setupScenario or "auto"),
+            idolResult = idol_msg,
+            message = ok_next
+                and ("已完成剧本与角色选择：" .. idol_msg)
+                or ("已点击确认偶像，但未检测到进入编成画面（" .. diag .. "）"),
+        }
+    end
+
+    local after_prep = pilot.read.produce_prepare_state() or {}
+    return {
+        ok = true,
+        stage = "idol_select",
+        produceId = after_prep.selectedProduceId or cfg.produceId,
+        produceName = after_prep.selectedProduceName or "",
+        idolCardId = after_prep.selectedIdolCardId or want_card,
+        idolCardName = after_prep.selectedIdolCardName or "",
+        message = "已选定剧本与偶像卡：" .. idol_msg,
+    }
+end
+
+return M

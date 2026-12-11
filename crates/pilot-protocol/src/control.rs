@@ -39,6 +39,10 @@ pub enum ControlRequest {
         mode: Option<String>,
         #[serde(default)]
         budget_ms: Option<u64>,
+        #[serde(default)]
+        target_score: Option<i32>,
+        #[serde(default)]
+        use_drinks: Option<bool>,
     },
     ExportBundle {
         run_id: Option<String>,

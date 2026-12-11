@@ -152,6 +152,8 @@ pub fn is_read_only_method(method: &str) -> bool {
             | "screenshot"
             | "debug_button"
             | "produce_state"
+            | "produce_catalog"
+            | "produce_prepare_state"
             | "produce_schedule"
             | "produce_options"
             | "produce_event"

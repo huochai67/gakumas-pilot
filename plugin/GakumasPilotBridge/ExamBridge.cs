@@ -85,6 +85,7 @@ namespace GakumasPilotBridge
             var drinks = new List<object>();
             var items = new List<object>();
             var supportCards = new List<object>();
+            var turnUsedSupportCardIds = new List<string>();
             var statusEffects = new List<object>();
             var turnTargets = new List<object>();
             var gimmicks = new List<object>();
@@ -95,7 +96,7 @@ namespace GakumasPilotBridge
             {
                 var presenters = UnityEngine.Object.FindObjectsOfType<ExamScreenPresenter>();
                 if (presenters == null || presenters.Length == 0)
-                    return new { active = false, error = "no exam screen active" };
+                    return new { active = false, selectOverlay = ReadCardSelectorOverlay(), error = "no exam screen active" };
 
                 var p = presenters[0];
                 var model = p.Model;
@@ -125,7 +126,8 @@ namespace GakumasPilotBridge
                 long score = 0, scoreVocal = 0, scoreDance = 0, scoreVisual = 0, clearBorder = 0, limitBorder = 0;
                 int stamina = 0, maxStamina = 0, block = 0, turnCardPlayCount = 0, examCardPlayCount = 0;
                 bool isTurnCardPlayEnd = false;
-                int playableValueAddCount = 0, fullPowerPoint = 0;
+                int playableValueAddCount = 0, fullPowerPoint = 0, fullPowerPointSum = 0, totalConsumeStamina = 0;
+                int stanceChangeCount = 0, stanceConcentrationCount = 0, stancePreservationCount = 0, stanceFullPowerCount = 0;
                 string stanceType = "";
                 int stanceStep = 0;
                 int voBonus = 0, daBonus = 0, viBonus = 0;
@@ -141,6 +143,25 @@ namespace GakumasPilotBridge
                         try { settingId = param.SettingId ?? ""; } catch { }
                         try { produceId = param.ProduceId ?? ""; } catch { }
                         try { idolCardId = param.IdolCardId ?? ""; } catch { }
+                        if (string.IsNullOrEmpty(produceId) || string.IsNullOrEmpty(idolCardId))
+                        {
+                            try
+                            {
+                                var upp = Campus.Common.User.UserDataManager.UserProduceProgress;
+                                if (upp != null)
+                                {
+                                    if (string.IsNullOrEmpty(produceId)) produceId = upp.ProduceId ?? "";
+                                    if (string.IsNullOrEmpty(idolCardId)) idolCardId = upp.IdolCardId ?? "";
+                                }
+                            }
+                            catch { }
+                        }
+                        try { fullPowerPointSum = param.FullPowerPointGetSumCount; } catch { }
+                        try { totalConsumeStamina = param.TotalConsumeStamina; } catch { }
+                        try { stanceChangeCount = param.StanceChangeCount; } catch { }
+                        try { stanceConcentrationCount = param.StanceConcentrationChangeCount; } catch { }
+                        try { stancePreservationCount = param.StancePreservationChangeCount; } catch { }
+                        try { stanceFullPowerCount = param.StanceFullPowerChangeCount; } catch { }
                         try { planType = param.PlanType.ToString(); } catch { }
                         try { stepType = param.StepType.ToString(); } catch { }
                         try { currentTurn = param.CurrentTurn; } catch { }
@@ -168,6 +189,7 @@ namespace GakumasPilotBridge
                         ReadTurnTargets(param, voBonus, daBonus, viBonus, turnTargets);
                         ReadItems(param, items);
                         ReadSupportCards(param, supportCards);
+                        FillStringList(param.TurnUseSupportCardIdList, turnUsedSupportCardIds, 32);
                         ReadStatusEffects(param, statusEffects, statusValues,
                             ref playableValueAddCount, ref fullPowerPoint, ref stanceType, ref stanceStep);
                         FillStringList(param.TriggeredEnchantLogList, triggeredEnchants, 200);
@@ -219,8 +241,14 @@ namespace GakumasPilotBridge
                     examCardPlayCount,
                     playableValueAddCount,
                     fullPowerPoint,
+                    fullPowerPointSum,
+                    totalConsumeStamina,
                     stanceType,
                     stanceStep,
+                    stanceChangeCount,
+                    stanceConcentrationCount,
+                    stancePreservationCount,
+                    stanceFullPowerCount,
                     vocalBonusPermil = voBonus,
                     danceBonusPermil = daBonus,
                     visualBonusPermil = viBonus,
@@ -237,6 +265,7 @@ namespace GakumasPilotBridge
                     drinks,
                     items,
                     supportCards,
+                    turnUsedSupportCardIds,
                     statusEffects,
                     statusValues,
                     triggeredEnchants,
@@ -246,7 +275,9 @@ namespace GakumasPilotBridge
             }
             catch (Exception e)
             {
-                return new { active = false, error = "exam_state failed: " + e.Message };
+                object overlayFallback = null;
+                try { overlayFallback = ReadCardSelectorOverlay(); } catch { }
+                return new { active = false, selectOverlay = overlayFallback, error = "exam_state failed: " + e.Message };
             }
         }
 
@@ -483,32 +514,193 @@ namespace GakumasPilotBridge
                 if (sel == null) return "NO_CARD_SELECTOR_ACTIVE";
 
                 var cardList = PresenterUtil.Member(sel, "_cardList");
-                var cells = sel.GetComponentsInChildren<Component>();
-                // Try invoking CardSelect for each requested candidate index via the card list items.
                 var itemList = PresenterUtil.Member(cardList, "ItemModels")
                     ?? PresenterUtil.Member(cardList, "_itemModels")
                     ?? PresenterUtil.Member(cardList, "_items")
                     ?? cardList;
 
-                int selected = 0;
+                var activeCells = new List<Campus.InGame.Card.ProduceCardGridListCellPresenter>();
+                var allCells = sel.GetComponentsInChildren<Campus.InGame.Card.ProduceCardGridListCellPresenter>();
+                if (allCells != null)
+                {
+                    foreach (var c in allCells)
+                    {
+                        if (c != null && c.gameObject != null && c.gameObject.activeInHierarchy)
+                            activeCells.Add(c);
+                    }
+                }
+
+                var resolvedTargets = new List<(Campus.InGame.Card.ProduceCardGridListCellPresenter cell, Campus.InGame.Card.ProduceCardGridListItemModel model)>();
+                var usedCells = new HashSet<IntPtr>();
+                var usedModels = new HashSet<IntPtr>();
                 if (indices != null)
                 {
                     foreach (var idx in indices)
                     {
-                        var target = ProduceBridge.ListItem(itemList, idx);
-                        if (target != null && PresenterUtil.TryInvoke(sel, "CardSelect", out _, target))
+                        var targetModel = ProduceBridge.ListItem(itemList, idx);
+                        if (targetModel == null)
+                            return $"card select failed: target card not resolved (index={idx}, missing in itemList)";
+
+                        string targetGuid = "";
+                        string targetId = "";
+                        var tc = PresenterUtil.Member(targetModel, "Card");
+                        if (tc != null)
                         {
-                            selected++;
+                            targetGuid = (PresenterUtil.Member(tc, "Guid") as string) ?? "";
+                            targetId = (PresenterUtil.Member(tc, "Id") as string) ?? "";
+                        }
+
+                        Campus.InGame.Card.ProduceCardGridListCellPresenter matchedCell = null;
+
+                        // 1. Match active cell by exact ItemModel pointer or Card Guid
+                        IntPtr wantPtr = (targetModel is Il2CppInterop.Runtime.InteropTypes.Il2CppObjectBase il2) ? il2.Pointer : IntPtr.Zero;
+                        if (wantPtr != IntPtr.Zero && usedModels.Contains(wantPtr))
+                            return $"card select failed: duplicate target card (index={idx}, id={targetId}, guid={targetGuid})";
+                        foreach (var cell in activeCells)
+                        {
+                            if (usedCells.Contains(cell.Pointer)) continue;
+                            var cm = PresenterUtil.ReadModel(cell);
+                            if (cm == null) continue;
+                            if (wantPtr != IntPtr.Zero && cm is Il2CppInterop.Runtime.InteropTypes.Il2CppObjectBase cil2 && cil2.Pointer == wantPtr)
+                            {
+                                matchedCell = cell;
+                                break;
+                            }
+                            if (!string.IsNullOrEmpty(targetGuid))
+                            {
+                                var cc = PresenterUtil.Member(cm, "Card");
+                                var cg = cc != null ? (PresenterUtil.Member(cc, "Guid") as string) ?? "" : "";
+                                if (string.Equals(cg, targetGuid, StringComparison.Ordinal))
+                                {
+                                    matchedCell = cell;
+                                    break;
+                                }
+                            }
+                        }
+
+                        // 2. Match by Card Id ONLY when Guid is absent
+                        if (matchedCell == null && string.IsNullOrEmpty(targetGuid) && !string.IsNullOrEmpty(targetId))
+                        {
+                            foreach (var cell in activeCells)
+                            {
+                                if (usedCells.Contains(cell.Pointer)) continue;
+                                var cm = PresenterUtil.ReadModel(cell);
+                                IntPtr cellModelPtr = (cm is Il2CppInterop.Runtime.InteropTypes.Il2CppObjectBase cmIl2) ? cmIl2.Pointer : IntPtr.Zero;
+                                if (wantPtr != IntPtr.Zero && cellModelPtr != IntPtr.Zero && cellModelPtr != wantPtr)
+                                    continue;
+                                var cc = cm != null ? PresenterUtil.Member(cm, "Card") : null;
+                                var cid = cc != null ? (PresenterUtil.Member(cc, "Id") as string) ?? "" : "";
+                                if (string.Equals(cid, targetId, StringComparison.Ordinal))
+                                {
+                                    matchedCell = cell;
+                                    break;
+                                }
+                            }
+                        }
+
+                        if (matchedCell != null)
+                        {
+                            var cellModelObj = PresenterUtil.ReadModel(matchedCell);
+                            if (cellModelObj is Il2CppInterop.Runtime.InteropTypes.Il2CppObjectBase cellMObj)
+                            {
+                                var cellIm = cellMObj.TryCast<Campus.InGame.Card.ProduceCardGridListItemModel>();
+                                if (cellIm != null && cellIm.IsRestrict)
+                                    return $"card select failed: target card is restricted (index={idx}, id={targetId}, guid={targetGuid})";
+                            }
+                            usedCells.Add(matchedCell.Pointer);
+                            if (wantPtr != IntPtr.Zero) usedModels.Add(wantPtr);
+                            resolvedTargets.Add((matchedCell, null));
+                        }
+                        else if (targetModel is Il2CppInterop.Runtime.InteropTypes.Il2CppObjectBase mObj)
+                        {
+                            var im = mObj.TryCast<Campus.InGame.Card.ProduceCardGridListItemModel>();
+                            if (im == null || usedModels.Contains(im.Pointer))
+                                return $"card select failed: target card not resolved (index={idx}, id={targetId}, guid={targetGuid})";
+                            if (im.IsRestrict)
+                                return $"card select failed: target card is restricted (index={idx}, id={targetId}, guid={targetGuid})";
+                            usedModels.Add(im.Pointer);
+                            if (wantPtr != IntPtr.Zero) usedModels.Add(wantPtr);
+                            resolvedTargets.Add((null, im));
+                        }
+                        else
+                        {
+                            return $"card select failed: target card not resolved (index={idx}, id={targetId}, guid={targetGuid})";
                         }
                     }
                 }
 
-                // Confirm selection
-                if (PresenterUtil.TryInvoke(sel, "OnClickedExecuteButton", out _))
-                    return $"card select confirmed (selected={selected})";
-                if (PresenterUtil.TryInvoke(sel, "DecideRequestAsync", out _, PresenterUtil.GetCt(sel)))
-                    return $"card select DecideRequestAsync sent (selected={selected})";
-                return $"card select partial (selected={selected}, confirm button not found)";
+                int selected = 0;
+                foreach (var target in resolvedTargets)
+                {
+                    if (target.cell != null)
+                    {
+                        bool alreadySelected = false;
+                        try
+                        {
+                            var cellModel = PresenterUtil.ReadModel(target.cell);
+                            if (cellModel is Il2CppInterop.Runtime.InteropTypes.Il2CppObjectBase cmObj)
+                            {
+                                var cellIm = cmObj.TryCast<Campus.InGame.Card.ProduceCardGridListItemModel>();
+                                if (cellIm != null && cellIm.IsSelected)
+                                    alreadySelected = true;
+                            }
+                        }
+                        catch { }
+                        if (alreadySelected)
+                        {
+                            selected++;
+                            continue;
+                        }
+
+                        bool clickedCellBtn = false;
+                        try
+                        {
+                            var cellView = target.cell.GetComponent<Campus.InGame.Card.ProduceCardGridListCellView>()
+                                ?? target.cell.GetComponentInChildren<Campus.InGame.Card.ProduceCardGridListCellView>();
+                            var cb = cellView?.Button;
+                            if (cb != null)
+                                clickedCellBtn = PresenterUtil.InvokeCampusButton(cb, out _);
+                        }
+                        catch { }
+                        if (!clickedCellBtn)
+                            sel.CardSelect(target.cell);
+                        selected++;
+                    }
+                    else if (target.model != null)
+                    {
+                        if (target.model.IsRestrict)
+                            return $"card select failed: target card is restricted (id={target.model.Card?.Id ?? ""})";
+                        if (!target.model.IsSelected)
+                        {
+                            target.model.IsSelected = true;
+                            target.model.SelectOrder = selected + 1;
+                        }
+                        selected++;
+                    }
+                }
+
+                try { sel.UpdateButtonState(); } catch { }
+
+                // Confirm selection (prefer the real Overlay ExecuteButton so native guards run)
+                if (sel.IsValidCount())
+                {
+                    try
+                    {
+                        var ovView = PresenterUtil.Member(sel, "_view");
+                        var commonView = PresenterUtil.Member(ovView, "CommonView")
+                            ?? PresenterUtil.Member(ovView, "_commonView");
+                        var execBtn = PresenterUtil.Member(commonView, "ExecuteButton") as Campus.Common.CampusButton
+                            ?? PresenterUtil.Member(commonView, "_executeButton") as Campus.Common.CampusButton
+                            ?? PresenterUtil.Member(ovView, "ExecuteButton") as Campus.Common.CampusButton
+                            ?? PresenterUtil.Member(ovView, "_executeButton") as Campus.Common.CampusButton;
+                        if (execBtn != null && PresenterUtil.InvokeCampusButton(execBtn, out var detail))
+                            return $"card select confirmed via button (selected={selected}, cells={activeCells.Count}, {detail})";
+                    }
+                    catch { }
+                    sel.OnClickedExecuteButton();
+                    return $"card select confirmed (selected={selected}, cells={activeCells.Count})";
+                }
+                return $"card select NOT confirmed (selected={selected}, cells={activeCells.Count}, validCount=false)";
             }
             catch (Exception e) { return "exam_select_cards failed: " + e.Message; }
         }
@@ -521,8 +713,17 @@ namespace GakumasPilotBridge
             if (overlays == null) return null;
             foreach (var ov in overlays)
             {
-                if (ov != null && ov.gameObject != null && ov.gameObject.activeInHierarchy)
-                    return ov;
+                if (ov == null || ov.gameObject == null || !ov.gameObject.activeInHierarchy) continue;
+                try { if (ov.IsClosing) continue; } catch { }
+                // Wait until OpenTransitionAsync finishes (alpha>=0.99 & interactable) so WaitSelectAsync is subscribed!
+                if (!ProduceBridge.IsCanvasChainReady(ov.transform)) continue;
+                try
+                {
+                    var ovView = PresenterUtil.Member(ov, "_view") as UnityEngine.Component;
+                    if (ovView != null && !ProduceBridge.IsCanvasChainReady(ovView.transform)) continue;
+                }
+                catch { }
+                return ov;
             }
             return null;
         }
@@ -576,6 +777,9 @@ namespace GakumasPilotBridge
                 ["name"] = c.Name ?? "",
                 ["rarity"] = c.Rarity.ToString(),
                 ["upgradeCount"] = c.UpgradeCount,
+                ["baseUpgradeCount"] = c.UpgradeCountRaw,
+                ["effectUpgradeLevels"] = SafeTmpUpgradeCount(c),
+                ["isMoveEffectUsedInTurn"] = SafeMoveEffectUsed(c),
                 ["customizeCount"] = c.CustomizeCount,
                 ["evaluation"] = c.Evaluation,
                 ["staminaCost"] = c.StaminaCostRaw,
@@ -600,6 +804,38 @@ namespace GakumasPilotBridge
             }
             catch { }
             d["customizeGrowEffectIds"] = grows;
+            var dynGrows = new List<string>();
+            try
+            {
+                var dsrc = c.GrowEffectExamStartAfterList;
+                if (dsrc != null)
+                {
+                    var dcol = dsrc.Cast<Il2CppSystem.Collections.Generic.IReadOnlyCollection<IProduceCardGrowEffectData>>();
+                    for (int i = 0; i < dcol.Count; i++)
+                    {
+                        var g = dsrc[i];
+                        if (g != null && !string.IsNullOrEmpty(g.Id)) dynGrows.Add(g.Id);
+                    }
+                }
+            }
+            catch { }
+            d["dynamicGrowEffectIds"] = dynGrows;
+            var supUpgrades = new List<string>();
+            try
+            {
+                var sl = c.SupportUpgradeIdList;
+                if (sl != null)
+                {
+                    int n = Math.Min(sl.Count, 32);
+                    for (int i = 0; i < n; i++)
+                    {
+                        var sid = sl[i];
+                        if (!string.IsNullOrEmpty(sid)) supUpgrades.Add(sid);
+                    }
+                }
+            }
+            catch { }
+            d["supportUpgradeIds"] = supUpgrades;
             return d;
         }
 
@@ -781,20 +1017,43 @@ namespace GakumasPilotBridge
             }
         }
 
+        private static int SafeTmpUpgradeCount(ExamCardData c)
+        {
+            try { return c._tmpUpgradeCount; } catch { return 0; }
+        }
+
+        private static bool SafeMoveEffectUsed(ExamCardData c)
+        {
+            try { return c.IsMoveProduceExamEffectUseInTurn; } catch { return false; }
+        }
+
         private static void ReadSupportCards(ExamParameterModel param, List<object> dst)
         {
             var src = param.SupportCardList;
             if (src == null) return;
             for (int i = 0; i < 20; i++)
             {
-                object sc = null;
-                try { sc = ProduceBridge.ListItem(src, i); } catch { break; }
+                ExamSupportCardData sc = null;
+                try { sc = src[i]; } catch { break; }
                 if (sc == null) break;
-                string id = PresenterUtil.Member(sc, "SupportCardId") as string
-                    ?? PresenterUtil.Member(sc, "Id") as string ?? "";
-                int permil = PresenterUtil.Member(sc, "ProduceCardUpgradePermil") is int pm ? pm : 0;
+                string id = "";
+                int permil = 0;
+                string cardSearchId = "";
+                string filterParameterType = "";
+                try { id = sc.SupportCardId ?? ""; } catch { }
+                try { permil = sc.ProduceCardUpgradePermil; } catch { }
+                try { cardSearchId = sc.CardSearchId ?? ""; } catch { }
+                try { filterParameterType = sc.FilterParameterType.ToString(); } catch { }
                 if (!string.IsNullOrEmpty(id))
-                    dst.Add(new { supportCardId = id, permil });
+                {
+                    dst.Add(new
+                    {
+                        supportCardId = id,
+                        permil,
+                        cardSearchId,
+                        filterParameterType
+                    });
+                }
             }
         }
 
@@ -827,6 +1086,19 @@ namespace GakumasPilotBridge
             try { agg["lessonBuffMultiple"] = col.GetLessonBuffMultiple(true); } catch { }
             try { playableValueAddCount = col.GetPlayableValueAddCount(); agg["playableValueAddCount"] = playableValueAddCount; } catch { }
             try { fullPowerPoint = col.GetFullPowerPoint(); agg["fullPowerPoint"] = fullPowerPoint; } catch { }
+            try
+            {
+                var st = col.GetIdolStatusType();
+                string stStr = st.ToString();
+                if (!string.IsNullOrEmpty(stStr) && !string.Equals(stStr, "Unknown", StringComparison.OrdinalIgnoreCase))
+                {
+                    stanceType = stStr;
+                    int step = 1;
+                    try { step = Math.Max(1, col.GetIdolStatusStep()); } catch { }
+                    stanceStep = step;
+                }
+            }
+            catch { }
 
             Il2CppSystem.Collections.Generic.List<ExamStatusEffectBase> list = null;
             try { list = col.GetEffectListSafe(); } catch { }
@@ -845,49 +1117,142 @@ namespace GakumasPilotBridge
                 bool turnLimited = false; try { turnLimited = eff.IsTurnLimited; } catch { }
                 string cls = PresenterUtil.GetIl2CppTypeName(eff);
 
-                // Extract stance if this status effect represents Concentration / Preservation / FullPower
-                if (typeName.IndexOf("Concentration", StringComparison.OrdinalIgnoreCase) >= 0)
-                {
-                    stanceType = "Concentration";
-                    stanceStep = Math.Max(1, iconValue);
-                }
-                else if (typeName.IndexOf("OverPreservation", StringComparison.OrdinalIgnoreCase) >= 0)
-                {
-                    stanceType = "OverPreservation";
-                    stanceStep = Math.Max(1, iconValue);
-                }
-                else if (typeName.IndexOf("Preservation", StringComparison.OrdinalIgnoreCase) >= 0)
-                {
-                    stanceType = "Preservation";
-                    stanceStep = Math.Max(1, iconValue);
-                }
-                else if (typeName.IndexOf("FullPower", StringComparison.OrdinalIgnoreCase) >= 0 && typeName.IndexOf("Point", StringComparison.OrdinalIgnoreCase) < 0)
-                {
-                    stanceType = "FullPower";
-                    stanceStep = 1;
-                }
-
                 string originId = "";
                 string triggerId = "";
                 string statusEnchantId = "";
                 bool isCountLimited = false;
+                bool isCountInTurnLimited = false;
+                int limitCountInTurn = 0;
+                int limitCountInTurnRemain = 0;
+                bool isEncoreEnchant = false;
                 bool fromItem = false;
                 int uses = iconValue;
+                int value = iconValue;
+                string searchId = "";
                 int turnCount = 0;
                 var effectIds = new List<object>();
+                var fromExamEffectIds = new List<string>();
+                var initialPhaseCounts = new Dictionary<string, int>();
 
                 try
                 {
-                    if (cls == "TriggerEffectStatusEffect")
+                    var ipb = eff.TryCast<IntParameterBuffStatusEffect>();
+                    if (ipb != null)
                     {
-                        var te = eff.Cast<TriggerEffectStatusEffect>();
+                        try { value = ipb.Value; uses = value; } catch { }
+                    }
+                }
+                catch { }
+                try
+                {
+                    var ad = eff.TryCast<AntiDebuffStatusEffect>();
+                    if (ad != null)
+                    {
+                        try
+                        {
+                            uses = ad.Count;
+                            isCountLimited = ad.IsCountLimited;
+                            if (!isCountLimited && uses < 0) uses = 0;
+                        }
+                        catch { }
+                    }
+                }
+                catch { }
+                try
+                {
+                    var pcb = eff.TryCast<PlayCountBuffStatusEffect>();
+                    if (pcb != null)
+                    {
+                        try
+                        {
+                            uses = pcb.Count;
+                            isCountLimited = pcb.IsCountLimited;
+                            if (!isCountLimited && uses < 0) uses = 0;
+                        }
+                        catch { }
+                        try { value = pcb.PlayCount; } catch { }
+                        try { searchId = pcb.Search?.Id ?? ""; } catch { }
+                    }
+                }
+                catch { }
+                try
+                {
+                    var scc = eff.TryCast<SearchPlayCardStaminaConsumptionChangeStatusEffect>();
+                    if (scc != null)
+                    {
+                        try
+                        {
+                            uses = scc.Count;
+                            isCountLimited = scc.IsCountLimited;
+                            if (!isCountLimited && uses < 0) uses = 0;
+                        }
+                        catch { }
+                        try { searchId = scc.Search?.Id ?? ""; } catch { }
+                    }
+                }
+                catch { }
+                try
+                {
+                    var sbc = eff.TryCast<SearchPlayCardBuffConsumptionChangeStatusEffect>();
+                    if (sbc != null)
+                    {
+                        try
+                        {
+                            uses = sbc.Count;
+                            isCountLimited = sbc.IsCountLimited;
+                            if (!isCountLimited && uses < 0) uses = 0;
+                        }
+                        catch { }
+                        try { searchId = sbc.Search?.Id ?? ""; } catch { }
+                    }
+                }
+                catch { }
+                try
+                {
+                    var scl = eff.TryCast<SearchPlayCardLimitStatusEffect>();
+                    if (scl != null)
+                    {
+                        try { searchId = scl.Search?.Id ?? ""; } catch { }
+                        if (!isCountLimited && uses < 0) uses = 0;
+                    }
+                }
+                catch { }
+
+                try
+                {
+                    var te = eff.TryCast<TriggerEffectStatusEffect>();
+                    if (te != null)
+                    {
                         try { originId = te.StartEnchantOriginId ?? ""; } catch { }
                         try { statusEnchantId = te.StatusEnchantId ?? ""; } catch { }
                         try { triggerId = te.Trigger?.Id ?? ""; } catch { }
                         try { isCountLimited = te.IsCountLimited; } catch { }
                         try { uses = te.Count; } catch { }
+                        try { isCountInTurnLimited = te.IsCountInTurnLimited; } catch { }
+                        try { limitCountInTurn = te.LimitCountInTurn; } catch { }
+                        try { limitCountInTurnRemain = te.LimitCountInTurnRemain; } catch { }
+                        try { isEncoreEnchant = te.IsEncoreEnchant; } catch { }
                         try { turnCount = te.TurnCount; } catch { }
                         try { fromItem = te.IsItemDirectEnchant || te.TriggerItem != null; } catch { }
+                        try
+                        {
+                            var pd = te._phaseCountDictionary?.GetDictionary();
+                            var ptList = te.Trigger?.PhaseTypeList;
+                            if (pd != null && ptList != null)
+                            {
+                                var ptCol = ptList.Cast<Il2CppSystem.Collections.Generic.IReadOnlyCollection<ProduceExamPhaseType>>();
+                                for (int pi = 0; pi < ptCol.Count && pi < 16; pi++)
+                                {
+                                    var ph = ptList[pi];
+                                    if (pd.TryGetValue(ph, out var pcd) && pcd != null)
+                                    {
+                                        var key = "ProduceExamPhaseType_" + ph.ToString();
+                                        initialPhaseCounts[key] = pcd.current;
+                                    }
+                                }
+                            }
+                        }
+                        catch { }
                         try
                         {
                             var el = te.EffectList;
@@ -902,11 +1267,19 @@ namespace GakumasPilotBridge
                             }
                         }
                         catch { }
-                    }
-                    else if (cls == "ProduceStatusEffect")
-                    {
-                        var ps = eff.Cast<ProduceStatusEffect>();
-                        originId = PresenterUtil.Member(ps, "StartEnchantOriginId") as string ?? "";
+                        try
+                        {
+                            var fl = te._fromExamEffectIdList;
+                            if (fl != null)
+                            {
+                                for (int fi = 0; fi < fl.Count && fi < 16; fi++)
+                                {
+                                    var fid = fl[fi];
+                                    if (!string.IsNullOrEmpty(fid)) fromExamEffectIds.Add(fid);
+                                }
+                            }
+                        }
+                        catch { }
                     }
                     else
                     {
@@ -921,16 +1294,24 @@ namespace GakumasPilotBridge
                     name,
                     turn,
                     iconValue,
+                    value,
                     uses,
                     turnCount,
                     isTurnLimited = turnLimited,
                     isCountLimited,
+                    isCountInTurnLimited,
+                    limitCountInTurn,
+                    limitCountInTurnRemain,
+                    isEncoreEnchant,
                     fromItem,
                     className = cls,
                     originId,
                     triggerId,
                     statusEnchantId,
-                    effects = effectIds
+                    searchId,
+                    effects = effectIds,
+                    fromExamEffectIds,
+                    initialPhaseCounts
                 });
             }
         }

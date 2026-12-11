@@ -14,6 +14,55 @@ local function format_action(action)
     return op
 end
 
+function M.build_solve_opts(ex, cfg, args)
+    ex = ex or {}
+    cfg = cfg or {}
+    args = args or {}
+
+    local is_lesson = (tonumber(ex.vocalBonusPermil) or 0) == 0
+        and (tonumber(ex.danceBonusPermil) or 0) == 0
+        and (tonumber(ex.visualBonusPermil) or 0) == 0
+    local step_type = tostring(ex.stepType or "")
+    local phase = "midterm"
+    local use_drinks = true
+    local target_score = nil
+
+    if is_lesson then
+        phase = "lesson"
+        use_drinks = cfg.lessonUseDrinks == true
+    elseif step_type:find("Final") then
+        phase = "final"
+        use_drinks = true
+        if (tonumber(cfg.finalTargetScore) or 0) > 0 then
+            target_score = tonumber(cfg.finalTargetScore)
+        end
+    else
+        phase = "midterm"
+        use_drinks = cfg.midtermUseDrinks == true
+        if (tonumber(cfg.midtermTargetScore) or 0) > 0 then
+            target_score = tonumber(cfg.midtermTargetScore)
+        end
+    end
+
+    if args.targetScore ~= nil then
+        local ov = tonumber(args.targetScore)
+        target_score = (ov and ov > 0) and ov or nil
+    end
+    if args.useDrinks ~= nil then
+        use_drinks = args.useDrinks == true
+    end
+
+    local opts = {
+        mode = cfg.solverMode or "open-gnrpa",
+        budgetMs = tonumber(cfg.solverBudgetMs) or 350,
+        useDrinks = use_drinks,
+    }
+    if target_score then
+        opts.targetScore = target_score
+    end
+    return opts, { phase = phase, isLesson = is_lesson, stepType = step_type }
+end
+
 function M.run(ctx)
     local args = (ctx and ctx.args) or {}
     local cfg = config.resolve(args, nil)
@@ -63,10 +112,10 @@ function M.run(ctx)
                 break
             end
             pilot.sleep(400)
-        elseif ex.isBusy or ex.isCommandPlaying then
+        elseif (ex.isBusy or ex.isCommandPlaying) and not selectActive then
             -- Wait for push event `exam_turn_ready` instead of busy polling!
             local ok = pcall(function()
-                pilot.wait.exam_turn_ready(4000)
+                pilot.wait.exam_turn_ready(1500)
             end)
             if not ok then pilot.sleep(300) end
         elseif (not ex.isInitialized) or ((ex.currentTurn or 0) == 0 and handCount == 0 and not selectActive) then
@@ -100,21 +149,27 @@ function M.run(ctx)
                 ))
             end
 
-            -- Solve via stateful `ExamSession` (`seedlock-fast` Zero-NN -> game-forecast fallback)
-            local dec = pilot.solver.exam_session_step(ex, {
-                mode = cfg.solverMode,
-                budgetMs = cfg.solverBudgetMs,
-            })
+            -- Determine objective (`targetScore`) and drink policy (`useDrinks`) for Lesson / Midterm / Final
+            local step_opts = M.build_solve_opts(ex, cfg, args)
+            local target_score = step_opts.targetScore
+
+            -- Solve via stateful `ExamSession` (upstream `OpenGnrpaSession` with `SearchObjective`)
+            local dec = pilot.solver.exam_session_step(ex, step_opts)
 
             local action = dec and dec.action or { "end" }
             local op = action[1]
             local drift = (type(dec.raw) == "table" and dec.raw.driftReason) and (" drift=" .. tostring(dec.raw.driftReason)) or ""
+            local stam_info = (type(dec.raw) == "table" and type(dec.raw.stamina) == "number")
+                and string.format(" expHP=%d", dec.raw.stamina) or ""
+            local tgt_info = target_score and string.format(" tgt=%d", target_score) or ""
             pilot.log(string.format(
-                "[exam] decision=%s source=%s locked=%s exp=%s (%.1fms, rollouts=%d)%s",
+                "[exam] decision=%s source=%s locked=%s exp=%s%s%s (%.1fms, rollouts=%d)%s",
                 format_action(action),
                 tostring(dec.source or "?"),
                 tostring(dec.seedLocked or false),
                 type(dec.expectedScore) == "number" and string.format("%.0f", dec.expectedScore) or "-",
+                stam_info,
+                tgt_info,
                 type(dec.elapsedMs) == "number" and dec.elapsedMs or 0,
                 type(dec.rollouts) == "number" and dec.rollouts or 0,
                 drift
@@ -139,10 +194,17 @@ function M.run(ctx)
                     pilot.sleep(400)
                 end
             elseif op == "select" then
-                local indices = action[2] or { 0 }
-                local out = pilot.act.exam_select_cards({ indices = indices })
-                actionsTaken = actionsTaken + 1
-                pilot.log("[exam] -> " .. tostring(out and out.message or "selected"))
+                -- Let ProduceCardSelectorOverlay finish its OpenTransitionAsync & bind WaitSelectAsync before confirming
+                pilot.sleep(450)
+                local chkSel = pilot.read.exam_state()
+                if chkSel and chkSel.selectOverlay and chkSel.selectOverlay.active then
+                    local indices = action[2] or { 0 }
+                    local out = pilot.act.exam_select_cards({ indices = indices })
+                    actionsTaken = actionsTaken + 1
+                    pilot.log("[exam] -> " .. tostring(out and out.message or "selected"))
+                else
+                    pilot.log("[exam] select overlay already closed before confirm")
+                end
             elseif op == "end" then
                 local out = pilot.act.exam_end_turn()
                 actionsTaken = actionsTaken + 1
@@ -157,7 +219,7 @@ function M.run(ctx)
 
             -- Wait for animation completion via event push (`exam_turn_ready`)
             local waited = pcall(function()
-                pilot.wait.exam_turn_ready(4500)
+                pilot.wait.exam_turn_ready(1500)
             end)
             if not waited then
                 pilot.sleep(450)

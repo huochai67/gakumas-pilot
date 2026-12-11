@@ -96,6 +96,12 @@ enum Commands {
         mode: String,
         #[arg(long, default_value_t = 350)]
         budget_ms: u64,
+        /// Optional target score (>0 enables minimum-stamina TargetScore search).
+        #[arg(long)]
+        target_score: Option<i32>,
+        /// Omit drinks from open-information search for drink-free planning.
+        #[arg(long, default_value_t = false)]
+        no_drinks: bool,
     },
     /// Export a self-contained JSON troubleshooting bundle for a run.
     ExportBundle {
@@ -315,13 +321,20 @@ async fn main() -> ExitCode {
             let info = engine.exam_session_info();
             print_ok(serde_json::to_value(info).unwrap_or(Value::Null))
         }
-        Commands::ExamSolve { mode, budget_ms } => {
+        Commands::ExamSolve {
+            mode,
+            budget_ms,
+            target_score,
+            no_drinks,
+        } => {
             if let Err(e) = engine.connect().await {
                 return print_err(&e);
             }
             let opts = LiveExamStepOptions {
                 mode,
                 budget_ms,
+                target_score,
+                use_drinks: if no_drinks { Some(false) } else { None },
                 ..Default::default()
             };
             match engine.solve_live_exam(opts).await {
@@ -347,9 +360,16 @@ fn to_control_request(cmd: &Commands) -> Option<ControlRequest> {
             confirm_danger: false,
         }),
         Commands::ExamSession => Some(ControlRequest::ExamSessionInfo),
-        Commands::ExamSolve { mode, budget_ms } => Some(ControlRequest::SolveLiveExam {
+        Commands::ExamSolve {
+            mode,
+            budget_ms,
+            target_score,
+            no_drinks,
+        } => Some(ControlRequest::SolveLiveExam {
             mode: Some(mode.clone()),
             budget_ms: Some(*budget_ms),
+            target_score: *target_score,
+            use_drinks: if *no_drinks { Some(false) } else { None },
         }),
         Commands::Call {
             method,

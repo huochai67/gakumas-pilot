@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Code2,
@@ -124,41 +124,62 @@ export function ScriptUiView({
   const [error, setError] = useState<string | null>(null);
   const [inputDrafts, setInputDrafts] = useState<Record<string, string>>({});
   const [sliderDrafts, setSliderDrafts] = useState<Record<string, number>>({});
+  const activePollGenRef = useRef<number | null>(null);
+  const fgCountRef = useRef(0);
+  const runningActionRef = useRef<string | null>(null);
+  const requestGenRef = useRef(0);
 
   const loadTree = useCallback(
-    async (silent = false) => {
-      if (!silent) setLoading(true);
-      setError(null);
+    async (silent = false, force = false) => {
+      const isBackgroundPoll = silent && !force;
+      if (isBackgroundPoll && activePollGenRef.current !== null) return;
+      const gen = ++requestGenRef.current;
+      if (isBackgroundPoll) activePollGenRef.current = gen;
+      if (!silent) {
+        fgCountRef.current += 1;
+        setLoading(true);
+        setError(null);
+      }
       try {
         const next = await api.renderScriptUi(manifest.relPath);
+        if (gen !== requestGenRef.current) return;
         setTree(next);
+        setError(null);
       } catch (e) {
+        if (gen !== requestGenRef.current) return;
         if (!silent) setError(String(e));
       } finally {
-        if (!silent) setLoading(false);
+        if (isBackgroundPoll && activePollGenRef.current === gen) {
+          activePollGenRef.current = null;
+        }
+        if (!silent) {
+          fgCountRef.current = Math.max(0, fgCountRef.current - 1);
+          if (fgCountRef.current === 0) setLoading(false);
+        }
       }
     },
     [manifest.relPath],
   );
 
   useEffect(() => {
+    activePollGenRef.current = null;
     setLastOutput(null);
     setInputDrafts({});
     setSliderDrafts({});
     loadTree(false);
   }, [loadTree]);
 
-  // Optional live polling declared by Lua `ui.pollMs`
+  // Optional live polling declared by Lua `ui.pollMs` (pauses while an action is executing,
+  // and guards against overlapping background polls via `activePollGenRef`).
   useEffect(() => {
     const ms = manifest.ui?.pollMs;
     if (!ms || ms < 500 || !connected) return;
     const t = setInterval(() => {
-      if (!runningAction) {
-        loadTree(true);
-      }
+      if (runningActionRef.current) return;
+      loadTree(true);
     }, ms);
     return () => clearInterval(t);
-  }, [manifest.ui?.pollMs, connected, runningAction, loadTree]);
+  }, [manifest.ui?.pollMs, connected, loadTree]);
 
   const dispatchAction = async (
     action: string,
@@ -169,6 +190,7 @@ export function ScriptUiView({
       notify("该操作需要连接游戏桥后执行", "error");
       return;
     }
+    runningActionRef.current = action;
     setRunningAction(action);
     setError(null);
     try {
@@ -188,9 +210,10 @@ export function ScriptUiView({
         return;
       }
       if (out.uiTree) {
+        ++requestGenRef.current;
         setTree(out.uiTree);
       } else {
-        await loadTree(true);
+        await loadTree(true, true);
       }
       if (out.message) {
         const lvl =
@@ -207,6 +230,7 @@ export function ScriptUiView({
     } catch (e) {
       notify(`执行失败 [${action}]: ${e}`, "error");
     } finally {
+      runningActionRef.current = null;
       setRunningAction(null);
     }
   };
@@ -470,6 +494,8 @@ export function ScriptUiView({
           muted?: boolean;
           strikethrough?: boolean;
           highlight?: boolean;
+          action?: string;
+          payload?: Record<string, unknown>;
         }>(node.tiles);
         const cols = node.columns ?? 3;
         const gridCls =
@@ -494,41 +520,65 @@ export function ScriptUiView({
               </div>
             ) : (
               <div className={`grid gap-2 ${gridCls}`}>
-                {tiles.map((t, ti) => (
-                  <div
-                    key={ti}
-                    className={`rounded-xl border p-2.5 transition ${tileClasses(
-                      t.tone,
-                      t.highlight,
-                      t.muted,
-                    )}`}
-                  >
-                    <div className="flex items-center justify-between gap-1">
-                      <span className="font-mono text-[10px] text-zinc-400">
-                        {t.tag ?? ""}
-                      </span>
-                      <div className="flex items-center gap-1">
-                        {asArray<{ text: string; tone?: string }>(t.badges).map((b, bi) => (
-                          <Badge key={bi} tone={asTone(b.tone)}>
-                            {b.text}
-                          </Badge>
-                        ))}
+                {tiles.map((t, ti) => {
+                  const content = (
+                    <>
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="font-mono text-[10px] text-zinc-400">
+                          {t.tag ?? ""}
+                        </span>
+                        <div className="flex items-center gap-1">
+                          {asArray<{ text: string; tone?: string }>(t.badges).map((b, bi) => (
+                            <Badge key={bi} tone={asTone(b.tone)}>
+                              {b.text}
+                            </Badge>
+                          ))}
+                        </div>
                       </div>
-                    </div>
+                      <div
+                        className={`mt-1 truncate text-xs font-semibold ${
+                          t.strikethrough ? "text-zinc-500 line-through" : "text-zinc-100"
+                        }`}
+                      >
+                        {t.title}
+                      </div>
+                      {t.subtitle && (
+                        <div className="mt-0.5 truncate text-[10.5px] text-zinc-400">
+                          {t.subtitle}
+                        </div>
+                      )}
+                    </>
+                  );
+                  if (t.action) {
+                    return (
+                      <button
+                        key={ti}
+                        type="button"
+                        disabled={Boolean(runningAction)}
+                        onClick={() => dispatchAction(t.action!, t.payload)}
+                        className={`rounded-xl border p-2.5 text-left transition hover:brightness-110 disabled:opacity-50 ${tileClasses(
+                          t.tone,
+                          t.highlight,
+                          t.muted,
+                        )}`}
+                      >
+                        {content}
+                      </button>
+                    );
+                  }
+                  return (
                     <div
-                      className={`mt-1 truncate text-xs font-semibold ${
-                        t.strikethrough ? "text-zinc-500 line-through" : "text-zinc-100"
-                      }`}
+                      key={ti}
+                      className={`rounded-xl border p-2.5 transition ${tileClasses(
+                        t.tone,
+                        t.highlight,
+                        t.muted,
+                      )}`}
                     >
-                      {t.title}
+                      {content}
                     </div>
-                    {t.subtitle && (
-                      <div className="mt-0.5 truncate text-[10.5px] text-zinc-400">
-                        {t.subtitle}
-                      </div>
-                    )}
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>

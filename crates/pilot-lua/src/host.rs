@@ -663,6 +663,8 @@ fn is_allowed_ui_reader(method: &str) -> bool {
     matches!(
         method,
         "produce_state"
+            | "produce_catalog"
+            | "produce_prepare_state"
             | "exam_state"
             | "daily_state"
             | "club_state"
@@ -976,6 +978,8 @@ fn build_pilot_module(
         "layout",
         "find",
         "produce_state",
+        "produce_catalog",
+        "produce_prepare_state",
         "produce_schedule",
         "produce_options",
         "produce_event",
@@ -1045,6 +1049,8 @@ fn build_pilot_module(
         "support_enter",
         "support_upgrade",
         "produce_enter",
+        "produce_select_scenario",
+        "produce_select_idol",
         "produce_step_choose",
         "produce_event_choose",
         "produce_reward_action",
@@ -1132,13 +1138,7 @@ fn build_pilot_module(
                     let eng = Arc::clone(&eng);
                     async move {
                         let state = serde_json::to_value(&exam_val).unwrap_or(json!({}));
-                        let opts: LiveExamStepOptions = match opts_val {
-                            Some(v) => serde_json::from_value(
-                                serde_json::to_value(&v).unwrap_or(json!({})),
-                            )
-                            .unwrap_or_default(),
-                            None => LiveExamStepOptions::default(),
-                        };
+                        let opts = parse_live_exam_step_options(opts_val)?;
                         let res = eng
                             .solve_exam_state(state, opts)
                             .await
@@ -1156,13 +1156,7 @@ fn build_pilot_module(
             lua.create_async_function(move |lua, opts_val: Option<LuaValue>| {
                 let eng = Arc::clone(&eng);
                 async move {
-                    let opts: LiveExamStepOptions = match opts_val {
-                        Some(v) => serde_json::from_value(
-                            serde_json::to_value(&v).unwrap_or(json!({})),
-                        )
-                        .unwrap_or_default(),
-                        None => LiveExamStepOptions::default(),
-                    };
+                    let opts = parse_live_exam_step_options(opts_val)?;
                     let res = eng
                         .solve_live_exam(opts)
                         .await
@@ -1175,6 +1169,20 @@ fn build_pilot_module(
     m.set("solver", solver_tbl)?;
 
     Ok(m)
+}
+
+fn parse_live_exam_step_options(opts_val: Option<LuaValue>) -> LuaResult<LiveExamStepOptions> {
+    match opts_val {
+        None | Some(LuaValue::Nil) => Ok(LiveExamStepOptions::default()),
+        Some(v) => {
+            let json_val = serde_json::to_value(&v).map_err(|e| {
+                mlua::Error::external(format!("invalid exam solve options: {e}"))
+            })?;
+            serde_json::from_value(json_val).map_err(|e| {
+                mlua::Error::external(format!("invalid exam solve options: {e}"))
+            })
+        }
+    }
 }
 
 fn build_config_table(lua: &Lua, store: Arc<ScriptConfigStore>) -> LuaResult<Table> {
@@ -1927,15 +1935,18 @@ return M
         assert_eq!(prod_ui.poll_ms, Some(2200));
         assert!(prod_ui.live_readers.contains(&"produce_state".to_string()));
         assert!(prod_ui.live_readers.contains(&"exam_state".to_string()));
+        assert!(prod_ui.live_readers.contains(&"produce_catalog".to_string()));
 
         let prod_tree = runner
             .render_script_ui("produce/run_produce.lua", json!({}), false, false)
             .await
             .unwrap();
         assert_eq!(prod_tree["type"], "column");
-        assert_eq!(prod_tree["children"][1]["type"], "split");
+        assert_eq!(prod_tree["children"][1]["type"], "card");
+        assert_eq!(prod_tree["children"][1]["title"], "开局剧本 & 角色选择");
+        assert_eq!(prod_tree["children"][2]["type"], "split");
         // Verify empty Lua tables inside SDUI (e.g. hand tiles when not in exam) are normalized to JSON arrays []
-        let right_children = prod_tree["children"][1]["right"]["children"]
+        let right_children = prod_tree["children"][2]["right"]["children"]
             .as_array()
             .expect("right children must be array");
         let hand_grid = right_children
@@ -1960,13 +1971,76 @@ return M
             .await
             .unwrap();
         assert_eq!(p_act.tone.as_deref(), Some("info"));
+
+        let s_act = runner
+            .invoke_script_ui_action(
+                "produce/run_produce.lua",
+                "set_produce_id",
+                json!({ "value": "produce-006", "produceGroupId": "produce_group-002", "scenarioKey": "nia" }),
+                false,
+                json!({}),
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(s_act.tone.as_deref(), Some("success"));
+
+        let c_act = runner
+            .invoke_script_ui_action(
+                "produce/run_produce.lua",
+                "set_target_idol_card",
+                json!({ "characterId": "hski", "idolCardId": "p_card-hski-3-001" }),
+                false,
+                json!({}),
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(c_act.tone.as_deref(), Some("success"));
+
         let prod_cfg = runner
             .config_store()
             .load_raw("produce.run")
             .unwrap()
             .unwrap();
         assert_eq!(prod_cfg["solverBudgetMs"], 1200);
+        assert_eq!(prod_cfg["produceGroupId"], "produce_group-002");
+        assert_eq!(prod_cfg["produceId"], "produce-006");
+        assert_eq!(prod_cfg["scenario"], "nia");
+        assert_eq!(prod_cfg["targetCharacterId"], "hski");
+        assert_eq!(prod_cfg["targetIdolCardId"], "p_card-hski-3-001");
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parse_live_exam_step_options_rejects_malformed_table() {
+        let lua = Lua::new();
+        let def_none = parse_live_exam_step_options(None).unwrap();
+        assert_eq!(def_none.mode, "open-gnrpa");
+        assert_eq!(def_none.use_drinks, None);
+        assert_eq!(def_none.target_score, None);
+
+        let def_nil = parse_live_exam_step_options(Some(LuaValue::Nil)).unwrap();
+        assert_eq!(def_nil.mode, "open-gnrpa");
+
+        let valid: LuaValue = lua
+            .load(r#"return { mode = "auto", targetScore = 2500, useDrinks = false }"#)
+            .eval()
+            .unwrap();
+        let parsed = parse_live_exam_step_options(Some(valid)).unwrap();
+        assert_eq!(parsed.mode, "auto");
+        assert_eq!(parsed.target_score, Some(2500));
+        assert_eq!(parsed.use_drinks, Some(false));
+
+        let malformed: LuaValue = lua
+            .load(r#"return { targetScore = "2500", useDrinks = false }"#)
+            .eval()
+            .unwrap();
+        let err = parse_live_exam_step_options(Some(malformed)).unwrap_err();
+        assert!(
+            err.to_string().contains("invalid exam solve options"),
+            "unexpected error: {err}"
+        );
     }
 }

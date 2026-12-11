@@ -513,6 +513,22 @@ namespace GakumasPilotBridge
             }
         }
 
+        internal static bool IsCanvasChainReady(Transform start)
+        {
+            if (start == null) return false;
+            try { if (!start.gameObject.activeInHierarchy) return false; } catch { return false; }
+            bool ignoreParent = false;
+            for (var node = start; node != null; node = node.parent)
+            {
+                var cg = node.GetComponent<CanvasGroup>();
+                if (cg == null) continue;
+                if (cg.alpha < 0.99f || (!ignoreParent && (!cg.interactable || !cg.blocksRaycasts)))
+                    return false;
+                ignoreParent |= cg.ignoreParentGroups;
+            }
+            return true;
+        }
+
         internal static object ReadProduceEvent()
         {
             var choices = new List<Dictionary<string, object>>();
@@ -520,7 +536,7 @@ namespace GakumasPilotBridge
             bool active = false;
             string eventId = "", stepId = "", description = "", eventDescription = "", source = "";
             int selectedIndex = 0;
-            bool isEventExecuting = false, isEventExecuted = false;
+            bool isEventExecuting = false, isEventExecuted = false, isBusy = false, choicesReady = false;
             try
             {
                 var p = Campus.Common.User.UserDataManager.UserProduceProgress;
@@ -529,6 +545,7 @@ namespace GakumasPilotBridge
                 var presenters = UnityEngine.Object.FindObjectsOfType<Campus.InGame.Schedule.ScheduleEventScreenPresenter>();
                 if (presenters != null && presenters.Length > 0)
                 {
+                    isBusy = BoolMember(presenters[0], "_isBusy", false);
                     var model = PresenterUtil.Member(presenters[0], "_model");
                     if (model != null)
                     {
@@ -579,6 +596,8 @@ namespace GakumasPilotBridge
                 {
                     var view = views[0];
                     active = true;
+                    bool viewReady = IsCanvasChainReady(view.transform);
+                    bool anyBtnReady = false;
                     selectedIndex = NullableInt1Based(PresenterUtil.Member(view, "_selectedIndex"));
                     description = CampusTextValue(PresenterUtil.Member(view, "_descriptionText"));
                     var buttons = PresenterUtil.Member(view, "_buttons");
@@ -599,14 +618,24 @@ namespace GakumasPilotBridge
                         d["cost"] = texts.TryGetValue("NumberText", out var nt) ? nt : "";
                         d["badge"] = texts.TryGetValue("Text", out var bt) ? bt : "";
                         d["selected"] = selectedIndex == i + 1;
-                        try { d["disabled"] = btn.IsDisabled; } catch { d["disabled"] = false; }
-                        try { d["valid"] = btn.IsValid; } catch { d["valid"] = true; }
-                        bool btnActive = true;
+                        bool disabled = false, valid = true, btnActive = true;
+                        try { disabled = btn.IsDisabled; } catch { }
+                        try { valid = btn.IsValid; } catch { }
                         try { btnActive = btn.gameObject.activeInHierarchy; } catch { }
+                        bool btnReady = btnActive && valid && !disabled && IsCanvasChainReady(btn.transform);
+                        d["disabled"] = disabled;
+                        d["valid"] = valid;
                         d["active"] = btnActive;
+                        d["ready"] = btnReady;
+                        if (btnReady) anyBtnReady = true;
                     }
-                    for (int i = count; i < choices.Count; i++) choices[i]["active"] = false;
+                    for (int i = count; i < choices.Count; i++)
+                    {
+                        choices[i]["active"] = false;
+                        choices[i]["ready"] = false;
+                    }
                     if (string.IsNullOrEmpty(source)) source = "ui";
+                    choicesReady = viewReady && anyBtnReady && !isEventExecuting && !isEventExecuted && !isBusy && !GameReaders.DetectLoading();
                 }
 
                 return new
@@ -620,6 +649,8 @@ namespace GakumasPilotBridge
                     selectedIndex,
                     isEventExecuting,
                     isEventExecuted,
+                    isBusy,
+                    choicesReady,
                     eventEffects,
                     choices,
                     error = active ? "" : "no produce event screen"
@@ -627,7 +658,7 @@ namespace GakumasPilotBridge
             }
             catch (Exception e)
             {
-                return new { active = false, choices, error = "produce_event failed: " + e.Message };
+                return new { active = false, choicesReady = false, choices, error = "produce_event failed: " + e.Message };
             }
         }
 
@@ -678,12 +709,15 @@ namespace GakumasPilotBridge
                 int selectedIndex = hasSel && selIdx >= 0 ? selIdx + 1 : 0;
 
                 var receive = PresenterUtil.Member(view, "_receiveButton");
-                bool receiveEnabled = !BoolMember(receive, "IsDisabled", false);
+                bool receiveEnabled = IsButtonEligible(receive);
+                bool receiveReady = IsButtonReady(receive);
                 var reroll = PresenterUtil.Member(view, "_rerollButton");
-                bool rerollEnabled = !BoolMember(reroll, "IsDisabled", false);
+                bool rerollEnabled = IsButtonReady(reroll);
                 var exclude = PresenterUtil.Member(view, "_excludeButton");
-                bool excludeEnabled = !BoolMember(exclude, "IsDisabled", false);
-                bool skipVisible = IsActiveObj(PresenterUtil.Member(view, "_skipButton"));
+                bool excludeEnabled = IsButtonReady(exclude);
+                var skipBtn = PresenterUtil.Member(view, "_skipButton");
+                bool skipVisible = IsActiveObj(skipBtn);
+                bool skipReady = IsButtonReady(skipBtn);
                 bool skipChecked = BoolMember(PresenterUtil.Member(view, "_skipCheckBox"), "IsOn", false);
                 bool drinkLimitWarning = IsVisibleCanvasGroup(PresenterUtil.Member(view, "_drinkMaxAleart"));
 
@@ -751,9 +785,11 @@ namespace GakumasPilotBridge
                     selectStatus,
                     selectedIndex,
                     receiveEnabled,
+                    receiveReady,
                     rerollEnabled,
                     excludeEnabled,
                     skipVisible,
+                    skipReady,
                     skipChecked,
                     drinkLimitWarning,
                     receiveText = CampusTextValue(PresenterUtil.Member(view, "_receiveText")),
@@ -775,7 +811,32 @@ namespace GakumasPilotBridge
             try
             {
                 var shops = UnityEngine.Object.FindObjectsOfType<Campus.InGame.Schedule.ScheduleShopScreenPresenter>();
-                bool shopScreenOpen = shops != null && shops.Length > 0;
+                Campus.InGame.Schedule.ScheduleShopScreenPresenter shop = null;
+                if (shops != null)
+                {
+                    foreach (var s in shops)
+                    {
+                        if (s != null && s.gameObject != null && s.gameObject.activeInHierarchy) { shop = s; break; }
+                    }
+                }
+                var views = UnityEngine.Object.FindObjectsOfType<Campus.InGame.Schedule.ScheduleShopScreenView>();
+                Campus.InGame.Schedule.ScheduleShopScreenView view = null;
+                if (views != null)
+                {
+                    foreach (var v in views)
+                    {
+                        if (v != null && v.gameObject != null && v.gameObject.activeInHierarchy) { view = v; break; }
+                    }
+                }
+
+                var model = shop?._model;
+                var prodArr = model?.ProductList;
+                bool viewReady = view != null
+                    && view._rootCanvasGroup != null
+                    && IsCanvasChainReady(view._rootCanvasGroup.transform)
+                    && !GameReaders.DetectLoading();
+                bool shopScreenOpen = shop != null && viewReady && prodArr != null && prodArr.Length > 0;
+
                 var p = Campus.Common.User.UserDataManager.UserProduceProgress;
                 bool inProgress = p != null && p.IsInProgress;
                 int producePoint = p != null ? p.ProducePoint : 0;
@@ -787,50 +848,76 @@ namespace GakumasPilotBridge
                     try { remainReroll = p.ShopRemainRerollCount; } catch { }
                 }
 
-                var list = new List<Campus.Common.Proto.Client.Transaction.UserProduceProgressShop>();
-                if (shopScreenOpen)
+                if (prodArr != null && prodArr.Length > 0)
                 {
-                    var model = PresenterUtil.ReadModel(shops[0]);
-                    var prodList = PresenterUtil.Member(model, "ProductList");
-                    if (prodList != null)
+                    for (int idx = 0; idx < prodArr.Length; idx++)
                     {
-                        var modelRows = ReadInteropList<Campus.Common.Proto.Client.Transaction.UserProduceProgressShop>(prodList, 20);
-                        list.AddRange(modelRows);
+                        var s = prodArr[idx];
+                        if (s == null) continue;
+                        int price = 0;
+                        bool discount = false;
+                        try { price = s.GetCurrentPrice(); } catch { try { price = s.Price; } catch { } }
+                        try { discount = s.IsDiscount(); } catch { }
+                        items.Add(new
+                        {
+                            index = idx,
+                            position = s.PositionNumber,
+                            name = s.Name ?? "",
+                            resourceId = s.ResourceId ?? "",
+                            resourceType = s.ResourceType.ToString(),
+                            price,
+                            nextPrice = s.NextPrice,
+                            purchased = s.Purchased,
+                            locked = s.Lock,
+                            upgradeCount = s.UpgradeCount,
+                            discount
+                        });
                     }
                 }
-                if (list.Count == 0)
+                else
                 {
                     var all = Campus.Common.User.UserDataManager.UserProduceProgressShopList?.GetAll();
                     if (all != null)
                     {
-                        foreach (var s in all) if (s != null) list.Add(s);
-                        list.Sort((a, b) => a.PositionNumber.CompareTo(b.PositionNumber));
+                        var fallback = new List<Campus.Common.Proto.Client.Transaction.UserProduceProgressShop>();
+                        foreach (var s in all) if (s != null) fallback.Add(s);
+                        fallback.Sort((a, b) => a.PositionNumber.CompareTo(b.PositionNumber));
+                        for (int idx = 0; idx < fallback.Count; idx++)
+                        {
+                            var s = fallback[idx];
+                            int price = 0;
+                            bool discount = false;
+                            try { price = s.GetCurrentPrice(); } catch { try { price = s.Price; } catch { } }
+                            try { discount = s.IsDiscount(); } catch { }
+                            items.Add(new
+                            {
+                                index = idx,
+                                position = s.PositionNumber,
+                                name = s.Name ?? "",
+                                resourceId = s.ResourceId ?? "",
+                                resourceType = s.ResourceType.ToString(),
+                                price,
+                                nextPrice = s.NextPrice,
+                                purchased = s.Purchased,
+                                locked = s.Lock,
+                                upgradeCount = s.UpgradeCount,
+                                discount
+                            });
+                        }
                     }
                 }
 
-                for (int idx = 0; idx < list.Count; idx++)
+                int selectIndex = -1;
+                try
                 {
-                    var s = list[idx];
-                    if (s == null) continue;
-                    int price = 0;
-                    bool discount = false;
-                    try { price = s.GetCurrentPrice(); } catch { try { price = s.Price; } catch { } }
-                    try { discount = s.IsDiscount(); } catch { }
-                    items.Add(new
-                    {
-                        index = idx,
-                        position = s.PositionNumber,
-                        name = s.Name ?? "",
-                        resourceId = s.ResourceId ?? "",
-                        resourceType = s.ResourceType.ToString(),
-                        price,
-                        nextPrice = s.NextPrice,
-                        purchased = s.Purchased,
-                        locked = s.Lock,
-                        upgradeCount = s.UpgradeCount,
-                        discount
-                    });
+                    var sv = ReadReactiveValue(model, "SelectIndex");
+                    if (sv is int si) selectIndex = si;
                 }
+                catch { }
+                string selectedName = "";
+                try { selectedName = CampusTextValue(view?._selectProductName); } catch { }
+                bool buyDisabled = true;
+                try { buyDisabled = view?.BuyButton == null || view.BuyButton.IsDisabled; } catch { }
 
                 return new
                 {
@@ -840,6 +927,9 @@ namespace GakumasPilotBridge
                     upgradePrice,
                     deletePrice,
                     remainRerollCount = remainReroll,
+                    selectIndex,
+                    selectedName,
+                    buyDisabled,
                     items,
                     error = (items.Count == 0 && !shopScreenOpen) ? "not in produce shop" : ""
                 };
@@ -895,8 +985,110 @@ namespace GakumasPilotBridge
             var cards = new List<object>();
             try
             {
-                var ps = UnityEngine.Object.FindObjectsOfType<ScheduleCustomizeScreenPresenter>();
-                bool customizeScreenOpen = ps != null && ps.Length > 0;
+                ScheduleCustomizeScreenPresenter custPresenter = null;
+                ScheduleCustomizeScreenView custView = null;
+                try
+                {
+                    var ps = UnityEngine.Object.FindObjectsOfType<ScheduleCustomizeScreenPresenter>();
+                    if (ps != null)
+                    {
+                        foreach (var p in ps)
+                        {
+                            if (p != null && p.gameObject != null && p.gameObject.activeInHierarchy) { custPresenter = p; break; }
+                        }
+                    }
+                    var vs = UnityEngine.Object.FindObjectsOfType<ScheduleCustomizeScreenView>();
+                    if (vs != null)
+                    {
+                        foreach (var v in vs)
+                        {
+                            if (v != null && v.gameObject != null && v.gameObject.activeInHierarchy) { custView = v; break; }
+                        }
+                    }
+                }
+                catch { }
+
+                Campus.InGame.Schedule.ProduceCustomizeCardSelectorOverlayPresenter activeOverlay = null;
+                bool overlayOpen = false;
+                try
+                {
+                    var ovs = UnityEngine.Object.FindObjectsOfType<Campus.InGame.Schedule.ProduceCustomizeCardSelectorOverlayPresenter>();
+                    if (ovs != null)
+                    {
+                        foreach (var ov in ovs)
+                        {
+                            if (ov == null || ov.gameObject == null || !ov.gameObject.activeInHierarchy) continue;
+                            try { if (ov.IsClosing) continue; } catch { }
+                            if (!IsCanvasChainReady(ov.transform)) continue;
+                            try
+                            {
+                                var ovView = PresenterUtil.Member(ov, "_view") as Component;
+                                if (ovView != null && !IsCanvasChainReady(ovView.transform)) continue;
+                            }
+                            catch { }
+                            activeOverlay = ov;
+                            overlayOpen = true;
+                            break;
+                        }
+                    }
+                }
+                catch { }
+
+                bool loading = GameReaders.DetectLoading();
+                bool screenReady = custPresenter != null
+                    && custView != null
+                    && IsCanvasChainReady(custView._contentRootCanvasGroup != null ? custView._contentRootCanvasGroup.transform : custView.transform)
+                    && !loading;
+                bool overlayReady = overlayOpen && activeOverlay != null && !loading;
+                bool customizeScreenOpen = screenReady || overlayReady;
+
+                string customizePhase = "none";
+                int remainingCustomizeCount = -1;
+                int selectCustomizeIndex = -1;
+                int affordableCardCount = 0;
+                bool customizeListReady = false;
+                int selectableOptionCount = 0;
+                if (screenReady)
+                {
+                    var model = custPresenter._model;
+                    if (model != null)
+                    {
+                        try { remainingCustomizeCount = model.RemainingCustomizeCount; } catch { }
+                        try { selectCustomizeIndex = model.SelectCustomizeIndex; } catch { }
+                    }
+
+                    bool inOption = custView._executeButtonCanvasGroup != null
+                        && IsCanvasChainReady(custView._executeButtonCanvasGroup.transform);
+                    bool inCard = !inOption
+                        && custView._customizeButtonCanvasGroup != null
+                        && IsCanvasChainReady(custView._customizeButtonCanvasGroup.transform);
+                    customizePhase = inOption ? "select_option" : (inCard ? "select_card" : "transition");
+
+                    try
+                    {
+                        var custItems = ReadCustomizeItemModels(custPresenter, out customizeListReady);
+                        foreach (var im in custItems)
+                        {
+                            if (im != null && !im.IsLackCost && im.RemainCount > 0) affordableCardCount++;
+                        }
+                    }
+                    catch { }
+
+                    try
+                    {
+                        var optViews = ReadInteropList<ScheduleCustomizeInfoButtonView>(custView.CustomizeInfoButtonViews, 10);
+                        foreach (var opt in optViews)
+                        {
+                            if (IsCustomizeOptionSelectable(opt)) selectableOptionCount++;
+                        }
+                    }
+                    catch { }
+                }
+                else if (overlayReady)
+                {
+                    customizeListReady = true;
+                }
+
                 var all = Campus.Common.User.UserDataManager.UserProduceProgressProduceCardList?.GetAll();
                 if (all != null)
                 {
@@ -934,6 +1126,13 @@ namespace GakumasPilotBridge
                 return new
                 {
                     customizeScreenOpen,
+                    overlayOpen,
+                    customizePhase,
+                    remainingCustomizeCount,
+                    selectCustomizeIndex,
+                    affordableCardCount,
+                    customizeListReady,
+                    selectableOptionCount,
                     cards,
                     error = cards.Count == 0 ? "no produce cards" : ""
                 };
@@ -941,6 +1140,617 @@ namespace GakumasPilotBridge
             catch (Exception e)
             {
                 return new { customizeScreenOpen = false, cards, error = "produce_cards failed: " + e.Message };
+            }
+        }
+
+        private static bool IsCustomizeOptionSelectable(ScheduleCustomizeInfoButtonView opt)
+        {
+            if (opt == null || opt.gameObject == null || !opt.gameObject.activeInHierarchy) return false;
+            try
+            {
+                if (opt.Customize == null) return false;
+                if (opt.IsLimitCustomizeCountPerCard || opt.IsLimitCustomizeSlotPerCustomize) return false;
+                if (opt._disbaleMaskCanvasGroup != null && opt._disbaleMaskCanvasGroup.alpha > 0.2f) return false;
+                if (opt.Button == null || opt.Button.IsDisabled) return false;
+                return IsCanvasChainReady(opt.transform);
+            }
+            catch { return false; }
+        }
+
+        private static List<ProduceCardCustomizeGridListItemModel> ReadCustomizeItemModels(
+            ScheduleCustomizeScreenPresenter custPresenter, out bool listReady)
+        {
+            listReady = false;
+            var result = new List<ProduceCardCustomizeGridListItemModel>();
+            if (custPresenter == null) return result;
+            try
+            {
+                var cardList = custPresenter._cardList;
+                if (cardList != null)
+                {
+                    bool isInitialized = false;
+                    bool isDoingSet = false;
+                    try { isInitialized = cardList.IsInitialized; }
+                    catch { isInitialized = BoolMember(cardList, "IsInitialized", false); }
+                    try { isDoingSet = cardList._isDoingSetItemModels; }
+                    catch { isDoingSet = BoolMember(cardList, "_isDoingSetItemModels", false); }
+                    if (!isInitialized || isDoingSet)
+                        return result;
+                }
+
+                int activeCellCount = 0;
+                ProduceCardCustomizeGridListCellPresenter[] cells = null;
+                if (cardList != null)
+                {
+                    cells = cardList.GetComponentsInChildren<ProduceCardCustomizeGridListCellPresenter>();
+                    if (cells != null)
+                    {
+                        foreach (var cell in cells)
+                        {
+                            if (cell != null && cell.gameObject != null && cell.gameObject.activeInHierarchy)
+                                activeCellCount++;
+                        }
+                    }
+                }
+
+                object rawItems = null;
+                if (cardList != null)
+                {
+                    rawItems = PresenterUtil.Member(cardList, "ItemModels")
+                        ?? PresenterUtil.Member(cardList, "_itemModels")
+                        ?? PresenterUtil.Member(cardList, "_items");
+                }
+                if (rawItems == null && custPresenter._model != null)
+                {
+                    rawItems = PresenterUtil.Member(custPresenter._model, "ItemModels")
+                        ?? PresenterUtil.Member(custPresenter._model, "_itemModels")
+                        ?? PresenterUtil.Member(custPresenter._model, "CardList");
+                }
+                if (rawItems != null)
+                {
+                    var items = ReadInteropList<ProduceCardCustomizeGridListItemModel>(rawItems, 256);
+                    foreach (var im in items)
+                    {
+                        if (im != null) result.Add(im);
+                    }
+                    if (result.Count == 0 && activeCellCount == 0)
+                        return result;
+                    listReady = true;
+                    return result;
+                }
+
+                if (cells != null)
+                {
+                    foreach (var cell in cells)
+                    {
+                        if (cell == null || cell.gameObject == null || !cell.gameObject.activeInHierarchy) continue;
+                        var imObj = PresenterUtil.ReadModel(cell);
+                        if (imObj is Il2CppInterop.Runtime.InteropTypes.Il2CppObjectBase il2)
+                        {
+                            var im = il2.TryCast<ProduceCardCustomizeGridListItemModel>();
+                            if (im != null)
+                            {
+                                result.Add(im);
+                                listReady = true;
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+            return result;
+        }
+
+        private static string ScenarioKeyForProduceType(ProduceType pt)
+        {
+            switch (pt)
+            {
+                case ProduceType.FirstStar: return "hajime";
+                case ProduceType.NextIdolAudition: return "nia";
+                case ProduceType.HatsuboshiIdolFestival: return "hif";
+                default: return pt.ToString().ToLowerInvariant();
+            }
+        }
+
+        private static string PlanLabelForType(ProducePlanType plan)
+        {
+            switch (plan)
+            {
+                case ProducePlanType.Plan1: return "Sense";
+                case ProducePlanType.Plan2: return "Logic";
+                case ProducePlanType.Plan3: return "Anomaly";
+                case ProducePlanType.Common: return "Common";
+                default: return plan.ToString();
+            }
+        }
+
+        private static int RarityWeight(IdolCardRarity r)
+        {
+            switch (r)
+            {
+                case IdolCardRarity.Ssr: return 3;
+                case IdolCardRarity.Sr: return 2;
+                case IdolCardRarity.R: return 1;
+                default: return 0;
+            }
+        }
+
+        private static bool AllConditionsValid(
+            Il2CppSystem.Collections.Generic.List<Campus.Common.Proto.Client.Master.ConditionSet> list)
+        {
+            if (list == null || list.Count == 0) return true;
+            for (int i = 0; i < list.Count; i++)
+            {
+                var c = list[i];
+                if (c != null && !c.IsValid()) return false;
+            }
+            return true;
+        }
+
+        private static bool IsProduceViewable(Campus.Common.Proto.Client.Master.Produce pr)
+        {
+            if (pr == null) return false;
+            try { return AllConditionsValid(pr.GetViewConditionSet()); }
+            catch { return true; }
+        }
+
+        private static bool IsProduceUnlocked(Campus.Common.Proto.Client.Master.Produce pr)
+        {
+            if (pr == null) return false;
+            try { return AllConditionsValid(pr.GetUnlockConditionSet()); }
+            catch { return true; }
+        }
+
+        private static object ReadReactiveValue(object owner, string propName)
+        {
+            if (owner == null) return null;
+            var rp = PresenterUtil.Member(owner, propName);
+            if (rp == null) return null;
+            return PresenterUtil.Member(rp, "Value") ?? rp;
+        }
+
+        private static readonly object CatalogCacheLock = new object();
+        private static DateTime _catalogCachedAtUtc = DateTime.MinValue;
+        private static int _catalogCachedOwnedCount = -1;
+        private static int _catalogCachedUnlockedProduceCount = -1;
+        private static List<object> _cachedGroups;
+        private static List<object> _cachedChars;
+        private static List<object> _cachedCards;
+
+        private static int CountUnlockedProduces()
+        {
+            int count = 0;
+            try
+            {
+                var allGroups = Campus.Common.Master.MasterManager.ProduceGroupMaster?
+                    .GetAllWithSortByKey(Campus.Common.Master.ProduceGroupSortType.Id_Asc);
+                if (allGroups == null) return -1;
+                for (int i = 0; i < allGroups.Count; i++)
+                {
+                    var g = allGroups[i];
+                    if (g == null) continue;
+                    bool viewable = true, unlocked = true;
+                    try { viewable = g.IsViewConditionValid(); } catch { }
+                    try { unlocked = g.IsUnlockConditionValid(); } catch { }
+                    if (!viewable || !unlocked) continue;
+                    var ids = g.ProduceIds;
+                    if (ids == null) continue;
+                    var seen = new HashSet<string>(StringComparer.Ordinal);
+                    for (int j = 0; j < ids.Count; j++)
+                    {
+                        string pid = ids[j];
+                        if (string.IsNullOrEmpty(pid) || !seen.Add(pid)) continue;
+                        var pr = Campus.Common.Master.MasterManager.ProduceMaster?.FindByKey(pid);
+                        if (pr != null && IsProduceViewable(pr) && IsProduceUnlocked(pr))
+                            count++;
+                    }
+                }
+            }
+            catch { return -1; }
+            return count;
+        }
+
+        internal static object ReadProducePrepareState() => ReadPrepareSnapshot();
+
+        private static object ReadPrepareSnapshot()
+        {
+            string screenState = GameReaders.DetectScreenState();
+            bool topOpen = false;
+            string currentProduceGroupId = "";
+            bool idolSelectOpen = false;
+            string selectedProduceGroupId = "";
+            string selectedScenarioKey = "";
+            string selectedProduceId = "";
+            string selectedProduceName = "";
+            string selectedIdolCardId = "";
+            string selectedCharacterId = "";
+            string selectedIdolCardName = "";
+            bool selectedIdolDisabled = false;
+            string selectedIdolDisableReason = "";
+            bool supportSelectOpen = false;
+            bool memorySelectOpen = false;
+            bool startConfirmOpen = false;
+
+            try
+            {
+                var tops = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.ProduceTopScreenPresenter>();
+                if (tops != null && tops.Length > 0 && tops[0] != null && tops[0].gameObject.activeInHierarchy)
+                {
+                    topOpen = true;
+                    try { currentProduceGroupId = (ReadReactiveValue(tops[0]._model, "SelectedProduceGroupId") as string) ?? ""; } catch { }
+                }
+            }
+            catch { }
+
+            try
+            {
+                var idols = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.ProduceIdolSelectScreenPresenter>();
+                if (idols != null && idols.Length > 0 && idols[0] != null && idols[0].gameObject.activeInHierarchy)
+                {
+                    idolSelectOpen = true;
+                    var model = idols[0]._model;
+                    if (model != null)
+                    {
+                        try
+                        {
+                            var si = model.SelectInfo;
+                            if (si != null)
+                            {
+                                selectedProduceGroupId = si.ProduceGroup?.Id ?? "";
+                                selectedProduceId = si.Produce?.Id ?? "";
+                                selectedProduceName = si.Produce?.Name ?? "";
+                                if (si.ProduceGroup != null)
+                                {
+                                    try { selectedScenarioKey = ScenarioKeyForProduceType(si.ProduceGroup.Type); } catch { }
+                                }
+                            }
+                        }
+                        catch { }
+                        try
+                        {
+                            var cur = ReadReactiveValue(model, "CurrentCard");
+                            if (cur != null)
+                            {
+                                selectedIdolCardId = (PresenterUtil.Member(cur, "CardId") as string) ?? "";
+                                var ic = Campus.Common.Master.MasterManager.IdolCardMaster?.FindByKey(selectedIdolCardId);
+                                if (ic != null)
+                                {
+                                    selectedCharacterId = ic.CharacterId ?? "";
+                                    selectedIdolCardName = ic.Name ?? "";
+                                }
+                                if (!string.IsNullOrEmpty(selectedCharacterId))
+                                {
+                                    var dis = model.GetDisableData(selectedCharacterId);
+                                    if (dis != null && dis.IsDisable)
+                                    {
+                                        selectedIdolDisabled = true;
+                                        selectedIdolDisableReason = !string.IsNullOrEmpty(dis.DisableProduceCharacterMessage)
+                                            ? dis.DisableProduceCharacterMessage
+                                            : (dis.DisableChallengeModeMessage ?? "disabled");
+                                    }
+                                }
+                            }
+                        }
+                        catch { }
+                    }
+                }
+            }
+            catch { }
+
+            try
+            {
+                var sups = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.ProduceSupportCardSelectScreenPresenter>();
+                if (sups != null && sups.Length > 0 && sups[0] != null && sups[0].gameObject.activeInHierarchy)
+                    supportSelectOpen = true;
+            }
+            catch { }
+
+            try
+            {
+                var mems = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.ProduceMemorySelectScreenPresenter>();
+                if (mems != null && mems.Length > 0 && mems[0] != null && mems[0].gameObject.activeInHierarchy)
+                    memorySelectOpen = true;
+            }
+            catch { }
+
+            try
+            {
+                var starts = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.ProduceStartScreenPresenter>();
+                if (starts != null && starts.Length > 0 && starts[0] != null && starts[0].gameObject.activeInHierarchy)
+                    startConfirmOpen = true;
+            }
+            catch { }
+
+            return new
+            {
+                screenState,
+                topOpen,
+                currentProduceGroupId,
+                idolSelectOpen,
+                selectedProduceGroupId,
+                selectedScenarioKey,
+                selectedProduceId,
+                selectedProduceName,
+                selectedIdolCardId,
+                selectedCharacterId,
+                selectedIdolCardName,
+                selectedIdolDisabled,
+                selectedIdolDisableReason,
+                supportSelectOpen,
+                memorySelectOpen,
+                startConfirmOpen
+            };
+        }
+
+        internal static object ReadProduceCatalog()
+        {
+            var groupsOut = new List<object>();
+            var charsOut = new List<object>();
+            var cardsOut = new List<object>();
+            string error = "";
+            int ownedCardCount = -1;
+            try
+            {
+                var allOwnedCheck = Campus.Common.User.UserDataManager.UserIdolCardList?.GetAll();
+                if (allOwnedCheck != null) ownedCardCount = allOwnedCheck.Count;
+            }
+            catch { }
+            int unlockedProduceCount = CountUnlockedProduces();
+            List<object> cachedGroups = null;
+            List<object> cachedChars = null;
+            List<object> cachedCards = null;
+            lock (CatalogCacheLock)
+            {
+                if (_cachedGroups != null && _cachedChars != null && _cachedCards != null
+                    && (DateTime.UtcNow - _catalogCachedAtUtc).TotalSeconds < 30.0
+                    && ownedCardCount == _catalogCachedOwnedCount
+                    && unlockedProduceCount == _catalogCachedUnlockedProduceCount)
+                {
+                    cachedGroups = _cachedGroups;
+                    cachedChars = _cachedChars;
+                    cachedCards = _cachedCards;
+                }
+            }
+            if (cachedGroups != null)
+            {
+                return new
+                {
+                    groups = cachedGroups,
+                    characters = cachedChars,
+                    idolCards = cachedCards,
+                    prepare = ReadPrepareSnapshot(),
+                    error = ""
+                };
+            }
+            try
+            {
+                // 1. Produce groups & individual scenarios/difficulties
+                var rawGroups = new List<Campus.Common.Proto.Client.Master.ProduceGroup>();
+                try
+                {
+                    var allGroups = Campus.Common.Master.MasterManager.ProduceGroupMaster?
+                        .GetAllWithSortByKey(Campus.Common.Master.ProduceGroupSortType.Id_Asc);
+                    if (allGroups != null)
+                    {
+                        for (int i = 0; i < allGroups.Count; i++)
+                        {
+                            var g = allGroups[i];
+                            if (g != null) rawGroups.Add(g);
+                        }
+                    }
+                }
+                catch { }
+                rawGroups.Sort((a, b) => a.Order.CompareTo(b.Order));
+
+                int builtUnlockedProduceCount = 0;
+                foreach (var g in rawGroups)
+                {
+                    bool viewable = true, unlocked = true;
+                    string lockDesc = "";
+                    try { viewable = g.IsViewConditionValid(); } catch { }
+                    try { unlocked = g.IsUnlockConditionValid(); } catch { }
+                    try { lockDesc = g.GetLockDescription() ?? ""; } catch { }
+                    if (!viewable) continue;
+
+                    var rawProds = new List<Campus.Common.Proto.Client.Master.Produce>();
+                    var seenProdIds = new HashSet<string>(StringComparer.Ordinal);
+                    try
+                    {
+                        var ids = g.ProduceIds;
+                        if (ids != null)
+                        {
+                            for (int i = 0; i < ids.Count; i++)
+                            {
+                                string pid = ids[i];
+                                if (string.IsNullOrEmpty(pid) || !seenProdIds.Add(pid)) continue;
+                                var pr = Campus.Common.Master.MasterManager.ProduceMaster?.FindByKey(pid);
+                                if (pr != null) rawProds.Add(pr);
+                            }
+                        }
+                    }
+                    catch { }
+                    rawProds.Sort(CompareProduces);
+
+                    var prodsOut = new List<object>();
+                    foreach (var pr in rawProds)
+                    {
+                        if (!IsProduceViewable(pr)) continue;
+                        bool prUnlocked = unlocked && IsProduceUnlocked(pr);
+                        if (prUnlocked) builtUnlockedProduceCount++;
+                        string diffRank = "";
+                        try { diffRank = pr.DifficultyRank.ToString(); } catch { }
+                        string splitType = "";
+                        try { splitType = pr.ProduceSplitType.ToString(); } catch { }
+                        prodsOut.Add(new
+                        {
+                            id = pr.Id ?? "",
+                            name = pr.Name ?? "",
+                            produceGroupId = g.Id ?? "",
+                            produceType = pr.ProduceType.ToString(),
+                            scenarioKey = ScenarioKeyForProduceType(pr.ProduceType),
+                            difficultyRank = diffRank,
+                            splitType,
+                            steps = pr.Steps,
+                            actionPoint = pr.ActionPointQuantity,
+                            unlocked = prUnlocked,
+                            order = pr.Order
+                        });
+                    }
+
+                    groupsOut.Add(new
+                    {
+                        id = g.Id ?? "",
+                        name = g.Name ?? "",
+                        produceType = g.Type.ToString(),
+                        scenarioKey = ScenarioKeyForProduceType(g.Type),
+                        unlocked,
+                        lockDescription = lockDesc,
+                        order = g.Order,
+                        produces = prodsOut
+                    });
+                }
+
+                // 2. Characters lookup & ordering
+                var charOrder = new Dictionary<string, int>(StringComparer.Ordinal);
+                var charNames = new Dictionary<string, string>(StringComparer.Ordinal);
+                var charList = new List<Campus.Common.Proto.Client.Master.Character>();
+                try
+                {
+                    var allChars = Campus.Common.Master.MasterManager.CharacterMaster?
+                        .GetAllWithSortByKey(Campus.Common.Master.CharacterSortType.Id_Asc);
+                    if (allChars != null)
+                    {
+                        for (int i = 0; i < allChars.Count; i++)
+                        {
+                            var ch = allChars[i];
+                            if (ch == null || !ch.IsPlayable) continue;
+                            charList.Add(ch);
+                        }
+                    }
+                }
+                catch { }
+                charList.Sort((a, b) => a.Order.CompareTo(b.Order));
+                for (int i = 0; i < charList.Count; i++)
+                {
+                    string cid = charList[i].Id ?? "";
+                    charOrder[cid] = charList[i].Order;
+                    charNames[cid] = charList[i].Name ?? cid;
+                }
+
+                // 3. Owned P-Idol cards
+                var ownedCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+                var rawCards = new List<(int chOrd, int rarOrd, int pot, int lim, string id, object dto)>();
+                try
+                {
+                    var allOwned = Campus.Common.User.UserDataManager.UserIdolCardList?.GetAll();
+                    if (allOwned != null)
+                    {
+                        foreach (var uc in allOwned)
+                        {
+                            if (uc == null) continue;
+                            string cardId = uc.IdolCardId ?? "";
+                            if (string.IsNullOrEmpty(cardId)) continue;
+                            var ic = uc.GetIdolCard() ?? Campus.Common.Master.MasterManager.IdolCardMaster?.FindByKey(cardId);
+                            if (ic == null) continue;
+
+                            string cid = ic.CharacterId ?? "";
+                            string chName = charNames.TryGetValue(cid, out var cn) ? cn : (ic.CharacterName ?? cid);
+                            int cOrd = charOrder.TryGetValue(cid, out var co) ? co : 9999;
+                            ownedCounts[cid] = ownedCounts.TryGetValue(cid, out var curCnt) ? curCnt + 1 : 1;
+
+                            int lim = 0, pot = 0, vo = 0, da = 0, vi = 0, sta = 0;
+                            try { lim = uc.LevelLimitRankInt; } catch { try { lim = (int)uc.LevelLimitRank; } catch { } }
+                            try { pot = uc.PotentialRankInt; } catch { try { pot = (int)uc.PotentialRank; } catch { } }
+                            try { vo = uc.ProduceVocalStatusUp; } catch { }
+                            try { da = uc.ProduceDanceStatusUp; } catch { }
+                            try { vi = uc.ProduceVisualStatusUp; } catch { }
+                            try { sta = uc.ProduceStaminaStatusUp; } catch { }
+
+                            string rarity = ic.Rarity.ToString();
+                            string planType = ic.PlanType.ToString();
+                            string planLabel = PlanLabelForType(ic.PlanType);
+
+                            rawCards.Add((cOrd, RarityWeight(ic.Rarity), pot, lim, cardId, new
+                            {
+                                idolCardId = cardId,
+                                characterId = cid,
+                                characterName = chName,
+                                name = ic.Name ?? cardId,
+                                rarity,
+                                planType,
+                                planLabel,
+                                levelLimitRank = lim,
+                                potentialRank = pot,
+                                vocal = vo,
+                                dance = da,
+                                visual = vi,
+                                stamina = sta
+                            }));
+                        }
+                    }
+                }
+                catch (Exception e) { error = "read user idol cards: " + e.Message; }
+
+                rawCards.Sort((a, b) =>
+                {
+                    int c = a.chOrd.CompareTo(b.chOrd);
+                    if (c != 0) return c;
+                    c = b.rarOrd.CompareTo(a.rarOrd);
+                    if (c != 0) return c;
+                    c = b.pot.CompareTo(a.pot);
+                    if (c != 0) return c;
+                    c = b.lim.CompareTo(a.lim);
+                    if (c != 0) return c;
+                    return string.CompareOrdinal(a.id, b.id);
+                });
+                foreach (var rc in rawCards) cardsOut.Add(rc.dto);
+
+                foreach (var ch in charList)
+                {
+                    string cid = ch.Id ?? "";
+                    int cnt = ownedCounts.TryGetValue(cid, out var oc) ? oc : 0;
+                    if (cnt == 0) continue;
+                    charsOut.Add(new
+                    {
+                        id = cid,
+                        name = ch.Name ?? cid,
+                        ownedCardCount = cnt,
+                        order = ch.Order
+                    });
+                }
+
+                if (string.IsNullOrEmpty(error) && groupsOut.Count > 0)
+                {
+                    lock (CatalogCacheLock)
+                    {
+                        _cachedGroups = groupsOut;
+                        _cachedChars = charsOut;
+                        _cachedCards = cardsOut;
+                        _catalogCachedAtUtc = DateTime.UtcNow;
+                        _catalogCachedOwnedCount = ownedCardCount;
+                        _catalogCachedUnlockedProduceCount = unlockedProduceCount >= 0 ? unlockedProduceCount : builtUnlockedProduceCount;
+                    }
+                }
+
+                return new
+                {
+                    groups = groupsOut,
+                    characters = charsOut,
+                    idolCards = cardsOut,
+                    prepare = ReadPrepareSnapshot(),
+                    error
+                };
+            }
+            catch (Exception e)
+            {
+                return new
+                {
+                    groups = groupsOut,
+                    characters = charsOut,
+                    idolCards = cardsOut,
+                    prepare = ReadPrepareSnapshot(),
+                    error = "produce_catalog failed: " + e.Message
+                };
             }
         }
 
@@ -954,6 +1764,406 @@ namespace GakumasPilotBridge
                 return "opened ProduceTop";
             }
             catch (Exception e) { return "produce_enter failed: " + e.Message; }
+        }
+
+        internal static string ProduceSelectScenario(string produceId, string produceGroupId, string scenario)
+        {
+            try
+            {
+                var tops = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.ProduceTopScreenPresenter>();
+                if (tops == null || tops.Length == 0 || tops[0] == null || !tops[0].gameObject.activeInHierarchy)
+                    return "NOT_ON_PRODUCE_TOP";
+
+                var presenter = tops[0];
+                var model = presenter._model;
+                if (model == null) return "ProduceTopScreenModel unavailable";
+
+                var items = ReadInteropList<Campus.OutGame.ProduceSelectPageListItemModel>(model.GetItemModels(), 32);
+                if (items.Count == 0) return "no produce groups available on ProduceTop";
+
+                string wantProdId = (produceId ?? "").Trim();
+                string wantGroupId = (produceGroupId ?? "").Trim();
+                string wantScenario = (scenario ?? "").Trim().ToLowerInvariant();
+                if (wantScenario == "auto") wantScenario = "";
+
+                Campus.OutGame.ProduceSelectPageListItemModel matchedItem = null;
+                Campus.Common.Proto.Client.Master.Produce matchedProduce = null;
+
+                // 1. Exact produceId match ONLY (no silent fallthrough)
+                if (!string.IsNullOrEmpty(wantProdId))
+                {
+                    foreach (var it in items)
+                    {
+                        var grp = it?.ProduceGroup;
+                        if (grp == null) continue;
+                        var candidates = CollectItemProduces(it);
+                        foreach (var pr in candidates)
+                        {
+                            if (pr != null && string.Equals(pr.Id, wantProdId, StringComparison.OrdinalIgnoreCase))
+                            {
+                                matchedItem = it;
+                                matchedProduce = pr;
+                                break;
+                            }
+                        }
+                        if (matchedProduce != null) break;
+                    }
+                    if (matchedItem == null || matchedProduce == null)
+                        return $"SCENARIO_NOT_FOUND: produce={wantProdId}";
+                }
+                // 2. Exact produceGroupId match ONLY (no fallback to scenario/focused)
+                else if (!string.IsNullOrEmpty(wantGroupId))
+                {
+                    foreach (var it in items)
+                    {
+                        var grp = it?.ProduceGroup;
+                        if (grp == null) continue;
+                        if (string.Equals(grp.Id, wantGroupId, StringComparison.OrdinalIgnoreCase))
+                        {
+                            matchedItem = it;
+                            matchedProduce = PickDefaultUnlockedProduce(it, model);
+                            break;
+                        }
+                    }
+                    if (matchedItem == null)
+                        return $"SCENARIO_NOT_FOUND: group={wantGroupId}";
+                }
+                // 3. Scenario key (`hajime`/`nia`/`hif`) match ONLY (no fallback to focused)
+                else if (!string.IsNullOrEmpty(wantScenario))
+                {
+                    foreach (var it in items)
+                    {
+                        var grp = it?.ProduceGroup;
+                        if (grp == null) continue;
+                        bool scenHit = string.Equals(ScenarioKeyForProduceType(grp.Type), wantScenario, StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(grp.Type.ToString(), wantScenario, StringComparison.OrdinalIgnoreCase);
+                        if (!scenHit) continue;
+                        matchedItem = it;
+                        matchedProduce = PickDefaultUnlockedProduce(it, model);
+                        if (matchedProduce != null) break;
+                    }
+                    if (matchedItem == null)
+                        return $"SCENARIO_NOT_FOUND: scenario={wantScenario}";
+                }
+                // 4. All three empty/auto: fallback to currently focused ProduceTop group
+                else
+                {
+                    int curIdx = model.CurrentIndex;
+                    if (curIdx >= 0 && curIdx < items.Count) matchedItem = items[curIdx];
+                    else matchedItem = items[0];
+                    matchedProduce = PickDefaultUnlockedProduce(matchedItem, model);
+                }
+
+                if (matchedItem == null || matchedItem.ProduceGroup == null)
+                    return $"SCENARIO_NOT_FOUND: group={wantGroupId} produce={wantProdId} scenario={wantScenario}";
+                if (!matchedItem.IsUnlockConditionValid)
+                    return $"SCENARIO_LOCKED: {matchedItem.ProduceGroup.Name} ({matchedItem.LockDescription})";
+                if (matchedProduce == null)
+                    return $"PRODUCE_NOT_FOUND in group {matchedItem.ProduceGroup.Id}";
+                if (!IsProduceUnlocked(matchedProduce))
+                    return $"PRODUCE_LOCKED: {matchedProduce.Name} ({matchedProduce.Id})";
+                if (IsHifFinalBlocked(matchedProduce, matchedItem, model, out var hifLockReason))
+                    return $"PRODUCE_LOCKED: {matchedProduce.Name} ({matchedProduce.Id}) ({hifLockReason})";
+                // Keep the carousel aligned to the chosen ProduceGroup before transitioning
+                try
+                {
+                    if (presenter._listPresenter != null && matchedItem.Index != model.CurrentIndex)
+                    {
+                        presenter._listPresenter.SelectIndex(matchedItem.Index, true);
+                    }
+                }
+                catch { }
+
+                presenter.TryMoveToNextScreenAsync(matchedItem.ProduceGroup, matchedProduce, PresenterUtil.GetCt(presenter));
+                return $"scenario selected: {matchedItem.ProduceGroup.Name} / {matchedProduce.Name} ({matchedProduce.Id})";
+            }
+            catch (Exception e) { return "produce_select_scenario failed: " + e.Message; }
+        }
+
+        private static List<Campus.Common.Proto.Client.Master.Produce> CollectItemProduces(
+            Campus.OutGame.ProduceSelectPageListItemModel item)
+        {
+            var result = new List<Campus.Common.Proto.Client.Master.Produce>();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            try
+            {
+                var meet = ReadInteropList<Campus.Common.Proto.Client.Master.Produce>(item.MeetConditionsProduces, 32);
+                foreach (var p in meet)
+                {
+                    if (p != null && seen.Add(p.Id ?? "")) result.Add(p);
+                }
+            }
+            catch { }
+            try
+            {
+                var ids = item.ProduceGroup?.ProduceIds;
+                if (ids != null)
+                {
+                    for (int i = 0; i < ids.Count; i++)
+                    {
+                        string pid = ids[i];
+                        if (string.IsNullOrEmpty(pid) || !seen.Add(pid)) continue;
+                        var pr = Campus.Common.Master.MasterManager.ProduceMaster?.FindByKey(pid);
+                        if (pr != null && IsProduceViewable(pr)) result.Add(pr);
+                    }
+                }
+            }
+            catch { }
+            result.Sort(CompareProduces);
+            return result;
+        }
+
+        private static int CompareProduces(
+            Campus.Common.Proto.Client.Master.Produce a,
+            Campus.Common.Proto.Client.Master.Produce b)
+        {
+            if (ReferenceEquals(a, b)) return 0;
+            if (a == null) return -1;
+            if (b == null) return 1;
+            int otA = 0, otB = 0;
+            try { otA = (int)a.ProduceSelectScreenOrderType; } catch { }
+            try { otB = (int)b.ProduceSelectScreenOrderType; } catch { }
+            int c = otA.CompareTo(otB);
+            if (c != 0) return c;
+            int ordA = 0, ordB = 0;
+            try { ordA = a.Order; } catch { }
+            try { ordB = b.Order; } catch { }
+            c = ordA.CompareTo(ordB);
+            if (c != 0) return c;
+            return string.CompareOrdinal(a.Id ?? "", b.Id ?? "");
+        }
+
+        private static int ProduceDifficultyScore(Campus.Common.Proto.Client.Master.Produce pr)
+        {
+            if (pr == null) return 0;
+            string name = "";
+            try { name = pr.Name ?? ""; } catch { }
+            if (name.IndexOf("レジェンド", StringComparison.Ordinal) >= 0 || name.IndexOf("legend", StringComparison.OrdinalIgnoreCase) >= 0) return 400;
+            if (name.IndexOf("マスター", StringComparison.Ordinal) >= 0 || name.IndexOf("master", StringComparison.OrdinalIgnoreCase) >= 0) return 300;
+            if (name.IndexOf("プロ", StringComparison.Ordinal) >= 0 || name.IndexOf("pro", StringComparison.OrdinalIgnoreCase) >= 0) return 200;
+            if (name.IndexOf("レギュラー", StringComparison.Ordinal) >= 0 || name.IndexOf("regular", StringComparison.OrdinalIgnoreCase) >= 0) return 100;
+            if (name.IndexOf("本戦", StringComparison.Ordinal) >= 0 || name.IndexOf("final", StringComparison.OrdinalIgnoreCase) >= 0) return 200;
+            if (name.IndexOf("選抜", StringComparison.Ordinal) >= 0 || name.IndexOf("selection", StringComparison.OrdinalIgnoreCase) >= 0) return 100;
+            try
+            {
+                if (pr.ProduceSplitType == ProduceSplitType.Final) return 200;
+                if (pr.ProduceSplitType == ProduceSplitType.Selection) return 100;
+            }
+            catch { }
+            try
+            {
+                int raw = pr.DifficultyRank;
+                if (raw >= 0) return (raw + 1) * 100;
+            }
+            catch { }
+            return 0;
+        }
+
+        private static bool IsHifFinalBlocked(
+            Campus.Common.Proto.Client.Master.Produce pr,
+            Campus.OutGame.ProduceSelectPageListItemModel item,
+            Campus.OutGame.ProduceTopScreenModel topModel,
+            out string reason)
+        {
+            reason = "";
+            if (pr == null) return false;
+            bool isHifFinal = false;
+            try { isHifFinal = pr.ProduceSplitType == ProduceSplitType.Final; } catch { }
+            if (!isHifFinal) return false;
+
+            bool emptyMem = false;
+            bool disabledBtn = false;
+            bool lockedBtn = false;
+            if (item != null)
+            {
+                try { disabledBtn = item.IsDisabledHifFinalButton; } catch { }
+                try { lockedBtn = item.IsLockedHifFinalButton; } catch { }
+            }
+            if (topModel != null)
+            {
+                try { emptyMem = topModel.IsEmptySelectionMemory(); } catch { }
+                try { if (!disabledBtn) disabledBtn = topModel.IsDisabledHifFinalButton(); } catch { }
+                try { if (!lockedBtn) lockedBtn = topModel.IsLockedHifFinalButton(); } catch { }
+            }
+
+            if (emptyMem || disabledBtn)
+            {
+                reason = "no selection memory";
+                return true;
+            }
+            if (lockedBtn)
+            {
+                reason = "HIF final locked";
+                return true;
+            }
+            return false;
+        }
+
+        private static Campus.Common.Proto.Client.Master.Produce PickDefaultUnlockedProduce(
+            Campus.OutGame.ProduceSelectPageListItemModel item,
+            Campus.OutGame.ProduceTopScreenModel topModel = null)
+        {
+            var list = CollectItemProduces(item);
+            Campus.Common.Proto.Client.Master.Produce best = null;
+            int bestDiff = -1;
+            int bestGrowth = -1;
+            int bestOrderType = int.MinValue;
+            int bestOrder = int.MinValue;
+            foreach (var p in list)
+            {
+                if (p == null || !IsProduceUnlocked(p)) continue;
+                if (IsHifFinalBlocked(p, item, topModel, out _)) continue;
+                int diff = ProduceDifficultyScore(p);
+                int growth = 0;
+                try { growth = p.IdolCardParameterGrowthLimit; } catch { }
+                int orderType = 0;
+                try { orderType = (int)p.ProduceSelectScreenOrderType; } catch { }
+                int ord = 0;
+                try { ord = p.Order; } catch { }
+                if (best == null
+                    || diff > bestDiff
+                    || (diff == bestDiff && growth > bestGrowth)
+                    || (diff == bestDiff && growth == bestGrowth && orderType > bestOrderType)
+                    || (diff == bestDiff && growth == bestGrowth && orderType == bestOrderType && ord > bestOrder))
+                {
+                    best = p;
+                    bestDiff = diff;
+                    bestGrowth = growth;
+                    bestOrderType = orderType;
+                    bestOrder = ord;
+                }
+            }
+            return best ?? (list.Count > 0 ? list[0] : null);
+        }
+
+        internal static string ProduceSelectIdol(string idolCardId, string characterId, bool confirm)
+        {
+            try
+            {
+                var presenters = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.ProduceIdolSelectScreenPresenter>();
+                if (presenters == null || presenters.Length == 0 || presenters[0] == null || !presenters[0].gameObject.activeInHierarchy)
+                    return "NOT_ON_IDOL_SELECT";
+
+                var presenter = presenters[0];
+                var model = presenter._model;
+                if (model == null) return "ProduceIdolSelectScreenModel unavailable";
+
+                string wantCardId = (idolCardId ?? "").Trim();
+                string wantCharId = (characterId ?? "").Trim();
+                Campus.Common.Proto.Client.Transaction.UserIdolCard targetUserCard = null;
+                Campus.Common.Proto.Client.Master.IdolCard targetMaster = null;
+
+                var allOwned = Campus.Common.User.UserDataManager.UserIdolCardList?.GetAll();
+                if (!string.IsNullOrEmpty(wantCardId))
+                {
+                    if (allOwned != null)
+                    {
+                        foreach (var uc in allOwned)
+                        {
+                            if (uc != null && string.Equals(uc.IdolCardId, wantCardId, StringComparison.OrdinalIgnoreCase))
+                            {
+                                targetUserCard = uc;
+                                targetMaster = uc.GetIdolCard() ?? Campus.Common.Master.MasterManager.IdolCardMaster?.FindByKey(uc.IdolCardId);
+                                break;
+                            }
+                        }
+                    }
+                    if (targetUserCard == null)
+                        return $"IDOL_CARD_NOT_OWNED: {wantCardId}";
+                }
+                else if (!string.IsNullOrEmpty(wantCharId))
+                {
+                    int bestScore = -1;
+                    if (allOwned != null)
+                    {
+                        foreach (var uc in allOwned)
+                        {
+                            if (uc == null) continue;
+                            var ic = uc.GetIdolCard() ?? Campus.Common.Master.MasterManager.IdolCardMaster?.FindByKey(uc.IdolCardId);
+                            if (ic == null) continue;
+                            if (!string.Equals(ic.CharacterId, wantCharId, StringComparison.OrdinalIgnoreCase)) continue;
+                            int pot = 0, lim = 0;
+                            try { pot = uc.PotentialRankInt; } catch { }
+                            try { lim = uc.LevelLimitRankInt; } catch { }
+                            int sc = RarityWeight(ic.Rarity) * 10000 + pot * 100 + lim;
+                            if (sc > bestScore)
+                            {
+                                bestScore = sc;
+                                targetUserCard = uc;
+                                targetMaster = ic;
+                            }
+                        }
+                    }
+                    if (targetUserCard == null)
+                        return $"CHARACTER_CARD_NOT_OWNED: {wantCharId}";
+                }
+                else
+                {
+                    var cur = ReadReactiveValue(model, "CurrentCard");
+                    string curId = cur != null ? (PresenterUtil.Member(cur, "CardId") as string) ?? "" : "";
+                    if (string.IsNullOrEmpty(curId)) return "NO_CURRENT_IDOL_SELECTED";
+                    wantCardId = curId;
+                    targetMaster = Campus.Common.Master.MasterManager.IdolCardMaster?.FindByKey(curId);
+                }
+
+                string resolvedCardId = targetUserCard != null ? targetUserCard.IdolCardId : wantCardId;
+                string resolvedCharId = targetMaster?.CharacterId ?? wantCharId;
+                string resolvedCardName = targetMaster?.Name ?? resolvedCardId;
+                string resolvedCharName = targetMaster?.CharacterName ?? resolvedCharId;
+
+                if (!string.IsNullOrEmpty(resolvedCharId))
+                {
+                    try
+                    {
+                        var dis = model.GetDisableData(resolvedCharId);
+                        if (dis != null && dis.IsDisable)
+                        {
+                            string reason = !string.IsNullOrEmpty(dis.DisableProduceCharacterMessage)
+                                ? dis.DisableProduceCharacterMessage
+                                : (dis.DisableChallengeModeMessage ?? "character disabled for this scenario");
+                            return $"IDOL_DISABLED: {resolvedCharName} ({reason})";
+                        }
+                    }
+                    catch { }
+                }
+
+                // Select card in grid & presenter model
+                if (targetUserCard != null)
+                {
+                    try { presenter._cardListPresenter?.SetCurrentCard(resolvedCardId, true); } catch { }
+                    presenter.TrySetCurrentCard(true, resolvedCardId);
+                }
+
+                if (!string.IsNullOrEmpty(resolvedCardId))
+                {
+                    var curAfter = ReadReactiveValue(model, "CurrentCard");
+                    string curAfterId = curAfter != null ? (PresenterUtil.Member(curAfter, "CardId") as string) ?? "" : "";
+                    if (!string.Equals(curAfterId, resolvedCardId, StringComparison.OrdinalIgnoreCase))
+                        return $"IDOL_SELECT_NOT_APPLIED: current card is '{curAfterId}', expected '{resolvedCardId}'";
+                }
+
+                if (confirm)
+                {
+                    if (BoolMember(model, "IsTransitioning", false))
+                        return $"IDOL_CONFIRM_NOT_READY: screen is transitioning for {resolvedCharName} [{resolvedCardName}] ({resolvedCardId})";
+
+                    var views = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.ProduceIdolSelectScreenView>();
+                    if (views == null || views.Length == 0 || views[0] == null || views[0].gameObject == null || !views[0].gameObject.activeInHierarchy || views[0].EnterButton == null)
+                        return $"IDOL_CONFIRM_NOT_READY: EnterButton unavailable for {resolvedCharName} [{resolvedCardName}] ({resolvedCardId})";
+
+                    var btn = views[0].EnterButton;
+                    if (!IsCanvasChainReady(btn.transform))
+                        return $"IDOL_CONFIRM_NOT_READY: EnterButton canvas not ready for {resolvedCharName} [{resolvedCardName}] ({resolvedCardId})";
+                    if (btn.IsDisabled)
+                        return $"IDOL_ENTER_DISABLED: {resolvedCharName} [{resolvedCardName}] ({resolvedCardId})";
+                    if (PresenterUtil.InvokeCampusButton(btn, out var detail))
+                        return $"idol selected & confirmed: {resolvedCharName} [{resolvedCardName}] ({resolvedCardId}) ({detail})";
+                    return $"IDOL_CONFIRM_NOT_READY: EnterButton not interactable ({detail}) for {resolvedCharName} [{resolvedCardName}] ({resolvedCardId})";
+                }
+
+                return $"idol selected: {resolvedCharName} [{resolvedCardName}] ({resolvedCardId})";
+            }
+            catch (Exception e) { return "produce_select_idol failed: " + e.Message; }
         }
 
         internal static string ProduceStepChoose(string step, int index1)
@@ -1027,16 +2237,34 @@ namespace GakumasPilotBridge
         {
             try
             {
+                if (GameReaders.DetectLoading()) return "EVENT_BUSY_LOADING";
+                var presenters = UnityEngine.Object.FindObjectsOfType<Campus.InGame.Schedule.ScheduleEventScreenPresenter>();
+                if (presenters != null && presenters.Length > 0 && presenters[0] != null)
+                {
+                    if (BoolMember(presenters[0], "_isBusy", false))
+                        return "EVENT_PRESENTER_BUSY";
+                    var model = PresenterUtil.Member(presenters[0], "_model");
+                    if (model != null)
+                    {
+                        if (BoolMember(model, "IsEventExecuting", false))
+                            return "EVENT_ALREADY_EXECUTING";
+                        if (BoolMember(model, "IsEventExecuted", false))
+                            return "EVENT_ALREADY_EXECUTED";
+                    }
+                }
+
                 var views = UnityEngine.Object.FindObjectsOfType<ProduceChoicesView>();
                 if (views == null || views.Length == 0) return "no produce choices view";
                 var view = views[0];
+                if (!IsCanvasChainReady(view.transform))
+                    return "EVENT_VIEW_NOT_READY";
                 var buttons = PresenterUtil.Member(view, "_buttons");
                 int count = ArrayLength(buttons);
                 if (count == 0) return "no choice buttons";
                 if (index1 < 1 || index1 > count) return $"index out of range (1..{count})";
 
                 var btn = ListItem(buttons, index1 - 1) as ProduceChoicesButton;
-                if (btn == null || !btn.IsValid || btn.IsDisabled || !btn.gameObject.activeInHierarchy)
+                if (btn == null || !btn.IsValid || btn.IsDisabled || !IsCanvasChainReady(btn.transform))
                     return $"choice {index1} not selectable";
 
                 var t = view.GetType();
@@ -1056,6 +2284,7 @@ namespace GakumasPilotBridge
         {
             try
             {
+                if (GameReaders.DetectLoading()) return "REWARD_BUSY_LOADING";
                 var view = FindReadyRewardView();
                 if (view == null) return "no ready produce reward screen";
                 var t = view.GetType();
@@ -1076,6 +2305,8 @@ namespace GakumasPilotBridge
                 if (act == "select") return $"reward slot {index1} selected";
                 if (act == "skip")
                 {
+                    var skipBtn = PresenterUtil.Member(view, "_skipButton");
+                    if (!IsButtonReady(skipBtn)) return "skip is not enabled";
                     var skip = t.GetMethod("SelectSkip", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
                     if (skip == null) return "SelectSkip not found";
                     skip.Invoke(view, null);
@@ -1083,7 +2314,7 @@ namespace GakumasPilotBridge
                 }
 
                 var btn = act == "receive" ? view._receiveButton : act == "reroll" ? view._rerollButton : view._excludeButton;
-                if (btn == null || btn.IsDisabled) return $"{act} is not enabled";
+                if (!IsButtonReady(btn)) return $"{act} is not enabled";
 
                 string method = act == "receive" ? "DecideReceiveAsync" : act == "reroll" ? "ClickRerollAsync" : "ClickExcludeAsync";
                 var m = t.GetMethod(method, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
@@ -1098,21 +2329,52 @@ namespace GakumasPilotBridge
         {
             try
             {
+                if (GameReaders.DetectLoading()) return "SHOP_BUSY_LOADING";
                 var ps = UnityEngine.Object.FindObjectsOfType<Campus.InGame.Schedule.ScheduleShopScreenPresenter>();
-                if (ps == null || ps.Length == 0) return "no produce shop screen";
+                if (ps == null || ps.Length == 0 || ps[0] == null || !ps[0].gameObject.activeInHierarchy)
+                    return "no produce shop screen";
                 var p = ps[0];
-                p.SelectProduct(index0);
                 var views = UnityEngine.Object.FindObjectsOfType<Campus.InGame.Schedule.ScheduleShopScreenView>();
-                if (views != null && views.Length > 0 && views[0] != null)
+                var view = (views != null && views.Length > 0) ? views[0] : null;
+                if (view == null || view._rootCanvasGroup == null || !IsCanvasChainReady(view._rootCanvasGroup.transform))
+                    return "SHOP_VIEW_NOT_READY";
+
+                var model = p._model;
+                var prodArr = model?.ProductList;
+                if (prodArr == null || index0 < 0 || index0 >= prodArr.Length)
+                    return $"SHOP_INDEX_OUT_OF_RANGE: {index0}";
+                var item = prodArr[index0];
+                if (item == null) return $"SHOP_SLOT_EMPTY: {index0}";
+                if (item.Purchased) return $"SHOP_ALREADY_PURCHASED: {item.Name}";
+                if (item.Lock) return $"SHOP_ITEM_LOCKED: {item.Name}";
+                if (model.InProgress) return "SHOP_ALREADY_IN_PROGRESS";
+
+                // Select via the real UI product button so the presenter's native click handler binds selection & BuyButton
+                bool clickedProductBtn = false;
+                string selectDetail = "";
+                try
                 {
-                    var buyBtn = views[0].BuyButton;
-                    if (buyBtn == null || buyBtn.IsDisabled)
-                        return $"shop buy disabled for index {index0}";
-                    if (PresenterUtil.InvokeCampusButton(buyBtn, out var detail))
-                        return $"produce shop buy clicked (index={index0}, {detail})";
+                    var btnList = view.ProductButtonList;
+                    if (btnList != null && index0 < btnList.Length && btnList[index0] != null && btnList[index0].Button != null)
+                    {
+                        clickedProductBtn = PresenterUtil.InvokeCampusButton(btnList[index0].Button, out selectDetail);
+                    }
                 }
-                p.BuyProductRequestAsync(PresenterUtil.GetCt(p));
-                return $"produce shop buy requested (index={index0})";
+                catch { }
+                if (!clickedProductBtn)
+                {
+                    p.SelectProduct(index0);
+                    selectDetail = "SelectProduct(" + index0 + ")";
+                }
+
+                var buyBtn = view.BuyButton;
+                if (buyBtn == null || buyBtn.IsDisabled || !buyBtn.IsEnabled || !IsCanvasChainReady(buyBtn.transform))
+                    return $"SHOP_BUY_DISABLED: index={index0} pos={item.PositionNumber} name={item.Name} via={selectDetail}";
+
+                if (PresenterUtil.InvokeCampusButton(buyBtn, out var detail))
+                    return $"produce shop buy clicked (index={index0}, pos={item.PositionNumber}, name={item.Name}, sel={selectDetail}, buy={detail})";
+
+                return $"SHOP_BUY_BUTTON_UNWIRED: index={index0} pos={item.PositionNumber}";
             }
             catch (Exception e) { return "produce_shop_buy failed: " + e.Message; }
         }
@@ -1132,12 +2394,18 @@ namespace GakumasPilotBridge
         internal static string ProduceShopExit()
         {
             var views = UnityEngine.Object.FindObjectsOfType<Campus.InGame.Schedule.ScheduleShopScreenView>();
-            if (views != null && views.Length > 0 && views[0] != null)
+            if (views != null && views.Length > 0 && views[0] != null && views[0].gameObject.activeInHierarchy)
             {
                 if (PresenterUtil.InvokeCampusButton(views[0].CloseButton, out var detail))
                     return "shop exit: " + detail;
             }
-            string[] candidates = { "EndButton", "CloseButton", "BackButton", "FinishButton" };
+            var cviews = UnityEngine.Object.FindObjectsOfType<ScheduleCustomizeScreenView>();
+            if (cviews != null && cviews.Length > 0 && cviews[0] != null && cviews[0].gameObject.activeInHierarchy)
+            {
+                if (cviews[0].GoNextButton != null && PresenterUtil.InvokeCampusButton(cviews[0].GoNextButton, out var cdetail))
+                    return "customize exit: " + cdetail;
+            }
+            string[] candidates = { "GoNextButton", "EndButton", "CloseButton", "BackButton", "FinishButton" };
             foreach (var name in candidates)
             {
                 var go = GameActions.FindTarget(name);
@@ -1190,21 +2458,279 @@ namespace GakumasPilotBridge
         {
             try
             {
+                if (GameReaders.DetectLoading()) return "BUSY_LOADING";
+
                 var overlays = UnityEngine.Object.FindObjectsOfType<Campus.InGame.Schedule.ProduceCustomizeCardSelectorOverlayPresenter>();
-                if (overlays != null && overlays.Length > 0)
+                if (overlays != null)
                 {
-                    var ov = overlays[0];
-                    if (customizeIndex0 >= 0) ov.OnCustomizeInfoButtonClicked(customizeIndex0);
-                    ov.TryExecuteCustomizeAsync(PresenterUtil.GetCt(ov));
-                    return $"customize execute requested (idx={customizeIndex0})";
+                    foreach (var ov in overlays)
+                    {
+                        if (ov == null || ov.gameObject == null || !ov.gameObject.activeInHierarchy || !IsCanvasChainReady(ov.transform)) continue;
+                        if (customizeIndex0 < 0)
+                        {
+                            ov.OnBackButtonClicked();
+                            return "customize overlay back clicked";
+                        }
+                        if (customizeIndex0 >= 0) ov.OnCustomizeInfoButtonClicked(customizeIndex0);
+                        ov.TryExecuteCustomizeAsync(PresenterUtil.GetCt(ov));
+                        return $"customize overlay execute requested (idx={customizeIndex0})";
+                    }
                 }
+
+                ScheduleCustomizeScreenPresenter p = null;
                 var ps = UnityEngine.Object.FindObjectsOfType<ScheduleCustomizeScreenPresenter>();
-                if (ps != null && ps.Length > 0)
+                if (ps != null)
                 {
-                    ps[0].OnCustomizeAsync(PresenterUtil.GetCt(ps[0]));
-                    return "customize OnCustomizeAsync requested";
+                    foreach (var cand in ps)
+                    {
+                        if (cand != null && cand.gameObject != null && cand.gameObject.activeInHierarchy) { p = cand; break; }
+                    }
                 }
-                return "no customize screen active";
+                ScheduleCustomizeScreenView view = null;
+                var vs = UnityEngine.Object.FindObjectsOfType<ScheduleCustomizeScreenView>();
+                if (vs != null)
+                {
+                    foreach (var cand in vs)
+                    {
+                        if (cand != null && cand.gameObject != null && cand.gameObject.activeInHierarchy) { view = cand; break; }
+                    }
+                }
+                if (p == null || view == null) return "no customize screen active";
+                if (!IsCanvasChainReady(view._contentRootCanvasGroup != null ? view._contentRootCanvasGroup.transform : view.transform))
+                    return "customize transitioning";
+
+                var model = p._model;
+
+                // Explicit exit requested (customizeIndex < 0)
+                if (customizeIndex0 < 0)
+                {
+                    if (view.GoNextButton != null && IsCanvasChainReady(view._goNextButtonCanvasGroup != null ? view._goNextButtonCanvasGroup.transform : view.GoNextButton.transform)
+                        && !view.GoNextButton.IsDisabled && PresenterUtil.InvokeCampusButton(view.GoNextButton, out var nextDetail))
+                        return "customize go_next clicked: " + nextDetail;
+                    if (view.BackButton != null && IsCanvasChainReady(view._backButtonCanvasGroup != null ? view._backButtonCanvasGroup.transform : view.BackButton.transform)
+                        && !view.BackButton.IsDisabled && PresenterUtil.InvokeCampusButton(view.BackButton, out var backDetail))
+                        return "customize back clicked: " + backDetail;
+                    p.GoNextAsync(PresenterUtil.GetCt(p));
+                    return "customize GoNextAsync requested";
+                }
+
+                bool inOptionPhase = view._executeButtonCanvasGroup != null && IsCanvasChainReady(view._executeButtonCanvasGroup.transform);
+                bool inCardPhase = !inOptionPhase && view._customizeButtonCanvasGroup != null && IsCanvasChainReady(view._customizeButtonCanvasGroup.transform);
+
+                // Phase 2: Select customize recipe & execute
+                if (inOptionPhase)
+                {
+                    var optViews = ReadInteropList<ScheduleCustomizeInfoButtonView>(view.CustomizeInfoButtonViews, 10);
+                    int chosenIdx = -1;
+                    ScheduleCustomizeInfoButtonView chosenOpt = null;
+                    if (customizeIndex0 >= 0 && customizeIndex0 < optViews.Count && IsCustomizeOptionSelectable(optViews[customizeIndex0]))
+                    {
+                        chosenIdx = customizeIndex0;
+                        chosenOpt = optViews[customizeIndex0];
+                    }
+                    else
+                    {
+                        for (int i = 0; i < optViews.Count; i++)
+                        {
+                            if (IsCustomizeOptionSelectable(optViews[i]))
+                            {
+                                chosenIdx = i;
+                                chosenOpt = optViews[i];
+                                break;
+                            }
+                        }
+                    }
+
+                    if (chosenOpt == null)
+                    {
+                        if (view.BackButton != null && !view.BackButton.IsDisabled && PresenterUtil.InvokeCampusButton(view.BackButton, out var bdet))
+                            return "customize no selectable option; back clicked: " + bdet;
+                        if (view.GoNextButton != null && !view.GoNextButton.IsDisabled && PresenterUtil.InvokeCampusButton(view.GoNextButton, out var gdet))
+                            return "customize no selectable option; go_next clicked: " + gdet;
+                        p.GoNextAsync(PresenterUtil.GetCt(p));
+                        return "customize no selectable option; GoNextAsync";
+                    }
+
+                    int curSelIdx = model != null ? model.SelectCustomizeIndex : -1;
+                    if (curSelIdx == chosenIdx && view.ExecuteButton != null && !view.ExecuteButton.IsDisabled)
+                    {
+                        if (PresenterUtil.InvokeCampusButton(view.ExecuteButton, out var execDetail))
+                            return $"customize execute clicked (idx={chosenIdx}): {execDetail}";
+                        p.OnCustomizeAsync(PresenterUtil.GetCt(p));
+                        return $"customize OnCustomizeAsync requested (idx={chosenIdx})";
+                    }
+
+                    if (PresenterUtil.InvokeCampusButton(chosenOpt.Button, out var optDetail))
+                        return $"customize option selected (idx={chosenIdx}): {optDetail}";
+                    return $"customize option button unwired (idx={chosenIdx})";
+                }
+
+                // Phase 1: Select card from grid & click CustomizeButton
+                if (inCardPhase)
+                {
+                    int remain = model != null ? model.RemainingCustomizeCount : 1;
+                    if (remain <= 0)
+                    {
+                        if (view.GoNextButton != null && !view.GoNextButton.IsDisabled && PresenterUtil.InvokeCampusButton(view.GoNextButton, out var doneDetail))
+                            return "customize completed (remain=0); go_next clicked: " + doneDetail;
+                        p.GoNextAsync(PresenterUtil.GetCt(p));
+                        return "customize completed (remain=0); GoNextAsync";
+                    }
+
+                    ProduceCardCustomizeGridListCellPresenter bestCell = null;
+                    ProduceCardCustomizeGridListCellPresenter selectedAffordableCell = null;
+                    int bestScore = int.MinValue;
+                    var cells = p._cardList?.GetComponentsInChildren<ProduceCardCustomizeGridListCellPresenter>();
+                    var allItems = ReadCustomizeItemModels(p, out bool listReady);
+                    if (!listReady)
+                        return "customize card list not ready";
+
+                    var visibleCellByModel = new Dictionary<IntPtr, ProduceCardCustomizeGridListCellPresenter>();
+                    if (cells != null)
+                    {
+                        foreach (var cell in cells)
+                        {
+                            if (cell == null || !cell.gameObject.activeInHierarchy) continue;
+                            var imObj = PresenterUtil.ReadModel(cell);
+                            if (imObj is Il2CppInterop.Runtime.InteropTypes.Il2CppObjectBase il2)
+                            {
+                                var im = il2.TryCast<ProduceCardCustomizeGridListItemModel>();
+                                if (im != null) visibleCellByModel[im.Pointer] = cell;
+                            }
+                        }
+                    }
+
+                    bool anyAffordableSelected = false;
+                    int affordableTotal = 0;
+                    int bestAnyIndex = -1;
+                    int bestAnyScore = int.MinValue;
+                    ProduceCardCustomizeGridListItemModel bestAnyModel = null;
+                    for (int i = 0; i < allItems.Count; i++)
+                    {
+                        var im = allItems[i];
+                        if (im == null || im.IsLackCost || im.RemainCount <= 0) continue;
+                        affordableTotal++;
+                        if (im.IsSelected) anyAffordableSelected = true;
+
+                        int score = im.RemainCount * 5;
+                        try
+                        {
+                            var card = im.Card;
+                            if (card != null) score += card.UpgradeCount * 20;
+                        }
+                        catch { }
+
+                        if (score > bestAnyScore)
+                        {
+                            bestAnyScore = score;
+                            bestAnyIndex = i;
+                            bestAnyModel = im;
+                        }
+
+                        if (visibleCellByModel.TryGetValue(im.Pointer, out var cell))
+                        {
+                            if (im.IsSelected) selectedAffordableCell = cell;
+                            if (score > bestScore)
+                            {
+                                bestScore = score;
+                                bestCell = cell;
+                            }
+                        }
+                    }
+
+                    if ((selectedAffordableCell != null || anyAffordableSelected) && view.CustomizeButton != null && !view.CustomizeButton.IsDisabled)
+                    {
+                        if (PresenterUtil.InvokeCampusButton(view.CustomizeButton, out var custDetail))
+                            return "customize proceed clicked: " + custDetail;
+                    }
+
+                    if (affordableTotal == 0)
+                    {
+                        if (view.GoNextButton != null && !view.GoNextButton.IsDisabled && PresenterUtil.InvokeCampusButton(view.GoNextButton, out var noCardDetail))
+                            return "customize no affordable card; go_next clicked: " + noCardDetail;
+                        p.GoNextAsync(PresenterUtil.GetCt(p));
+                        return "customize no affordable card; GoNextAsync";
+                    }
+
+                    if (bestCell == null)
+                    {
+                        if (p._cardList != null && bestAnyIndex >= 0)
+                        {
+                            bool scrolled = false;
+                            try
+                            {
+                                p._cardList.MoveScrollByHeadIndex(bestAnyIndex);
+                                scrolled = true;
+                            }
+                            catch
+                            {
+                                try
+                                {
+                                    var listView = p._cardList._view ?? p._cardList.View?.TryCast<Qua.UI.ListViewBase>();
+                                    if (listView != null)
+                                    {
+                                        listView.MoveScrollByHeadIndex(bestAnyIndex);
+                                        scrolled = true;
+                                    }
+                                }
+                                catch
+                                {
+                                    try
+                                    {
+                                        var listView = p._cardList._view ?? p._cardList.View?.TryCast<Qua.UI.ListViewBase>();
+                                        if (listView != null)
+                                        {
+                                            listView.MoveScroll(bestAnyIndex);
+                                            scrolled = true;
+                                        }
+                                    }
+                                    catch { }
+                                }
+                            }
+
+                            bool selectedById = false;
+                            string bestCardId = "";
+                            int bestCardNum = 0;
+                            try
+                            {
+                                var bestCard = bestAnyModel?.Card;
+                                if (bestCard != null)
+                                {
+                                    bestCardId = bestCard.ProduceCardId ?? "";
+                                    bestCardNum = bestCard.Number;
+                                }
+                            }
+                            catch { }
+                            if (!string.IsNullOrEmpty(bestCardId))
+                            {
+                                try
+                                {
+                                    p._cardList.SelectCell(bestCardId, bestCardNum);
+                                    selectedById = true;
+                                }
+                                catch { }
+                            }
+
+                            if (selectedById || scrolled)
+                                return $"customize scrolled/selected affordable card index={bestAnyIndex} (scrolled={scrolled}, selectCell={selectedById}, card={bestCardId}#{bestCardNum})";
+                        }
+                        return $"customize affordable card offscreen (index={bestAnyIndex}, affordable={affordableTotal})";
+                    }
+
+                    var cellView = bestCell.GetComponent<ProduceCardCustomizeGridListCellView>()
+                        ?? bestCell.GetComponentInChildren<ProduceCardCustomizeGridListCellView>();
+                    if (cellView != null && cellView.Button != null && PresenterUtil.InvokeCampusButton(cellView.Button, out var cellDetail))
+                        return "customize card selected: " + cellDetail;
+
+                    if (p._cardList != null && p._cardList.onCellClickedCallback != null)
+                    {
+                        if (PresenterUtil.TryInvoke(p._cardList.onCellClickedCallback, "Invoke", out _, bestCell))
+                            return "customize card selected via callback";
+                    }
+                    return "customize card cell click failed";
+                }
+
+                return "customize transitioning";
             }
             catch (Exception e) { return "produce_customize_choose failed: " + e.Message; }
         }
@@ -1464,6 +2990,36 @@ namespace GakumasPilotBridge
             return false;
         }
 
+        private static bool IsButtonEligible(object btnObj)
+        {
+            if (btnObj == null) return false;
+            try
+            {
+                if (btnObj is Campus.Common.CampusButton cb)
+                    return cb.gameObject != null && cb.gameObject.activeInHierarchy
+                        && BoolMember(btnObj, "IsValid", true) && !cb.IsDisabled;
+                if (btnObj is Component c)
+                    return c.gameObject != null && c.gameObject.activeInHierarchy
+                        && BoolMember(btnObj, "IsValid", true) && !BoolMember(btnObj, "IsDisabled", false);
+            }
+            catch { }
+            return false;
+        }
+
+        private static bool IsButtonReady(object btnObj)
+        {
+            if (btnObj == null) return false;
+            try
+            {
+                if (btnObj is Campus.Common.CampusButton cb)
+                    return cb.gameObject != null && cb.gameObject.activeInHierarchy && !cb.IsDisabled && IsCanvasChainReady(cb.transform);
+                if (btnObj is Component c)
+                    return c.gameObject != null && c.gameObject.activeInHierarchy && !BoolMember(btnObj, "IsDisabled", false) && IsCanvasChainReady(c.transform);
+            }
+            catch { }
+            return false;
+        }
+
         private static bool IsVisibleCanvasGroup(object obj)
         {
             if (obj is CanvasGroup cg) { try { return cg.alpha > 0.01f && cg.gameObject.activeInHierarchy; } catch { return false; } }
@@ -1487,7 +3043,8 @@ namespace GakumasPilotBridge
             ["selected"] = false,
             ["disabled"] = false,
             ["valid"] = true,
-            ["active"] = true
+            ["active"] = true,
+            ["ready"] = false
         };
 
         private static Dictionary<string, object> MapSuggestion(Campus.Common.Proto.Client.Master.ProduceStepEventSuggestion s)

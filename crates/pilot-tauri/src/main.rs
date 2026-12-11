@@ -540,7 +540,12 @@ fn build_control_handler(
                     let info = engine.exam_session_info();
                     ControlResponse::ok(serde_json::to_value(info).unwrap_or(Value::Null))
                 }
-                ControlRequest::SolveLiveExam { mode, budget_ms } => {
+                ControlRequest::SolveLiveExam {
+                    mode,
+                    budget_ms,
+                    target_score,
+                    use_drinks,
+                } => {
                     let mut opts = LiveExamStepOptions::default();
                     if let Some(m) = mode {
                         opts.mode = m;
@@ -548,6 +553,8 @@ fn build_control_handler(
                     if let Some(b) = budget_ms {
                         opts.budget_ms = b;
                     }
+                    opts.target_score = target_score;
+                    opts.use_drinks = use_drinks;
                     match engine.solve_live_exam(opts).await {
                         Ok(res) => {
                             ControlResponse::ok(serde_json::to_value(res).unwrap_or(Value::Null))
