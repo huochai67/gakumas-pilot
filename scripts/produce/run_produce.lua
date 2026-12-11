@@ -108,14 +108,21 @@ function M.run(ctx)
 
         -- 0. Foreground modal/sheet guard (prevents clicking SkipButton behind SimpleSheet!)
         if st.layersActive and st.topLayer and st.topLayer ~= "(none)" then
-            stallCount = 0
             local layer = tostring(st.topLayer)
             if layer:find("ProduceDrinkMax") then
-                pilot.log("[produce] foreground DrinkMax sheet -> discarding slot 0")
-                pilot.act.produce_drink_max_discard({ index = 0 })
-                pilot.sleep(600)
+                pilot.log("[produce] foreground DrinkMax sheet -> smart discard")
+                local ok_dm, dm_msg = handlers.handle_drink_max(cfg, pilot.read.produce_state())
+                if ok_dm then
+                    stallCount = 0
+                    pilot.sleep(400)
+                else
+                    pilot.warn("[produce] foreground DrinkMax sheet failed: " .. tostring(dm_msg or ""))
+                    record_stall(st, tick, dm_msg)
+                end
                 goto continue_tick
-            elseif layer:find("HomeProduceProgressSheet") then
+            end
+            stallCount = 0
+            if layer:find("HomeProduceProgressSheet") then
                 pilot.log("[produce] resuming active produce via HomeProduceProgressSheet (再開する)")
                 pilot.act.sheet_confirm()
                 pilot.sleep(2000)
@@ -339,7 +346,8 @@ function M.run(ctx)
             -- First check if post-audition reward selector or RewardGetView overlay is on top!
             local rwOnTop = pilot.read.produce_reward()
             if rwOnTop and rwOnTop.active then
-                local okRw, rwMsg = handlers.handle_reward(rwOnTop, cfg)
+                local psRwTop = pilot.read.produce_state()
+                local okRw, rwMsg = handlers.handle_reward(rwOnTop, cfg, psRwTop)
                 if okRw then
                     stallCount = 0
                 else
@@ -375,7 +383,8 @@ function M.run(ctx)
         -- 3. Produce Reward selection screen
         local rw = pilot.read.produce_reward()
         if rw and rw.active then
-            local okRw, rwMsg = handlers.handle_reward(rw, cfg)
+            local psRw = pilot.read.produce_state()
+            local okRw, rwMsg = handlers.handle_reward(rw, cfg, psRw)
             if okRw then
                 stallCount = 0
             else
@@ -415,7 +424,7 @@ function M.run(ctx)
                 pilot.sleep(1000)
             else
                 lastShopStep = stepNum
-                handlers.handle_shop(shop, cfg)
+                handlers.handle_shop(shop, cfg, psNow)
             end
             goto continue_tick
         end
@@ -532,10 +541,15 @@ function M.run(ctx)
         local adv = pilot.act.produce_advance()
         local msg = tostring(adv and adv.message or "")
         if msg == "DRINK_MAX_SHEET_OPEN" then
-            stallCount = 0
-            pilot.log("[produce] DrinkMax sheet open -> discarding slot 0")
-            pilot.act.produce_drink_max_discard({ index = 0 })
-            pilot.sleep(600)
+            pilot.log("[produce] DrinkMax sheet open -> smart discard")
+            local ok_dm, dm_msg = handlers.handle_drink_max(cfg, pilot.read.produce_state())
+            if ok_dm then
+                stallCount = 0
+                pilot.sleep(400)
+            else
+                pilot.warn("[produce] DrinkMax sheet handling failed: " .. tostring(dm_msg or ""))
+                record_stall(st, tick, dm_msg)
+            end
         elseif msg:find("SHEET_OPEN") then
             stallCount = 0
             if cfg.skipUnreadStory == false and (msg:find("SimpleSheet") or msg:find("SkipConfirm")) then
@@ -903,6 +917,298 @@ local function build_setup_card(cfg, cat)
     }
 end
 
+local function step_short_label(stepType, kind)
+    local st = tostring(stepType or "")
+    local k = tostring(kind or "")
+    if k == "interval" or st == "Interval" then return "休整" end
+    if k == "refresh" or st == "Refresh" then return "休息" end
+    if k == "exam" or st:find("Audition") then
+        if st:find("Final") then return "期末考" end
+        return "考试"
+    end
+    if k == "shop" or st == "Shop" then return "商店" end
+    if k == "customize" or st == "Customize" then return "强化" end
+    if k == "business" or st == "Business" or st == "EventBusiness" then return "营业" end
+    if k == "outing" or st == "EventActivity" then return "外出" end
+    if k == "present" or st:find("Present") then return "支給" end
+    if k == "event" or st == "EventSchool" then return "授業" end
+    if k == "lesson" or st:find("Lesson") then
+        local attr = st:find("Vocal") and "Vo" or (st:find("Dance") and "Da" or (st:find("Visual") and "Vi" or ""))
+        if st:find("Sp") then return "SP" .. attr end
+        if st:find("Hard") then return "追" .. attr end
+        if st:find("SelfLesson") then return "自" .. attr end
+        return attr ~= "" and (attr .. "课") or "课程"
+    end
+    return st ~= "" and st:sub(1, 6) or "-"
+end
+
+local function drink_rarity_style(rarity)
+    local r = string.upper(tostring(rarity or ""))
+    if r == "SSR" then return "SSR", "amber" end
+    if r == "SR" then return "SR", "indigo" end
+    if r == "R" then return "R", "sky" end
+    if r == "N" then return "N", "neutral" end
+    return r ~= "" and r or "?", "neutral"
+end
+
+local function first_pos(...)
+    local n = select("#", ...)
+    for i = 1, n do
+        local raw = select(i, ...)
+        local v = tonumber(raw)
+        if v and v > 0 then
+            return v
+        end
+    end
+    return 0
+end
+
+local function synthesize_live_opts(ps, opts, sched)
+    if opts and type(opts.cells) == "table" and (#opts.cells > 0 or #(opts.selectableStepTypes or {}) > 0) then
+        return opts
+    end
+    local pending = first_pos(
+        opts and opts.pendingStepNumber,
+        ps and ps.pendingStepNumber,
+        ps and ps.offeredStepNumber,
+        ps and ps.stepNumber
+    )
+    local selectable = {}
+    local cells = {}
+    local refreshAvail = (ps and ps.refreshAvailable == true) or false
+    local srcList = (ps and type(ps.selectableOptions) == "table" and #ps.selectableOptions > 0) and ps.selectableOptions or nil
+    if not srcList and sched and type(sched.days) == "table" then
+        for _, d in ipairs(sched.days) do
+            if (tonumber(d.stepNumber) or 0) == pending or (pending == 0 and d.selectedStepType == "Unknown") then
+                pending = tonumber(d.stepNumber) or pending
+                srcList = d.selectableStepTypes or d.stepTypes
+                if d.refreshAvailable == true then refreshAvail = true end
+                break
+            end
+        end
+    end
+    for idx, entry in ipairs(srcList or {}) do
+        local s = tostring(entry or "")
+        local st, kind = s:match("^([^|]+)|?(.*)$")
+        if st and st ~= "" and st ~= "Unknown" then
+            selectable[#selectable + 1] = st
+            if st == "Refresh" then
+                refreshAvail = true
+            else
+                cells[#cells + 1] = {
+                    index = idx,
+                    stepType = st,
+                    kind = (st == "Interval") and "interval" or (kind or ""),
+                    parameterType = "",
+                    selectable = true,
+                }
+            end
+        end
+    end
+    return {
+        pendingStepNumber = pending,
+        refreshAvailable = refreshAvail,
+        selectableStepTypes = selectable,
+        cells = cells,
+    }
+end
+
+local function build_dp_visual_card(cfg, ps, opts, sched)
+    local resolved = config.resolve(cfg, ps)
+    local is_live = ps and ps.inProgress == true
+    local dp_res
+    local badge_text
+    local badge_tone
+    local subtitle
+
+    if is_live then
+        local eff_opts = synthesize_live_opts(ps, opts, sched)
+        dp_res = planner.plan_dp(ps, eff_opts, sched or { days = {} }, resolved)
+        local ref_n = tonumber(dp_res.plannedRefreshes) or 0
+        badge_text = (ref_n == 0)
+            and ("实况规划 · 全程0休 (H=" .. tostring(dp_res.horizon or 1) .. ")")
+            or string.format("实况规划 · 计划休%d次 (H=%d)", ref_n, tonumber(dp_res.horizon or 1))
+        badge_tone = (ref_n == 0) and "emerald" or "amber"
+        subtitle = string.format(
+            "当前 HP %d/%d · 考前自动回体 +%d · 优先全程不休息 · %s",
+            tonumber(dp_res.currentStamina) or tonumber(ps.stamina) or 0,
+            tonumber(dp_res.maxStamina) or tonumber(ps.maxStamina) or 30,
+            tonumber(dp_res.preExamAutoRecovery) or 0,
+            tostring(dp_res.reason or "")
+        )
+    else
+        local demo_ps = {
+            stamina = 11,
+            maxStamina = 30,
+            producePoint = 160,
+            vocal = 360,
+            dance = 290,
+            visual = 310,
+            vocalGrowthRatePermil = 200,
+            danceGrowthRatePermil = 120,
+            visualGrowthRatePermil = 80,
+            vocalLimit = 1500,
+            danceLimit = 1500,
+            visualLimit = 1500,
+            pendingStepNumber = 4,
+        }
+        local demo_opts = {
+            pendingStepNumber = 4,
+            refreshAvailable = true,
+            selectableStepTypes = { "LessonVocalSp", "EventActivity", "Shop", "Refresh" },
+            cells = {
+                { index = 1, stepType = "LessonVocalSp", kind = "lesson", parameterType = "Vocal", selectable = true },
+                { index = 2, stepType = "EventActivity", kind = "outing", parameterType = "", selectable = true },
+                { index = 3, stepType = "Shop", kind = "shop", parameterType = "", selectable = true },
+            },
+        }
+        local demo_sched = {
+            refreshRecoveryPermil = 500,
+            remainRefreshCount = 2,
+            days = {
+                { stepNumber = 4, stepTypes = { "LessonVocalSp|lesson", "EventActivity|outing", "Shop|shop", "Refresh|refresh" } },
+                { stepNumber = 5, stepTypes = { "EventSchool|event" } },
+                { stepNumber = 6, stepTypes = { "LessonDanceNormal|lesson", "EventActivity|outing", "Refresh|refresh" } },
+                { stepNumber = 7, stepTypes = { "AuditionMid1|exam" } },
+            },
+        }
+        dp_res = planner.plan_dp(demo_ps, demo_opts, demo_sched, resolved)
+        badge_text = "配置预演 · 进局后切换实况"
+        badge_tone = "sky"
+        subtitle = string.format(
+            "优先全程0休（授業 -%d / 外出 +%.0f%% / 考前 +%.0f%%）模拟 4 步进考场轨迹",
+            tonumber(resolved.eventSchoolStaminaCost) or 5,
+            (tonumber(resolved.outingRecoveryPermil) or 400) / 10,
+            (tonumber(resolved.preExamAutoRecoveryPermil) or 500) / 10
+        )
+    end
+
+    local chart_steps = {}
+    for _, st in ipairs(dp_res.plan or {}) do
+        chart_steps[#chart_steps + 1] = {
+            stepNumber = st.stepNumber,
+            stepType = st.stepType,
+            kind = st.kind,
+            shortLabel = step_short_label(st.stepType, st.kind),
+            startStamina = st.startStamina,
+            endStamina = st.endStamina,
+            imm = st.imm,
+        }
+    end
+
+    local chart_candidates = {}
+    for _, c in ipairs(dp_res.candidates or {}) do
+        chart_candidates[#chart_candidates + 1] = {
+            stepType = c.stepType,
+            kind = c.kind,
+            label = step_short_label(c.stepType, c.kind) .. " · " .. tostring(c.stepType),
+            q = c.q,
+            imm = c.imm,
+            pen = c.pen,
+            nextStamina = c.nextStamina,
+            deltaStamina = c.deltaStamina,
+            chosen = c.chosen == true,
+        }
+    end
+
+    return {
+        type = "card",
+        title = "体力动态规划（DP）轨迹可视化",
+        subtitle = subtitle,
+        badge = badge_text,
+        tone = badge_tone,
+        children = {
+            {
+                type = "stamina_chart",
+                maxStamina = dp_res.maxStamina or (is_live and tonumber(ps.maxStamina)) or 30,
+                currentStamina = dp_res.currentStamina or (is_live and tonumber(ps.stamina)) or 0,
+                targetStamina = dp_res.targetStamina or 0,
+                dangerStamina = dp_res.dangerStamina or 0,
+                plannedRefreshes = dp_res.plannedRefreshes or 0,
+                endsWithExam = dp_res.endsWithExam == true,
+                remainRefreshCount = dp_res.remainRefreshCount,
+                dpValue = dp_res.value or 0,
+                steps = chart_steps,
+                candidates = chart_candidates,
+                emptyText = "进入日程选择后将展示多步体力规划轨迹",
+            },
+        },
+    }
+end
+
+local function build_drink_max_card(dm, cfg, ps)
+    if not dm or dm.active ~= true or type(dm.items) ~= "table" or #dm.items == 0 then
+        return nil
+    end
+    local resolved = config.resolve(cfg, ps)
+    local discardCount = math.max(1, math.min(#dm.items, math.floor(tonumber(dm.discardCount) or 1)))
+    local discardSlots, discardedItems, keptItems = handlers.pick_drinks_to_discard(dm.items, discardCount, resolved, ps)
+    local discardSet = {}
+    for _, s in ipairs(discardSlots) do discardSet[s] = true end
+    local scoreBySlot = {}
+    for _, entry in ipairs(discardedItems or {}) do
+        scoreBySlot[entry.slot] = entry.score
+    end
+    for _, entry in ipairs(keptItems or {}) do
+        scoreBySlot[entry.slot] = entry.score
+    end
+
+    local tiles = {}
+    for i, it in ipairs(dm.items) do
+        local slot = (it.slot ~= nil) and it.slot or (i - 1)
+        local isDiscard = discardSet[slot] == true
+        local rText, rTone = drink_rarity_style(it.rarity)
+        local sc = scoreBySlot[slot]
+        if sc == nil then
+            sc = handlers.score_drink(it, resolved, ps)
+        end
+        local badges = {
+            { text = rText, tone = rTone },
+            { text = isDiscard and "将丢弃" or "保留", tone = isDiscard and "rose" or "emerald" },
+        }
+        if it.isGetDrink then
+            table.insert(badges, { text = "新获", tone = "sky" })
+        end
+        table.insert(tiles, {
+            tag = string.format("#%d · %.0f分", slot, sc),
+            title = tostring(it.name or it.id or "Drink"),
+            subtitle = tostring(it.description or ""),
+            badges = badges,
+            tone = isDiscard and "rose" or rTone,
+            highlight = not isDiscard and rText == "SSR",
+            muted = isDiscard,
+            strikethrough = isDiscard,
+        })
+    end
+
+    return {
+        type = "card",
+        title = "饮料超限智能丢弃预览（DrinkMax）",
+        subtitle = string.format("上限 %d 瓶 · 需丢弃 %d 瓶 · 自动按品质（SSR > SR > R > N + 效用）保留最优组合", tonumber(dm.drinkLimitCount) or 3, discardCount),
+        badge = "超限待处理",
+        tone = "rose",
+        children = {
+            {
+                type = "tile_grid",
+                columns = 4,
+                tiles = tiles,
+            },
+            {
+                type = "row",
+                children = {
+                    {
+                        type = "button",
+                        label = "按品质执行丢弃",
+                        tone = "rose",
+                        action = "drink_max_auto_discard",
+                        needsGame = true,
+                    },
+                },
+            },
+        },
+    }
+end
+
 M.ui = {
     title = "培育 & 考试",
     subtitle = "Open-GNRPA 实时求解",
@@ -910,7 +1216,7 @@ M.ui = {
     placement = "sidebar",
     order = 10,
     pollMs = 2200,
-    liveReaders = { "produce_state", "exam_state", "produce_catalog" },
+    liveReaders = { "produce_state", "exam_state", "produce_catalog", "produce_schedule", "produce_options", "produce_drink_max" },
 
     render = function(ctx)
         local cfg = ctx.config or {}
@@ -918,9 +1224,11 @@ M.ui = {
         local ps = type(live.produce_state) == "table" and live.produce_state or nil
         local ex = type(live.exam_state) == "table" and live.exam_state or nil
         local cat = type(live.produce_catalog) == "table" and live.produce_catalog or nil
+        local sched = type(live.produce_schedule) == "table" and live.produce_schedule or nil
+        local opts = type(live.produce_options) == "table" and live.produce_options or nil
+        local dm = type(live.produce_drink_max) == "table" and live.produce_drink_max or nil
         local sess = type(ctx.examSession) == "table" and ctx.examSession or {}
         local all_scripts = type(ctx.scripts) == "table" and ctx.scripts or {}
-
         local solver_mode = tostring(cfg.solverMode or "open-gnrpa")
         local scenario = tostring(cfg.scenario or "auto")
         local budget_ms = tonumber(cfg.solverBudgetMs) or 350
@@ -934,8 +1242,9 @@ M.ui = {
         local vo = tonumber(ps and ps.vocal) or 0
         local da = tonumber(ps and ps.dance) or 0
         local vi = tonumber(ps and ps.visual) or 0
-        local stat_cap = math.max(1000, vo, da, vi)
-
+        local vo_cap = (tonumber(ps and ps.vocalLimit) and tonumber(ps.vocalLimit) > 0) and tonumber(ps.vocalLimit) or math.max(1000, vo, da, vi)
+        local da_cap = (tonumber(ps and ps.danceLimit) and tonumber(ps.danceLimit) > 0) and tonumber(ps.danceLimit) or math.max(1000, vo, da, vi)
+        local vi_cap = (tonumber(ps and ps.visualLimit) and tonumber(ps.visualLimit) > 0) and tonumber(ps.visualLimit) or math.max(1000, vo, da, vi)
         local produce_subtitle = "连接游戏后自动同步培育数据"
         if ps and type(ps.idolCardName) == "string" and ps.idolCardName ~= "" then
             produce_subtitle = string.format("%s · [%s]", tostring(type(ps.characterName) == "string" and ps.characterName or ""), ps.idolCardName)
@@ -986,7 +1295,7 @@ M.ui = {
                         type = "progress",
                         label = "Vocal",
                         value = vo,
-                        max = stat_cap,
+                        max = vo_cap,
                         tone = "rose",
                         badge = (ps and tonumber(ps.vocalGrowthRatePermil) and tonumber(ps.vocalGrowthRatePermil) > 0)
                             and string.format("+%.1f%%", tonumber(ps.vocalGrowthRatePermil) / 10)
@@ -996,7 +1305,7 @@ M.ui = {
                         type = "progress",
                         label = "Dance",
                         value = da,
-                        max = stat_cap,
+                        max = da_cap,
                         tone = "sky",
                         badge = (ps and tonumber(ps.danceGrowthRatePermil) and tonumber(ps.danceGrowthRatePermil) > 0)
                             and string.format("+%.1f%%", tonumber(ps.danceGrowthRatePermil) / 10)
@@ -1006,7 +1315,7 @@ M.ui = {
                         type = "progress",
                         label = "Visual",
                         value = vi,
-                        max = stat_cap,
+                        max = vi_cap,
                         tone = "amber",
                         badge = (ps and tonumber(ps.visualGrowthRatePermil) and tonumber(ps.visualGrowthRatePermil) > 0)
                             and string.format("+%.1f%%", tonumber(ps.visualGrowthRatePermil) / 10)
@@ -1026,6 +1335,33 @@ M.ui = {
                 type = "pills",
                 label = "今日可选日程",
                 pills = opt_pills,
+            })
+        end
+
+        -- Held P-Drinks with quality scores
+        local held_drinks = (ps and type(ps.drinks) == "table") and ps.drinks or {}
+        if ps and ps.inProgress == true then
+            local resolved_for_drinks = config.resolve(cfg, ps)
+            local held_tiles = {}
+            for i, d in ipairs(held_drinks) do
+                local rText, rTone = drink_rarity_style(d.rarity)
+                local sc = handlers.score_drink(d, resolved_for_drinks, ps)
+                table.insert(held_tiles, {
+                    tag = string.format("#%d · %.0f分", tonumber(d.index) or (i - 1), sc),
+                    title = tostring(d.name or d.id or "Drink"),
+                    subtitle = tostring(d.description or ""),
+                    badges = { { text = rText, tone = rTone } },
+                    tone = rTone,
+                })
+            end
+            local drink_lim = tonumber(ps.drinkLimit) or 3
+            table.insert(left_children, {
+                type = "tile_grid",
+                columns = 3,
+                label = string.format("持有 P 饮料 & 品质评分（%d/%d）", #held_drinks, drink_lim),
+                rightText = (ps.isDrinkMax == true) and "已满 · 触发超限自动丢弃最低分" or "按 SSR > SR > R > N 排序",
+                emptyText = "当前未持有 P 饮料",
+                tiles = held_tiles,
             })
         end
 
@@ -1228,122 +1564,131 @@ M.ui = {
             ),
         })
 
-        return {
-            type = "column",
-            children = {
-                -- Top Control Deck
-                {
-                    type = "card",
-                    title = "求解器控制台",
-                    subtitle = "所有参数修改自动保存至 config/produce.run.json",
-                    children = {
-                        {
-                            type = "row",
-                            children = {
-                                {
-                                    type = "select",
-                                    value = solver_mode,
-                                    action = "set_solver_mode",
-                                    options = {
-                                        { value = "open-gnrpa", label = "Open-GNRPA" },
-                                        { value = "seedlock-fast", label = "Seedlock-Fast" },
-                                        { value = "ismcts", label = "ISMCTS" },
-                                    },
-                                },
-                                {
-                                    type = "select",
-                                    value = scenario,
-                                    action = "set_scenario",
-                                    options = {
-                                        { value = "auto", label = "自动识别" },
-                                        { value = "hajime", label = "初 (Hajime)" },
-                                        { value = "nia", label = "N.I.A" },
-                                        { value = "hif", label = "H.I.F" },
-                                    },
-                                },
-                                {
-                                    type = "slider",
-                                    label = "预算",
-                                    value = budget_ms,
-                                    min = 50,
-                                    max = 30000,
-                                    step = 50,
-                                    unit = "ms",
-                                    action = "set_budget",
+        local root_children = {
+            -- Top Control Deck
+            {
+                type = "card",
+                title = "求解器控制台",
+                subtitle = "所有参数修改自动保存至 config/produce.run.json",
+                children = {
+                    {
+                        type = "row",
+                        children = {
+                            {
+                                type = "select",
+                                value = solver_mode,
+                                action = "set_solver_mode",
+                                options = {
+                                    { value = "open-gnrpa", label = "Open-GNRPA" },
+                                    { value = "seedlock-fast", label = "Seedlock-Fast" },
+                                    { value = "ismcts", label = "ISMCTS" },
                                 },
                             },
-                        },
-                        { type = "divider" },
-                        {
-                            type = "row",
-                            children = {
-                                {
-                                    type = "button",
-                                    label = "启动培育闭环",
-                                    tone = "rose",
-                                    action = "run_produce",
-                                    needsGame = true,
-                                    exclusive = true,
+                            {
+                                type = "select",
+                                value = scenario,
+                                action = "set_scenario",
+                                options = {
+                                    { value = "auto", label = "自动识别" },
+                                    { value = "hajime", label = "初 (Hajime)" },
+                                    { value = "nia", label = "N.I.A" },
+                                    { value = "hif", label = "H.I.F" },
                                 },
-                                {
-                                    type = "button",
-                                    label = "选剧本 & 角色",
-                                    tone = "sky",
-                                    action = "prepare_select",
-                                    needsGame = true,
-                                    exclusive = true,
-                                },
-                                {
-                                    type = "button",
-                                    label = "仅打当前考试",
-                                    tone = "emerald",
-                                    action = "run_exam",
-                                    needsGame = true,
-                                    exclusive = true,
-                                },
-                                {
-                                    type = "button",
-                                    label = "单步预览",
-                                    tone = "indigo",
-                                    action = "solve_preview",
-                                    needsGame = true,
-                                },
-                                {
-                                    type = "button",
-                                    label = "重置求解会话",
-                                    tone = "neutral",
-                                    action = "reset_session",
-                                },
+                            },
+                            {
+                                type = "slider",
+                                label = "预算",
+                                value = budget_ms,
+                                min = 50,
+                                max = 30000,
+                                step = 50,
+                                unit = "ms",
+                                action = "set_budget",
                             },
                         },
                     },
-                },
-                -- Scenario & Character/Idol Setup Card
-                build_setup_card(cfg, cat),
-                -- 5 + 7 Split: Produce State + Exam Tactical Board
-                {
-                    type = "split",
-                    leftSpan = 5,
-                    rightSpan = 7,
-                    left = {
-                        type = "card",
-                        title = "培育实况面板",
-                        subtitle = produce_subtitle,
-                        badge = (ps and ps.inProgress == true) and "进行中" or tostring((ps and type(ps.status) == "string" and ps.status ~= "" and ps.status) or "未在培育"),
-                        tone = (ps and ps.inProgress == true) and "emerald" or "neutral",
-                        children = left_children,
-                    },
-                    right = {
-                        type = "card",
-                        title = "实时考试战术板 & 求解器遥测",
-                        subtitle = ex_active
-                            and string.format("%s · Seed %s", tostring(ex.stepType or "Exam"), tostring(ex.seed or "-"))
-                            or "进入课程或审查后自动展示手牌、饮料与回合属性",
-                        badges = exam_badges,
-                        children = right_children,
+                    { type = "divider" },
+                    {
+                        type = "row",
+                        children = {
+                            {
+                                type = "button",
+                                label = "启动培育闭环",
+                                tone = "rose",
+                                action = "run_produce",
+                                needsGame = true,
+                                exclusive = true,
+                            },
+                            {
+                                type = "button",
+                                label = "选剧本 & 角色",
+                                tone = "sky",
+                                action = "prepare_select",
+                                needsGame = true,
+                                exclusive = true,
+                            },
+                            {
+                                type = "button",
+                                label = "仅打当前考试",
+                                tone = "emerald",
+                                action = "run_exam",
+                                needsGame = true,
+                                exclusive = true,
+                            },
+                            {
+                                type = "button",
+                                label = "单步预览",
+                                tone = "indigo",
+                                action = "solve_preview",
+                                needsGame = true,
+                            },
+                            {
+                                type = "button",
+                                label = "重置求解会话",
+                                tone = "neutral",
+                                action = "reset_session",
+                            },
+                        },
                     },
                 },
             },
+            -- Scenario & Character/Idol Setup Card
+            build_setup_card(cfg, cat),
+            -- 5 + 7 Split: Produce State + Exam Tactical Board
+            {
+                type = "split",
+                leftSpan = 5,
+                rightSpan = 7,
+                left = {
+                    type = "card",
+                    title = "培育实况面板",
+                    subtitle = produce_subtitle,
+                    badge = (ps and ps.inProgress == true) and "进行中" or tostring((ps and type(ps.status) == "string" and ps.status ~= "" and ps.status) or "未在培育"),
+                    tone = (ps and ps.inProgress == true) and "emerald" or "neutral",
+                    children = left_children,
+                },
+                right = {
+                    type = "card",
+                    title = "实时考试战术板 & 求解器遥测",
+                    subtitle = ex_active
+                        and string.format("%s · Seed %s", tostring(ex.stepType or "Exam"), tostring(ex.seed or "-"))
+                        or "进入课程或审查后自动展示手牌、饮料与回合属性",
+                    badges = exam_badges,
+                    children = right_children,
+                },
+            },
+            -- Full-width Stamina DP Trajectory & Candidate Comparison Visualization
+            build_dp_visual_card(cfg, ps, opts, sched),
+        }
+
+        local dm_card = build_drink_max_card(dm, cfg, ps)
+        if dm_card then
+            table.insert(root_children, dm_card)
+        end
+
+        return {
+            type = "column",
+            children = root_children,
         }
     end,
 
@@ -1440,6 +1785,16 @@ M.ui = {
         if action == "reset_session" then
             pilot.solver.exam_session_reset()
             return { message = "已重置考试求解会话缓存", tone = "info" }
+        end
+
+        if action == "drink_max_auto_discard" then
+            local ps_now = pilot.read.produce_state()
+            local resolved = config.resolve(cfg, ps_now)
+            local ok_dm, msg_dm = handlers.handle_drink_max(resolved, ps_now)
+            return {
+                message = (msg_dm and msg_dm ~= "") and tostring(msg_dm) or (ok_dm and "已按品质完成饮料丢弃" or "饮料丢弃失败"),
+                tone = ok_dm and "success" or "error",
+            }
         end
 
         if action == "solve_preview" then

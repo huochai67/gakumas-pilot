@@ -198,6 +198,28 @@ export interface SduiTileItem {
   payload?: Record<string, unknown>;
 }
 
+export interface SduiStaminaChartStep {
+  stepNumber?: number;
+  stepType?: string;
+  kind?: string;
+  shortLabel?: string;
+  startStamina?: number;
+  endStamina?: number;
+  imm?: number;
+}
+
+export interface SduiStaminaChartCandidate {
+  stepType: string;
+  kind?: string;
+  label?: string;
+  q?: number;
+  imm?: number;
+  pen?: number;
+  nextStamina?: number;
+  deltaStamina?: number;
+  chosen?: boolean;
+}
+
 export interface SduiNode {
   type: string;
   title?: string;
@@ -237,6 +259,16 @@ export interface SduiNode {
   emptyText?: string;
   rightText?: string;
   openLua?: string;
+  maxStamina?: number;
+  currentStamina?: number;
+  targetStamina?: number;
+  dangerStamina?: number;
+  endsWithExam?: boolean;
+  remainRefreshCount?: number | null;
+  plannedRefreshes?: number;
+  dpValue?: number;
+  steps?: SduiStaminaChartStep[];
+  candidates?: SduiStaminaChartCandidate[];
 }
 
 export interface UiActionOutput {

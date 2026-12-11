@@ -161,6 +161,7 @@ pub fn is_read_only_method(method: &str) -> bool {
             | "produce_shop"
             | "produce_outing"
             | "produce_cards"
+            | "produce_drink_max"
             | "exam_state"
             | "exam_hand"
             | "exam_forecast"

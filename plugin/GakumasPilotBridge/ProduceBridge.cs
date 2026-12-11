@@ -44,6 +44,28 @@ namespace GakumasPilotBridge
 
         // ---- Readers --------------------------------------------------------
 
+        private static void ReadRefreshLimit(
+            Campus.Common.Proto.Client.Transaction.UserProduceProgress p,
+            out bool hasRefreshLimit,
+            out int remainRefresh,
+            out bool refreshLimitReached)
+        {
+            hasRefreshLimit = false;
+            remainRefresh = -1;
+            refreshLimitReached = false;
+            if (p == null) return;
+            try { hasRefreshLimit = p.IsLimitRefreshCount(); } catch { }
+            if (hasRefreshLimit)
+            {
+                try
+                {
+                    remainRefresh = p.GetRemainRefreshCount();
+                    refreshLimitReached = remainRefresh <= 0;
+                }
+                catch { }
+            }
+        }
+
         internal static object ReadProduceState()
         {
             var currentOptions = new List<string>();
@@ -94,6 +116,18 @@ namespace GakumasPilotBridge
                         currentOptions,
                         selectableOptions,
                         refreshAvailable = false,
+                        staminaRecoverRatePermil = 0,
+                        staminaReduceRatePermil = 0,
+                        eventSchoolStaminaPermil = 0,
+                        staminaRecoverDisableTurn = 0,
+                        refreshRecoveryPermil = 500,
+                        beforeAuditionRefreshRecoveryPermil = 0,
+                        vocalLimit = 0,
+                        danceLimit = 0,
+                        visualLimit = 0,
+                        drinkLimit = 3,
+                        isDrinkMax = false,
+                        drinks = new List<object>(),
                         error = "no produce in progress"
                     };
                 }
@@ -130,6 +164,20 @@ namespace GakumasPilotBridge
                 try { shopReroll = p.ShopRemainRerollCount; } catch { }
                 try { cardReroll = p.ProduceCardRemainSelectRerollCount; } catch { }
                 try { cardExclude = p.ProduceCardRemainExcludeCount; } catch { }
+                int staminaRecoverRatePermil = 0, staminaReduceRatePermil = 0, staminaRecoverDisableTurn = 0;
+                try { staminaRecoverRatePermil = p.StaminaRecoverValueRatePermil; } catch { }
+                try { staminaReduceRatePermil = p.StaminaReduceValueRatePermil; } catch { }
+                int eventSchoolStaminaPermil = 0;
+                try { eventSchoolStaminaPermil = p.EventSchoolStaminaPermil; } catch { }
+                try { staminaRecoverDisableTurn = p.StaminaRecoverDisableTurn; } catch { }
+                int voAddLimit = 0, daAddLimit = 0, viAddLimit = 0;
+                try { voAddLimit = p.VocalAdditionalLimit; } catch { }
+                try { daAddLimit = p.DanceAdditionalLimit; } catch { }
+                try { viAddLimit = p.VisualAdditionalLimit; } catch { }
+                int drinkLimit = 3;
+                try { int dl = p.ProduceDrinkPossessLimit; if (dl > 0) drinkLimit = dl; } catch { }
+                bool isDrinkMax = false;
+                try { isDrinkMax = p.IsDrinkMax; } catch { }
 
                 Campus.Common.Proto.Client.Transaction.UserProduceProgressSchedule cur = null;
                 Campus.Common.Proto.Client.Transaction.UserProduceProgressSchedule pendingEntry = null;
@@ -174,7 +222,8 @@ namespace GakumasPilotBridge
                     catch { }
                 }
 
-                bool refreshOk = stamina < maxStamina;
+                ReadRefreshLimit(p, out _, out _, out bool refreshLimitReached);
+                bool refreshOk = stamina < maxStamina && !refreshLimitReached;
                 bool refreshAvailable = false;
                 foreach (var o in currentOptions)
                 {
@@ -205,10 +254,38 @@ namespace GakumasPilotBridge
                 }
 
                 string produceName = "", produceType = "", characterName = "", idolCardName = "";
+                int refreshRecoveryPermil = 500, beforeAuditionRefreshRecoveryPermil = 0;
+                int vocalLimit = 0, danceLimit = 0, visualLimit = 0;
                 try
                 {
                     var prod = p.GetProduce();
-                    if (prod != null) { produceName = prod.Name ?? ""; produceType = prod.ProduceType.ToString(); }
+                    if (prod != null)
+                    {
+                        produceName = prod.Name ?? "";
+                        produceType = prod.ProduceType.ToString();
+                        try
+                        {
+                            int growthLimit = prod.IdolCardParameterGrowthLimit;
+                            if (growthLimit > 0)
+                            {
+                                vocalLimit = growthLimit + voAddLimit;
+                                danceLimit = growthLimit + daAddLimit;
+                                visualLimit = growthLimit + viAddLimit;
+                            }
+                        }
+                        catch { }
+                        try
+                        {
+                            var setting = prod.GetProduceSetting();
+                            if (setting != null)
+                            {
+                                if (setting.RefreshStaminaRecoveryPermil > 0)
+                                    refreshRecoveryPermil = setting.RefreshStaminaRecoveryPermil;
+                                beforeAuditionRefreshRecoveryPermil = setting.BeforeAuditionRefreshStaminaRecoveryPermil;
+                            }
+                        }
+                        catch { }
+                    }
                 }
                 catch { }
                 try
@@ -219,6 +296,7 @@ namespace GakumasPilotBridge
                 catch { }
                 try { var ch = p.GetCharacter(); if (ch != null) characterName = ch.Name ?? ""; } catch { }
                 try { var ic = p.GetIdolCard(); if (ic != null) idolCardName = ic.Name ?? ""; } catch { }
+                var drinks = ReadHeldDrinks(p);
 
                 return new
                 {
@@ -260,6 +338,18 @@ namespace GakumasPilotBridge
                     currentOptions,
                     selectableOptions,
                     refreshAvailable,
+                    staminaRecoverRatePermil,
+                    staminaReduceRatePermil,
+                    eventSchoolStaminaPermil,
+                    staminaRecoverDisableTurn,
+                    refreshRecoveryPermil,
+                    beforeAuditionRefreshRecoveryPermil,
+                    vocalLimit,
+                    danceLimit,
+                    visualLimit,
+                    drinkLimit,
+                    isDrinkMax,
+                    drinks,
                     error
                 };
             }
@@ -267,6 +357,79 @@ namespace GakumasPilotBridge
             {
                 return new { inProgress = false, error = "produce_state failed: " + e.Message };
             }
+        }
+
+        private static List<object> ReadHeldDrinks(Campus.Common.Proto.Client.Transaction.UserProduceProgress p)
+        {
+            var list = new List<object>();
+            if (p == null) return list;
+            try
+            {
+                var ids = p.ProduceDrinkIds;
+                if (ids != null && ids.Count > 0)
+                {
+                    var drinkMaster = Campus.Common.Master.MasterManager.ProduceDrinkMaster;
+                    for (int i = 0; i < ids.Count; i++)
+                    {
+                        string id = "";
+                        try { id = ids[i] ?? ""; } catch { continue; }
+                        if (string.IsNullOrEmpty(id)) continue;
+                        string name = "", rarity = "Unknown", planType = "", description = "";
+                        try
+                        {
+                            var m = drinkMaster?.FindByKey(id);
+                            if (m != null)
+                            {
+                                name = m.Name ?? "";
+                                rarity = m.Rarity.ToString();
+                                planType = DrinkPlanLabel(m.PlanType);
+                                description = DescribeSegments(m.DescriptionList);
+                            }
+                        }
+                        catch { }
+                        list.Add(new
+                        {
+                            index = list.Count,
+                            id,
+                            name,
+                            rarity,
+                            planType,
+                            description
+                        });
+                    }
+                    return list;
+                }
+            }
+            catch { }
+            try
+            {
+                var arr = p.CreateProduceDrinkDataList();
+                if (arr != null)
+                {
+                    for (int i = 0; i < arr.Length; i++)
+                    {
+                        var d = arr[i];
+                        if (d == null) continue;
+                        string id = ""; try { id = d.Id ?? ""; } catch { }
+                        if (string.IsNullOrEmpty(id)) continue;
+                        string name = ""; try { name = d.Name ?? ""; } catch { }
+                        string rarity = "Unknown"; try { rarity = d.Rarity.ToString(); } catch { }
+                        string planType = ""; try { planType = DrinkPlanLabel(d.PlanType); } catch { }
+                        string description = ""; try { description = DescribeSegments(d.DescriptionList); } catch { }
+                        list.Add(new
+                        {
+                            index = list.Count,
+                            id,
+                            name,
+                            rarity,
+                            planType,
+                            description
+                        });
+                    }
+                }
+            }
+            catch { }
+            return list;
         }
 
         internal static object ReadProduceSchedule()
@@ -280,6 +443,7 @@ namespace GakumasPilotBridge
                 int currentStep = p.StepNumber;
                 int pendingStep = 0;
                 int totalSteps = 0, maxRefresh = 0, remainRefresh = -1;
+                int refreshRecoveryPermil = 500, beforeAuditionRefreshRecoveryPermil = 0;
                 bool refreshLimitReached = false;
                 string produceId = "", produceName = "", navigation = "";
                 try
@@ -291,11 +455,21 @@ namespace GakumasPilotBridge
                         produceName = prod.Name ?? "";
                         totalSteps = prod.Steps;
                         maxRefresh = prod.MaxRefreshCount;
+                        try
+                        {
+                            var setting = prod.GetProduceSetting();
+                            if (setting != null)
+                            {
+                                if (setting.RefreshStaminaRecoveryPermil > 0)
+                                    refreshRecoveryPermil = setting.RefreshStaminaRecoveryPermil;
+                                beforeAuditionRefreshRecoveryPermil = setting.BeforeAuditionRefreshStaminaRecoveryPermil;
+                            }
+                        }
+                        catch { }
                     }
                 }
                 catch { }
-                try { remainRefresh = p.GetRemainRefreshCount(); } catch { }
-                try { refreshLimitReached = p.IsLimitRefreshCount(); } catch { }
+                ReadRefreshLimit(p, out _, out remainRefresh, out refreshLimitReached);
                 try { navigation = p.GetScheduleNavigation() ?? ""; } catch { }
 
                 var all = Campus.Common.User.UserDataManager.UserProduceProgressScheduleList?.GetAll();
@@ -316,7 +490,7 @@ namespace GakumasPilotBridge
                 rawList.Sort((a, b) => a.StepNumber.CompareTo(b.StepNumber));
 
                 bool refreshOk = false;
-                try { refreshOk = p.Stamina < p.MaxStamina; } catch { }
+                try { refreshOk = p.Stamina < p.MaxStamina && !refreshLimitReached; } catch { }
 
                 foreach (var s in rawList)
                 {
@@ -374,6 +548,8 @@ namespace GakumasPilotBridge
                     });
                 }
 
+                int remainingSteps = totalSteps > 0 && pendingStep > 0 ? Math.Max(0, totalSteps - pendingStep + 1) : 0;
+
                 return new
                 {
                     inProgress = p.IsInProgress,
@@ -386,6 +562,9 @@ namespace GakumasPilotBridge
                     remainRefreshCount = remainRefresh,
                     refreshLimitReached,
                     navigation,
+                    refreshRecoveryPermil,
+                    beforeAuditionRefreshRecoveryPermil,
+                    remainingSteps,
                     days,
                     error = ""
                 };
@@ -464,8 +643,9 @@ namespace GakumasPilotBridge
                     return new { scheduleScreenOpen = view != null, pendingStepNumber = 0, currentStepNumber = p.StepNumber, refreshAvailable = false, selectableStepTypes = selectable, cells = cellsOut, error = "no pending schedule day" };
 
                 var candidates = Campus.InGame.Schedule.ScheduleStepUtility.GetStepDataList(day);
+                ReadRefreshLimit(p, out _, out _, out bool refreshLimitReached);
                 bool refreshOk = false;
-                try { refreshOk = p.Stamina < p.MaxStamina; } catch { }
+                try { refreshOk = p.Stamina < p.MaxStamina && !refreshLimitReached; } catch { }
 
                 if (candidates != null)
                 {
@@ -729,7 +909,7 @@ namespace GakumasPilotBridge
                 for (int i = 0; i < rows.Count; i++)
                 {
                     var r = rows[i];
-                    string id = "", name = "", resourceType = "", cardId = "", cardRarity = "", cardCategory = "", itemId = "", drinkId = "";
+                    string id = "", name = "", resourceType = "", cardId = "", cardRarity = "", cardCategory = "", itemId = "", drinkId = "", drinkRarity = "", drinkPlanType = "";
                     int cardUpgradeCount = 0, addParameter = 0, quantity = 0;
                     bool isEvent = false;
                     try { id = r.Id ?? ""; } catch { }
@@ -753,6 +933,27 @@ namespace GakumasPilotBridge
                         }
                     }
                     catch { }
+                    try
+                    {
+                        var drink = r.Drink;
+                        if (drink != null)
+                        {
+                            if (string.IsNullOrEmpty(name)) name = drink.Name ?? "";
+                            if (drink.Rarity != ProduceDrinkRarity.Unknown) drinkRarity = drink.Rarity.ToString();
+                            drinkPlanType = DrinkPlanLabel(drink.PlanType);
+                        }
+                        else if (!string.IsNullOrEmpty(drinkId))
+                        {
+                            var dm = Campus.Common.Master.MasterManager.ProduceDrinkMaster?.FindByKey(drinkId);
+                            if (dm != null)
+                            {
+                                if (string.IsNullOrEmpty(name)) name = dm.Name ?? "";
+                                if (dm.Rarity != ProduceDrinkRarity.Unknown) drinkRarity = dm.Rarity.ToString();
+                                drinkPlanType = DrinkPlanLabel(dm.PlanType);
+                            }
+                        }
+                    }
+                    catch { }
                     string desc = "";
                     try { desc = DescribeSegments(r.DescriptionList); } catch { }
 
@@ -769,6 +970,8 @@ namespace GakumasPilotBridge
                         cardCategory,
                         itemId,
                         drinkId,
+                        drinkRarity,
+                        drinkPlanType,
                         addParameter,
                         quantity,
                         isNew = ListItem(isNewList, i) is bool nb && nb,
@@ -854,24 +1057,7 @@ namespace GakumasPilotBridge
                     {
                         var s = prodArr[idx];
                         if (s == null) continue;
-                        int price = 0;
-                        bool discount = false;
-                        try { price = s.GetCurrentPrice(); } catch { try { price = s.Price; } catch { } }
-                        try { discount = s.IsDiscount(); } catch { }
-                        items.Add(new
-                        {
-                            index = idx,
-                            position = s.PositionNumber,
-                            name = s.Name ?? "",
-                            resourceId = s.ResourceId ?? "",
-                            resourceType = s.ResourceType.ToString(),
-                            price,
-                            nextPrice = s.NextPrice,
-                            purchased = s.Purchased,
-                            locked = s.Lock,
-                            upgradeCount = s.UpgradeCount,
-                            discount
-                        });
+                        items.Add(BuildShopItem(s, idx));
                     }
                 }
                 else
@@ -884,25 +1070,7 @@ namespace GakumasPilotBridge
                         fallback.Sort((a, b) => a.PositionNumber.CompareTo(b.PositionNumber));
                         for (int idx = 0; idx < fallback.Count; idx++)
                         {
-                            var s = fallback[idx];
-                            int price = 0;
-                            bool discount = false;
-                            try { price = s.GetCurrentPrice(); } catch { try { price = s.Price; } catch { } }
-                            try { discount = s.IsDiscount(); } catch { }
-                            items.Add(new
-                            {
-                                index = idx,
-                                position = s.PositionNumber,
-                                name = s.Name ?? "",
-                                resourceId = s.ResourceId ?? "",
-                                resourceType = s.ResourceType.ToString(),
-                                price,
-                                nextPrice = s.NextPrice,
-                                purchased = s.Purchased,
-                                locked = s.Lock,
-                                upgradeCount = s.UpgradeCount,
-                                discount
-                            });
+                            items.Add(BuildShopItem(fallback[idx], idx));
                         }
                     }
                 }
@@ -938,6 +1106,87 @@ namespace GakumasPilotBridge
             {
                 return new { inProgress = false, shopScreenOpen = false, items, error = "produce_shop failed: " + e.Message };
             }
+        }
+
+        private static object BuildShopItem(Campus.Common.Proto.Client.Transaction.UserProduceProgressShop s, int idx)
+        {
+            int price = 0;
+            bool discount = false;
+            try { price = s.GetCurrentPrice(); } catch { try { price = s.Price; } catch { } }
+            try { discount = s.IsDiscount(); } catch { }
+            string resourceId = s.ResourceId ?? "";
+            var resourceType = s.ResourceType;
+            string rarity = LookupShopItemRarity(resourceType, resourceId, s.UpgradeCount);
+            string description = "";
+            try { description = DescribeSegments(s.DescriptionList); } catch { }
+            string planType = "";
+            if (resourceType == ProduceResourceType.ProduceDrink)
+            {
+                try
+                {
+                    var drink = s.Drink;
+                    if (drink != null)
+                        planType = DrinkPlanLabel(drink.PlanType);
+                }
+                catch { }
+                if ((string.IsNullOrEmpty(planType) || string.IsNullOrEmpty(description)) && !string.IsNullOrEmpty(resourceId))
+                {
+                    try
+                    {
+                        var dm = Campus.Common.Master.MasterManager.ProduceDrinkMaster?.FindByKey(resourceId);
+                        if (dm != null)
+                        {
+                            if (string.IsNullOrEmpty(planType))
+                                planType = DrinkPlanLabel(dm.PlanType);
+                            if (string.IsNullOrEmpty(description))
+                                description = DescribeSegments(dm.ProduceDescriptions);
+                        }
+                    }
+                    catch { }
+                }
+            }
+            return new
+            {
+                index = idx,
+                position = s.PositionNumber,
+                name = s.Name ?? "",
+                resourceId,
+                resourceType = resourceType.ToString(),
+                rarity,
+                planType,
+                description,
+                price,
+                nextPrice = s.NextPrice,
+                purchased = s.Purchased,
+                locked = s.Lock,
+                upgradeCount = s.UpgradeCount,
+                discount
+            };
+        }
+
+        private static string LookupShopItemRarity(ProduceResourceType resourceType, string resourceId, int upgradeCount)
+        {
+            if (string.IsNullOrEmpty(resourceId)) return "";
+            try
+            {
+                if (resourceType == ProduceResourceType.ProduceDrink)
+                {
+                    var dm = Campus.Common.Master.MasterManager.ProduceDrinkMaster?.FindByKey(resourceId);
+                    if (dm != null && dm.Rarity != ProduceDrinkRarity.Unknown)
+                        return dm.Rarity.ToString();
+                }
+                else if (resourceType == ProduceResourceType.ProduceCard
+                    || resourceType == ProduceResourceType.IdolCardProduceCard
+                    || resourceType == ProduceResourceType.SupportCardProduceCard)
+                {
+                    var cm = Campus.Common.Master.MasterManager.ProduceCardMaster?.FindByKey(resourceId, upgradeCount)
+                        ?? Campus.Common.Master.MasterManager.ProduceCardMaster?.FindByKey(resourceId, 0);
+                    if (cm != null && cm.Rarity != ProduceCardRarity.Unknown)
+                        return cm.Rarity.ToString();
+                }
+            }
+            catch { }
+            return "";
         }
 
         internal static object ReadProduceOuting()
@@ -1262,6 +1511,11 @@ namespace GakumasPilotBridge
                 case ProducePlanType.Common: return "Common";
                 default: return plan.ToString();
             }
+        }
+
+        private static string DrinkPlanLabel(ProducePlanType plan)
+        {
+            return plan == ProducePlanType.Unknown ? "" : PlanLabelForType(plan);
         }
 
         private static int RarityWeight(IdolCardRarity r)
@@ -2735,33 +2989,502 @@ namespace GakumasPilotBridge
             catch (Exception e) { return "produce_customize_choose failed: " + e.Message; }
         }
 
-        internal static string ProduceDrinkMaxDiscard(int slotIndex0)
+        private static bool TryConfirmPresentSkipSheet(out string detail)
+        {
+            detail = "";
+            try
+            {
+                var skipSheets = UnityEngine.Object.FindObjectsOfType<ProducePresentSkipConfirmSheetPresenter>();
+                if (skipSheets != null)
+                {
+                    foreach (var s in skipSheets)
+                    {
+                        if (s == null || s.gameObject == null || !s.gameObject.activeInHierarchy) continue;
+                        bool closing = false;
+                        try { closing = s.IsClosing; } catch { }
+                        if (closing) continue;
+                        if (PresenterUtil.ClickSheetExecute(s, out detail))
+                            return true;
+                    }
+                }
+            }
+            catch { }
+            try
+            {
+                var layers = UnityEngine.Object.FindObjectsOfType<Campus.Common.ScreenLayerPresenterBase>();
+                if (layers != null)
+                {
+                    foreach (var s in layers)
+                    {
+                        if (s == null || s.gameObject == null || !s.gameObject.activeInHierarchy) continue;
+                        bool closing = false;
+                        try { closing = s.IsClosing; } catch { }
+                        if (closing) continue;
+                        string tn = PresenterUtil.GetIl2CppTypeName(s);
+                        if (tn.IndexOf("ProducePresentSkipConfirm", StringComparison.OrdinalIgnoreCase) >= 0
+                            && PresenterUtil.ClickSheetExecute(s, out detail))
+                            return true;
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private static ProduceDrinkMaxSheetModel GetDrinkMaxSheetModel(ProduceDrinkMaxSheetPresenter sheet)
+        {
+            if (sheet == null) return null;
+            ProduceDrinkMaxSheetModel sheetModel = null;
+            try { sheetModel = sheet.Model ?? sheet._model; } catch { }
+            if (sheetModel == null)
+            {
+                try { sheetModel = PresenterUtil.ReadModel<ProduceDrinkMaxSheetModel>(sheet); } catch { }
+            }
+            return sheetModel;
+        }
+
+        private static int ResolveDrinkLimitCount(ProduceDrinkMaxSheetModel sheetModel)
+        {
+            int drinkLimitCount = 0;
+            try { if (sheetModel != null && sheetModel.DrinkLimitCount > 0) drinkLimitCount = sheetModel.DrinkLimitCount; } catch { }
+            if (drinkLimitCount <= 0)
+            {
+                try
+                {
+                    var p = Campus.Common.User.UserDataManager.UserProduceProgress;
+                    if (p != null && p.ProduceDrinkPossessLimit > 0) drinkLimitCount = p.ProduceDrinkPossessLimit;
+                }
+                catch { }
+            }
+            return drinkLimitCount > 0 ? drinkLimitCount : 3;
+        }
+
+        private static ProduceDrinkMaxSheetPresenter FindActiveDrinkMaxSheet()
         {
             try
             {
                 var sheets = UnityEngine.Object.FindObjectsOfType<ProduceDrinkMaxSheetPresenter>();
-                if (sheets == null || sheets.Length == 0) return "no drink max sheet active";
-                var sheet = sheets[0];
-                var list = sheet._list;
-                if (list != null)
+                if (sheets == null) return null;
+                foreach (var s in sheets)
                 {
-                    var cells = list.GetComponentsInChildren<ProduceDrinkMaxListCellPresenter>();
-                    if (cells != null && slotIndex0 >= 0 && slotIndex0 < cells.Length)
+                    if (s == null || s.gameObject == null || !s.gameObject.activeInHierarchy) continue;
+                    bool closing = false;
+                    try { closing = s.IsClosing; } catch { }
+                    if (closing) continue;
+                    return s;
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        private static void AddUniqueDrinkMaxModel(
+            List<DrinkMaxDrinkMixCellItemModel> dst,
+            HashSet<string> seen,
+            DrinkMaxDrinkMixCellItemModel dm)
+        {
+            if (dm == null) return;
+            bool isGet = false;
+            int idx = -1;
+            try { isGet = dm.IsGetDrink; } catch { }
+            try { idx = dm.DrinkIndex; } catch { }
+            string key = (isGet ? "1:" : "0:") + idx;
+            if (seen.Add(key)) dst.Add(dm);
+        }
+
+        private static List<DrinkMaxDrinkMixCellItemModel> CollectDrinkMaxModels(ProduceDrinkMaxSheetPresenter sheet)
+        {
+            var models = new List<DrinkMaxDrinkMixCellItemModel>();
+            if (sheet == null) return models;
+            var list = sheet._list;
+            if (list == null) return models;
+            var seen = new HashSet<string>();
+
+            try
+            {
+                var rawItems = PresenterUtil.Member(list, "ItemModels") ?? PresenterUtil.Member(list, "_itemModels");
+                if (rawItems != null)
+                {
+                    if (rawItems is Il2CppSystem.Collections.Generic.List<Campus.Common.IMixListItemModel> typedList)
                     {
-                        var cb = list.onDrinkClickedCallback;
-                        if (cb != null)
+                        int n = typedList.Count;
+                        for (int i = 0; i < n && i < 64; i++)
                         {
-                            var model = PresenterUtil.ReadModel(cells[slotIndex0]);
-                            if (model != null && PresenterUtil.TryInvoke(cb, "Invoke", out _, model))
+                            try
                             {
-                                // fall through to execute button
+                                var item = typedList[i];
+                                if (item == null) continue;
+                                var dm = item.TryCast<DrinkMaxDrinkMixCellItemModel>();
+                                if (dm != null) AddUniqueDrinkMaxModel(models, seen, dm);
                             }
+                            catch { }
+                        }
+                    }
+                    else
+                    {
+                        var rawList = ReadInteropList<Campus.Common.IMixListItemModel>(rawItems, 64);
+                        foreach (var item in rawList)
+                        {
+                            if (item == null) continue;
+                            try
+                            {
+                                var dm = item.TryCast<DrinkMaxDrinkMixCellItemModel>();
+                                if (dm != null) AddUniqueDrinkMaxModel(models, seen, dm);
+                            }
+                            catch { }
                         }
                     }
                 }
+            }
+            catch { }
+
+            bool fromFallback = false;
+            if (models.Count == 0)
+            {
+                fromFallback = true;
+                try
+                {
+                    var cells = list.GetComponentsInChildren<ProduceDrinkMaxListCellPresenter>();
+                    if (cells != null)
+                    {
+                        foreach (var cell in cells)
+                        {
+                            if (cell == null) continue;
+                            DrinkMaxDrinkMixCellItemModel dm = null;
+                            try
+                            {
+                                var im = cell.GetItemModel();
+                                if (im != null) dm = im.TryCast<DrinkMaxDrinkMixCellItemModel>();
+                            }
+                            catch { }
+                            if (dm == null)
+                            {
+                                try
+                                {
+                                    var rm = PresenterUtil.ReadModel(cell);
+                                    if (rm is Il2CppInterop.Runtime.InteropTypes.Il2CppObjectBase il2)
+                                        dm = il2.TryCast<DrinkMaxDrinkMixCellItemModel>();
+                                    if (dm == null && rm != null)
+                                    {
+                                        var inner = PresenterUtil.Member(rm, "ItemModel") ?? PresenterUtil.Member(rm, "Model");
+                                        if (inner is Il2CppInterop.Runtime.InteropTypes.Il2CppObjectBase il2Inner)
+                                            dm = il2Inner.TryCast<DrinkMaxDrinkMixCellItemModel>();
+                                    }
+                                }
+                                catch { }
+                            }
+                            if (dm != null) AddUniqueDrinkMaxModel(models, seen, dm);
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            if (models.Count == 0)
+            {
+                fromFallback = true;
+                try
+                {
+                    var viewCells = list.GetComponentsInChildren<DrinkMaxDrinkMixCellView>();
+                    if (viewCells != null)
+                    {
+                        foreach (var vc in viewCells)
+                        {
+                            if (vc == null) continue;
+                            try
+                            {
+                                var dm = vc.GetItemModel();
+                                if (dm != null) AddUniqueDrinkMaxModel(models, seen, dm);
+                            }
+                            catch { }
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            if (fromFallback && models.Count > 1)
+            {
+                models.Sort((a, b) =>
+                {
+                    bool aGet = false, bGet = false;
+                    int aIdx = 0, bIdx = 0;
+                    try { aGet = a.IsGetDrink; } catch { }
+                    try { bGet = b.IsGetDrink; } catch { }
+                    int c = (aGet ? 0 : 1).CompareTo(bGet ? 0 : 1);
+                    if (c != 0) return c;
+                    try { aIdx = a.DrinkIndex; } catch { }
+                    try { bIdx = b.DrinkIndex; } catch { }
+                    return aIdx.CompareTo(bIdx);
+                });
+            }
+
+            return models;
+        }
+
+        internal static object ReadProduceDrinkMax()
+        {
+            var items = new List<object>();
+            try
+            {
+                var sheet = FindActiveDrinkMaxSheet();
+                if (sheet == null)
+                {
+                    return new
+                    {
+                        active = false,
+                        ready = false,
+                        drinkLimitCount = 0,
+                        hasCount = 0,
+                        addCount = 0,
+                        discardCount = 0,
+                        selectedCount = 0,
+                        selectionMode = "keep",
+                        items,
+                        error = "no drink max sheet active"
+                    };
+                }
+
+                var models = CollectDrinkMaxModels(sheet);
+                var sheetModel = GetDrinkMaxSheetModel(sheet);
+                int drinkLimitCount = ResolveDrinkLimitCount(sheetModel);
+
+                int hasCount = 0;
+                int addCount = 0;
+                if (sheetModel != null)
+                {
+                    try
+                    {
+                        var hl = sheetModel.HasDrinkList;
+                        if (hl != null)
+                            hasCount = ReadInteropList<Campus.InGame.Drink.IProduceDrinkData>(hl, 32).Count;
+                    }
+                    catch { }
+                    try
+                    {
+                        var al = sheetModel.AddDrinkList;
+                        if (al != null)
+                            addCount = ReadInteropList<Campus.InGame.Drink.IProduceDrinkData>(al, 32).Count;
+                    }
+                    catch { }
+                }
+
+                int itemHasCount = 0;
+                int itemAddCount = 0;
+                int selectedCount = 0;
+                var drinkMaster = Campus.Common.Master.MasterManager.ProduceDrinkMaster;
+
+                for (int i = 0; i < models.Count; i++)
+                {
+                    var m = models[i];
+                    bool isGetDrink = false; try { isGetDrink = m.IsGetDrink; } catch { }
+                    int drinkIndex = 0; try { drinkIndex = m.DrinkIndex; } catch { }
+                    bool isSelected = false; try { isSelected = m.IsSelected; } catch { }
+                    bool isNew = false; try { isNew = m.IsNew; } catch { }
+                    if (isGetDrink) itemAddCount++; else itemHasCount++;
+                    if (isSelected) selectedCount++;
+
+                    string id = "", name = "", rarity = "Unknown", planType = "", description = "";
+                    try
+                    {
+                        var d = m.Drink;
+                        if (d != null)
+                        {
+                            try { id = d.Id ?? ""; } catch { }
+                            try { name = d.Name ?? ""; } catch { }
+                            try { rarity = d.Rarity.ToString(); } catch { }
+                            try { planType = DrinkPlanLabel(d.PlanType); } catch { }
+                            try { description = DescribeSegments(d.DescriptionList); } catch { }
+                        }
+                    }
+                    catch { }
+
+                    if (!string.IsNullOrEmpty(id)
+                        && (string.IsNullOrEmpty(name) || rarity == "Unknown" || string.IsNullOrEmpty(planType) || string.IsNullOrEmpty(description)))
+                    {
+                        try
+                        {
+                            var master = drinkMaster?.FindByKey(id);
+                            if (master != null)
+                            {
+                                if (string.IsNullOrEmpty(name)) name = master.Name ?? "";
+                                if (rarity == "Unknown") rarity = master.Rarity.ToString();
+                                if (string.IsNullOrEmpty(planType)) planType = DrinkPlanLabel(master.PlanType);
+                                if (string.IsNullOrEmpty(description)) description = DescribeSegments(master.DescriptionList);
+                            }
+                        }
+                        catch { }
+                    }
+
+                    items.Add(new
+                    {
+                        slot = i,
+                        isGetDrink,
+                        drinkIndex,
+                        isSelected,
+                        isNew,
+                        id,
+                        name,
+                        rarity,
+                        planType,
+                        description
+                    });
+                }
+
+                if (hasCount == 0 && itemHasCount > 0) hasCount = itemHasCount;
+                if (addCount == 0 && itemAddCount > 0) addCount = itemAddCount;
+                int discardCount = Math.Max(0, hasCount + addCount - drinkLimitCount);
+                bool ready = PresenterUtil.IsSheetReady(sheet) && IsCanvasChainReady(sheet.transform) && !GameReaders.DetectLoading() && items.Count > 0;
+
+                return new
+                {
+                    active = true,
+                    ready,
+                    drinkLimitCount,
+                    hasCount,
+                    addCount,
+                    discardCount,
+                    selectedCount,
+                    selectionMode = "keep",
+                    items,
+                    error = ""
+                };
+            }
+            catch (Exception e)
+            {
+                return new
+                {
+                    active = false,
+                    ready = false,
+                    drinkLimitCount = 0,
+                    hasCount = 0,
+                    addCount = 0,
+                    discardCount = 0,
+                    selectedCount = 0,
+                    selectionMode = "keep",
+                    items,
+                    error = "produce_drink_max failed: " + e.Message
+                };
+            }
+        }
+
+        internal static string ProduceDrinkMaxDiscard(List<int> discardIndices0, int fallbackDiscardIndex0, List<int> keepIndices0 = null)
+        {
+            try
+            {
+                if (TryConfirmPresentSkipSheet(out var skipDetail))
+                    return "drink max skip confirm -> confirmed: " + skipDetail;
+
+                var sheet = FindActiveDrinkMaxSheet();
+                if (sheet == null) return "no drink max sheet active";
+                var list = sheet._list;
+                if (list == null) return "drink max sheet has no list";
+
+                var models = CollectDrinkMaxModels(sheet);
+                if (models.Count == 0) return "drink max sheet has no drink items";
+
+                var sheetModel = GetDrinkMaxSheetModel(sheet);
+                if (sheetModel == null) return "drink max sheet has no model";
+                int drinkLimitCount = ResolveDrinkLimitCount(sheetModel);
+
+                // Note: ProduceDrinkMaxSheet asks the player to select the drinks to KEEP ("残す"),
+                // NOT the drinks to discard! Callers may pass explicit `keepIndices` OR `indices` to discard
+                // (which we invert to the complement set of slots to keep).
+                var wantKeepSlots = new HashSet<int>();
+                if (keepIndices0 != null && keepIndices0.Count > 0)
+                {
+                    foreach (var s in keepIndices0)
+                    {
+                        if (s < 0 || s >= models.Count)
+                            return $"drink max keep slot {s} out of range (0..{models.Count - 1})";
+                        wantKeepSlots.Add(s);
+                    }
+                }
+                else
+                {
+                    var discardSlots = new HashSet<int>();
+                    if (discardIndices0 != null && discardIndices0.Count > 0)
+                    {
+                        foreach (var s in discardIndices0) discardSlots.Add(s);
+                    }
+                    else
+                    {
+                        discardSlots.Add(fallbackDiscardIndex0);
+                    }
+                    foreach (var s in discardSlots)
+                    {
+                        if (s < 0 || s >= models.Count)
+                            return $"drink max slot {s} out of range (0..{models.Count - 1})";
+                    }
+                    for (int i = 0; i < models.Count; i++)
+                    {
+                        if (!discardSlots.Contains(i)) wantKeepSlots.Add(i);
+                    }
+                }
+
+                if (models.Count > drinkLimitCount && wantKeepSlots.Count != drinkLimitCount)
+                    return $"drink max keep count mismatch: want {wantKeepSlots.Count} kept, expected {drinkLimitCount} (total items: {models.Count})";
+
+                // Update models and SelectedDrinkIndexList directly instead of invoking
+                // list.onDrinkClickedCallback (which throws NRE when _list.GetCellFromIndex is null for offscreen items).
+                var selectedList = sheetModel.SelectedDrinkIndexList;
+                if (selectedList == null)
+                {
+                    selectedList = new Il2CppSystem.Collections.Generic.List<Il2CppSystem.ValueTuple<bool, int>>();
+                    sheetModel.SelectedDrinkIndexList = selectedList;
+                }
+                else
+                {
+                    selectedList.Clear();
+                }
+
+                var keptSummary = new List<string>();
+                var discardedSummary = new List<string>();
+                for (int i = 0; i < models.Count; i++)
+                {
+                    var m = models[i];
+                    bool keep = wantKeepSlots.Contains(i);
+                    m.IsSelected = keep;
+                    string nm = "";
+                    string rar = "";
+                    try { nm = m.Drink?.Name ?? ""; } catch { }
+                    try { rar = m.Drink != null ? m.Drink.Rarity.ToString() : ""; } catch { }
+                    if (keep)
+                    {
+                        selectedList.Add(new Il2CppSystem.ValueTuple<bool, int>(m.IsGetDrink, m.DrinkIndex));
+                        keptSummary.Add($"{i}:{nm}({rar})");
+                    }
+                    else
+                    {
+                        discardedSummary.Add($"{i}:{nm}({rar})");
+                    }
+                }
+
+                try { list.UpdateCells(); } catch { }
+                try
+                {
+                    var viewCells = list.GetComponentsInChildren<DrinkMaxDrinkMixCellView>();
+                    if (viewCells != null)
+                    {
+                        foreach (var vc in viewCells)
+                        {
+                            if (vc == null) continue;
+                            try
+                            {
+                                var dm = vc.GetItemModel();
+                                if (dm != null) vc.SetIsSelected(dm.IsSelected);
+                            }
+                            catch { }
+                        }
+                    }
+                }
+                catch { }
+
+                try { sheet.UpdateDecideButton(); } catch { }
+
                 if (PresenterUtil.ClickSheetExecute(sheet, out var detail))
-                    return "drink max sheet confirmed: " + detail;
-                return "drink max sheet active but execute button not ready";
+                    return "drink max discarded [" + string.Join(", ", discardedSummary) + "] kept [" + string.Join(", ", keptSummary) + "] -> confirmed: " + detail;
+                return "drink max sheet active but execute button not ready (kept [" + string.Join(", ", keptSummary) + "], discarded [" + string.Join(", ", discardedSummary) + "])";
             }
             catch (Exception e) { return "produce_drink_max_discard failed: " + e.Message; }
         }
@@ -2770,6 +3493,9 @@ namespace GakumasPilotBridge
         {
             try
             {
+                if (TryConfirmPresentSkipSheet(out var skipDetail))
+                    return "skip confirm sheet: " + skipDetail;
+
                 var sheets = UnityEngine.Object.FindObjectsOfType<Campus.Common.ScreenLayerPresenterBase>();
                 if (sheets != null)
                 {
@@ -3035,6 +3761,13 @@ namespace GakumasPilotBridge
             ["badge"] = "",
             ["stamina"] = 0,
             ["producePoint"] = 0,
+            ["staminaCost"] = 0,
+            ["producePointCost"] = 0,
+            ["staminaRecoverFlat"] = 0,
+            ["staminaRecoverPermil"] = 0,
+            ["producePointGain"] = 0,
+            ["statGain"] = 0,
+            ["hasReward"] = false,
             ["produceCardId"] = "",
             ["produceCardUpgradeCount"] = 0,
             ["alwaysSuccessful"] = true,
@@ -3047,17 +3780,152 @@ namespace GakumasPilotBridge
             ["ready"] = false
         };
 
+        private static void AccumulateProduceEffects(
+            Il2CppSystem.Collections.Generic.List<Campus.Common.Proto.Client.Master.ProduceEffect> fx,
+            double weight,
+            int currentProducePoint,
+            ref int staminaRecoverFlat,
+            ref int staminaRecoverPermil,
+            ref int producePointCost,
+            ref int producePointGain,
+            ref int statGain,
+            ref bool hasReward)
+        {
+            if (fx == null || weight <= 0.0) return;
+            for (int i = 0; i < fx.Count; i++)
+            {
+                var e = fx[i];
+                if (e == null) continue;
+                double avg = (e.EffectValueMin + e.EffectValueMax) / 2.0;
+                int scaled = (int)Math.Round(avg * weight);
+                switch (e.ProduceEffectType)
+                {
+                    case ProduceEffectType.StaminaRecoverFix:
+                    case ProduceEffectType.MaxStaminaAddition:
+                        staminaRecoverFlat += scaled;
+                        break;
+                    case ProduceEffectType.StaminaRecoverMultiple:
+                        staminaRecoverPermil += scaled;
+                        break;
+                    case ProduceEffectType.StaminaReduceFix:
+                        staminaRecoverFlat -= scaled;
+                        break;
+                    case ProduceEffectType.StaminaReduceMultiple:
+                        staminaRecoverPermil -= scaled;
+                        break;
+                    case ProduceEffectType.ProducePointAddition:
+                        producePointGain += scaled;
+                        break;
+                    case ProduceEffectType.ProducePointReduceFix:
+                        producePointCost += scaled;
+                        break;
+                    case ProduceEffectType.ProducePointReduceMultiple:
+                        if (currentProducePoint > 0)
+                            producePointCost += (int)Math.Round(currentProducePoint * (avg / 1000.0) * weight);
+                        break;
+                    case ProduceEffectType.VocalAddition:
+                    case ProduceEffectType.DanceAddition:
+                    case ProduceEffectType.VisualAddition:
+                        statGain += scaled;
+                        break;
+                    case ProduceEffectType.VocalDown:
+                    case ProduceEffectType.DanceDown:
+                    case ProduceEffectType.VisualDown:
+                        statGain -= scaled;
+                        break;
+                    case ProduceEffectType.ProduceReward:
+                    case ProduceEffectType.ProduceRewardSet:
+                    case ProduceEffectType.ProduceCardUpgrade:
+                    case ProduceEffectType.ProduceCardChange:
+                    case ProduceEffectType.ProduceCardChangeSelect:
+                    case ProduceEffectType.ProduceCardChangeUpgrade:
+                    case ProduceEffectType.ProduceCardDelete:
+                    case ProduceEffectType.ProduceCardDuplicate:
+                    case ProduceEffectType.ProduceCardDuplicateUpgrade:
+                    case ProduceEffectType.ProduceCardFreeCustomize:
+                        hasReward = true;
+                        break;
+                }
+            }
+        }
+
         private static Dictionary<string, object> MapSuggestion(Campus.Common.Proto.Client.Master.ProduceStepEventSuggestion s)
         {
             var d = EmptyChoice();
+            int rawStamina = 0, rawProducePoint = 0;
+            int staminaRecoverFlat = 0, staminaRecoverPermil = 0, producePointGain = 0, statGain = 0;
+            bool hasReward = false;
+            bool alwaysSuccessful = true;
+            int probPermyriad = 10000;
             try { d["id"] = s.Id ?? ""; } catch { }
-            try { d["stamina"] = s.Stamina; } catch { }
-            try { d["producePoint"] = s.ProducePoint; } catch { }
+            try { rawStamina = s.Stamina; } catch { }
+            try { rawProducePoint = s.ProducePoint; } catch { }
+            try { d["stamina"] = rawStamina; } catch { }
+            try { d["producePoint"] = rawProducePoint; } catch { }
             try { d["produceCardId"] = s.ProduceCardId ?? ""; } catch { }
             try { d["produceCardUpgradeCount"] = s.ProduceCardUpgradeCount; } catch { }
-            try { d["alwaysSuccessful"] = s.AlwaysSuccessful; } catch { }
-            try { d["successProbabilityPermyriad"] = s.SuccessProbabilityPermyriad; } catch { }
+            try { alwaysSuccessful = s.AlwaysSuccessful; d["alwaysSuccessful"] = alwaysSuccessful; } catch { }
+            try { probPermyriad = s.SuccessProbabilityPermyriad; d["successProbabilityPermyriad"] = probPermyriad; } catch { }
             try { d["description"] = DescribeSegments(s.ProduceDescriptions); } catch { }
+
+            var p = Campus.Common.User.UserDataManager.UserProduceProgress;
+            int currentProducePoint = 0;
+            ProduceStepType currentStepType = ProduceStepType.Unknown;
+            int eventSchoolStaminaPermil = 0;
+            int eventActivityProducePointPermil = 0;
+            if (p != null)
+            {
+                try { currentProducePoint = p.ProducePoint; } catch { }
+                try { currentStepType = p.StepType; } catch { }
+                try { eventSchoolStaminaPermil = p.EventSchoolStaminaPermil; } catch { }
+                try { eventActivityProducePointPermil = p.EventActivityProducePointPermil; } catch { }
+            }
+
+            int staminaCost = rawStamina;
+            int producePointCost = rawProducePoint;
+            bool isEventSchool = currentStepType == ProduceStepType.EventSchool
+                || currentStepType == ProduceStepType.EventSchoolVocal
+                || currentStepType == ProduceStepType.EventSchoolDance
+                || currentStepType == ProduceStepType.EventSchoolVisual;
+            if (isEventSchool && staminaCost > 0 && eventSchoolStaminaPermil != 0)
+                staminaCost = Math.Max(0, (int)Math.Round(staminaCost * (1.0 + eventSchoolStaminaPermil / 1000.0)));
+            if (currentStepType == ProduceStepType.EventActivity && producePointCost > 0 && eventActivityProducePointPermil != 0)
+                producePointCost = Math.Max(0, (int)Math.Round(producePointCost * (1.0 + eventActivityProducePointPermil / 1000.0)));
+
+            double successWeight = alwaysSuccessful ? 1.0 : Math.Clamp(probPermyriad / 10000.0, 0.0, 1.0);
+            double failWeight = alwaysSuccessful ? 0.0 : 1.0 - successWeight;
+            try
+            {
+                AccumulateProduceEffects(s.ProduceEffects, 1.0, currentProducePoint,
+                    ref staminaRecoverFlat, ref staminaRecoverPermil, ref producePointCost, ref producePointGain, ref statGain, ref hasReward);
+            }
+            catch { }
+            if (successWeight > 0.0)
+            {
+                try
+                {
+                    AccumulateProduceEffects(s.SuccessProduceEffects, successWeight, currentProducePoint,
+                        ref staminaRecoverFlat, ref staminaRecoverPermil, ref producePointCost, ref producePointGain, ref statGain, ref hasReward);
+                }
+                catch { }
+            }
+            if (failWeight > 0.0)
+            {
+                try
+                {
+                    AccumulateProduceEffects(s.FailProduceEffects, failWeight, currentProducePoint,
+                        ref staminaRecoverFlat, ref staminaRecoverPermil, ref producePointCost, ref producePointGain, ref statGain, ref hasReward);
+                }
+                catch { }
+            }
+
+            d["staminaCost"] = staminaCost;
+            d["staminaRecoverFlat"] = staminaRecoverFlat;
+            d["staminaRecoverPermil"] = staminaRecoverPermil;
+            d["producePointCost"] = producePointCost;
+            d["producePointGain"] = producePointGain;
+            d["statGain"] = statGain;
+            d["hasReward"] = hasReward;
             return d;
         }
 

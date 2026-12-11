@@ -407,19 +407,29 @@ impl LuaRunner {
             .replace('\\', "/");
 
         // Pre-scan declared liveReaders synchronously so we can await bridge reads
-        // without holding a non-Send Lua VM across `.await`.
+        // concurrently (bounded by a 3.5s wall-clock cap) without holding a non-Send Lua VM across `.await`.
         let readers = self.extract_ui_live_readers(&source, &label);
         let mut live_map = Map::new();
         if connected && !readers.is_empty() {
+            let mut set = tokio::task::JoinSet::new();
             for method in readers {
-                if let Ok(val) = self
-                    .engine
-                    .call(&method, json!({}), 3_000, false, "ui-render")
-                    .await
-                {
-                    live_map.insert(method, val);
-                }
+                let engine = Arc::clone(&self.engine);
+                set.spawn(async move {
+                    let res = engine
+                        .call(&method, json!({}), 3_000, false, "ui-render")
+                        .await;
+                    (method, res)
+                });
             }
+            let _ = tokio::time::timeout(Duration::from_millis(3_500), async {
+                while let Some(joined) = set.join_next().await {
+                    if let Ok((method, Ok(val))) = joined {
+                        live_map.insert(method, val);
+                    }
+                }
+            })
+            .await;
+            set.abort_all();
         }
         let exam_session = serde_json::to_value(self.engine.exam_session_info())
             .unwrap_or(Value::Null);
@@ -489,7 +499,7 @@ impl LuaRunner {
             if let Ok(LuaValue::Table(utbl)) = tbl.get::<LuaValue>("ui") {
                 if let Ok(LuaValue::Table(rtbl)) = utbl.get::<LuaValue>("liveReaders") {
                     for rv in rtbl.sequence_values::<String>().flatten() {
-                        if is_allowed_ui_reader(&rv) {
+                        if is_allowed_ui_reader(&rv) && !out.contains(&rv) {
                             out.push(rv);
                         }
                     }
@@ -635,6 +645,8 @@ fn normalize_sdui_tree(val: &mut Value) {
         "options",
         "rows",
         "columnsSpec",
+        "steps",
+        "candidates",
     ];
     match val {
         Value::Object(map) => {
@@ -665,6 +677,9 @@ fn is_allowed_ui_reader(method: &str) -> bool {
         "produce_state"
             | "produce_catalog"
             | "produce_prepare_state"
+            | "produce_schedule"
+            | "produce_options"
+            | "produce_drink_max"
             | "exam_state"
             | "daily_state"
             | "club_state"
@@ -987,6 +1002,7 @@ fn build_pilot_module(
         "produce_shop",
         "produce_outing",
         "produce_cards",
+        "produce_drink_max",
         "exam_state",
         "exam_hand",
         "exam_forecast",
@@ -1595,6 +1611,8 @@ fn collect_lua_files(root: &Path, dir: &Path, out: &mut Vec<ScriptEntry>) -> Pil
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::future::Future;
+    use std::pin::Pin;
     use pilot_core::{HandoffMode, MockBackend, PilotConfig};
 
     #[tokio::test]
@@ -1936,17 +1954,30 @@ return M
         assert!(prod_ui.live_readers.contains(&"produce_state".to_string()));
         assert!(prod_ui.live_readers.contains(&"exam_state".to_string()));
         assert!(prod_ui.live_readers.contains(&"produce_catalog".to_string()));
+        assert!(prod_ui.live_readers.contains(&"produce_schedule".to_string()));
+        assert!(prod_ui.live_readers.contains(&"produce_options".to_string()));
+        assert!(prod_ui.live_readers.contains(&"produce_drink_max".to_string()));
 
         let prod_tree = runner
             .render_script_ui("produce/run_produce.lua", json!({}), false, false)
             .await
             .unwrap();
         assert_eq!(prod_tree["type"], "column");
-        assert_eq!(prod_tree["children"][1]["type"], "card");
-        assert_eq!(prod_tree["children"][1]["title"], "开局剧本 & 角色选择");
-        assert_eq!(prod_tree["children"][2]["type"], "split");
+        let top_children = prod_tree["children"]
+            .as_array()
+            .expect("top-level children must be array");
+        assert!(
+            top_children
+                .iter()
+                .any(|n| n["type"] == "card" && n["title"] == "开局剧本 & 角色选择"),
+            "expected prepare card in produce tree"
+        );
+        let split_node = top_children
+            .iter()
+            .find(|n| n["type"] == "split")
+            .expect("split node present");
         // Verify empty Lua tables inside SDUI (e.g. hand tiles when not in exam) are normalized to JSON arrays []
-        let right_children = prod_tree["children"][2]["right"]["children"]
+        let right_children = split_node["right"]["children"]
             .as_array()
             .expect("right children must be array");
         let hand_grid = right_children
@@ -1957,6 +1988,25 @@ return M
             hand_grid["tiles"].is_array(),
             "empty Lua tiles table must normalize to JSON array, got: {}",
             hand_grid["tiles"]
+        );
+        // Verify Stamina DP visualization card renders with stamina_chart node (steps + candidates)
+        let dp_card = top_children
+            .iter()
+            .find(|n| n["type"] == "card" && n["title"] == "体力动态规划（DP）轨迹可视化")
+            .expect("DP visualization card present");
+        let dp_chart = dp_card["children"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|n| n["type"] == "stamina_chart"))
+            .expect("stamina_chart node present");
+        assert!(
+            dp_chart["steps"].as_array().map_or(0, |a| a.len()) >= 2,
+            "stamina_chart should render planned DP steps, got: {}",
+            dp_chart
+        );
+        assert!(
+            dp_chart["candidates"].as_array().map_or(0, |a| a.len()) >= 2,
+            "stamina_chart should render Day-0 DP candidate comparisons, got: {}",
+            dp_chart
         );
 
         let p_act = runner
@@ -2042,5 +2092,552 @@ return M
             err.to_string().contains("invalid exam solve options"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn normalize_sdui_tree_converts_empty_steps_and_candidates_to_arrays() {
+        let lua = Lua::new();
+        let val: LuaValue = lua
+            .load(r#"return { type = "stamina_chart", steps = {}, candidates = {} }"#)
+            .eval()
+            .unwrap();
+        let mut tree = serde_json::to_value(&val).unwrap();
+        normalize_sdui_tree(&mut tree);
+        assert_eq!(tree["steps"], json!([]));
+        assert_eq!(tree["candidates"], json!([]));
+    }
+
+    /// Thin wrapper around `MockBackend` that dismisses the `produce_drink_max` sheet
+    /// immediately after `produce_drink_max_discard` is invoked.
+    struct DismissingMockBackend {
+        inner: Arc<MockBackend>,
+    }
+
+    impl pilot_core::GameBackend for DismissingMockBackend {
+        fn backend_name(&self) -> &'static str {
+            self.inner.backend_name()
+        }
+
+        fn addr(&self) -> String {
+            self.inner.addr()
+        }
+
+        fn is_connected(&self) -> bool {
+            self.inner.is_connected()
+        }
+
+        fn connect<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = PilotResult<pilot_protocol::BridgeHello>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.inner.connect()
+        }
+
+        fn disconnect<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.inner.disconnect()
+        }
+
+        fn call<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            method: &'life1 str,
+            params: Value,
+            timeout_ms: u64,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = PilotResult<pilot_protocol::ResponseMessage>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            let inner = Arc::clone(&self.inner);
+            let method_owned = method.to_string();
+            Box::pin(async move {
+                let res = inner.call(&method_owned, params, timeout_ms).await;
+                if method_owned == "produce_drink_max_discard" && res.is_ok() {
+                    inner
+                        .set_response(
+                            "produce_drink_max",
+                            json!({ "active": false, "ready": false, "items": [] }),
+                        )
+                        .await;
+                }
+                res
+            })
+        }
+
+        fn subscribe_events(
+            &self,
+        ) -> tokio::sync::broadcast::Receiver<pilot_protocol::BridgeEvent> {
+            self.inner.subscribe_events()
+        }
+    }
+
+    #[tokio::test]
+    async fn lua_stamina_dp_planner_and_smart_drink_max_work_end_to_end() {
+        let tmp = std::env::temp_dir().join(format!("pilot_lua_dp_drink_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let mut cfg = PilotConfig::default();
+        cfg.runs_dir = tmp.join("runs");
+        cfg.data_dir = tmp.join("data");
+        cfg.config_dir = tmp.join("config");
+        cfg.master_pack_path = tmp.join("data/missing.gkmp");
+
+        let drink_max_active = json!({
+            "active": true,
+            "ready": true,
+            "drinkLimitCount": 3,
+            "hasCount": 3,
+            "addCount": 1,
+            "discardCount": 1,
+            "selectedCount": 0,
+            "selectionMode": "keep",
+            "items": [
+                { "slot": 0, "isGetDrink": true,  "drinkIndex": 0, "isSelected": false, "id": "p_drink-ssr-1", "name": "特製ハブドリンク", "rarity": "Ssr", "planType": "Sense", "description": "好調+4 スキルカード使用数追加+1" },
+                { "slot": 1, "isGetDrink": false, "drinkIndex": 0, "isSelected": false, "id": "p_drink-sr-1",  "name": "センブリソーダ",   "rarity": "Sr",  "planType": "Logic", "description": "カードを引く+2" },
+                { "slot": 2, "isGetDrink": false, "drinkIndex": 1, "isSelected": false, "id": "p_drink-n-1",   "name": "ビタミンドリンク", "rarity": "N",   "planType": "Common", "description": "体力回復+3" },
+                { "slot": 3, "isGetDrink": false, "drinkIndex": 2, "isSelected": false, "id": "p_drink-r-1",   "name": "アイスコーヒー",   "rarity": "R",   "planType": "Common", "description": "スコア上昇" }
+            ],
+            "error": ""
+        });
+        let mock = Arc::new(MockBackend::new());
+        mock.set_response("produce_drink_max", drink_max_active.clone())
+            .await;
+        mock.set_response(
+            "produce_drink_max_discard",
+            json!({ "message": "drink max discarded [N:ビタミンドリンク] -> confirmed: ok" }),
+        )
+        .await;
+        mock.set_response(
+            "produce_event_choose",
+            json!({ "message": "event choice execution requested" }),
+        )
+        .await;
+        mock.set_response("produce_event", json!({ "active": false }))
+            .await;
+        let backend = Arc::new(DismissingMockBackend {
+            inner: Arc::clone(&mock),
+        });
+        let eng = PilotEngine::new(cfg, backend, HandoffMode::CliFailFast).unwrap();
+        let _ = eng.refresh_state().await;
+        let scripts_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("scripts");
+        let runner = LuaRunner::new(eng, scripts_dir);
+        let out = runner
+            .eval_snippet(
+                r#"
+                local config = require("produce.config")
+                local planner = require("produce.planner")
+                local handlers = require("produce.handlers")
+                local cfg = config.resolve({ scenario = "hajime" }, nil)
+
+                -- Case 1: Zero-refresh priority with 50% pre-exam auto-recovery!
+                -- HP=15/30, Day 1 SP (cost 8 -> 7), Day 2 Normal (cost 6 -> 1), Day 3 Exam (+15 auto -> 16).
+                -- DP should take ZERO refreshes (LessonVocalSp -> LessonVisualNormal -> AuditionMid1)!
+                local ps1 = {
+                    stamina = 15, maxStamina = 30, producePoint = 80,
+                    vocal = 200, dance = 200, visual = 200,
+                    vocalGrowthRatePermil = 200, danceGrowthRatePermil = 100, visualGrowthRatePermil = 0,
+                    pendingStepNumber = 1
+                }
+                local opts1 = {
+                    pendingStepNumber = 1,
+                    refreshAvailable = true,
+                    selectableStepTypes = { "LessonVocalSp", "LessonDanceNormal", "Refresh" },
+                    cells = {
+                        { index = 1, stepType = "LessonVocalSp", kind = "lesson", parameterType = "Vocal", selectable = true },
+                        { index = 2, stepType = "LessonDanceNormal", kind = "lesson", parameterType = "Dance", selectable = true },
+                    }
+                }
+                local sched1 = {
+                    refreshRecoveryPermil = 500,
+                    remainRefreshCount = 2,
+                    days = {
+                        { stepNumber = 1, stepTypes = { "LessonVocalSp|lesson", "LessonDanceNormal|lesson", "Refresh|refresh" } },
+                        { stepNumber = 2, stepTypes = { "LessonVisualNormal|lesson", "Refresh|refresh" } },
+                        { stepNumber = 3, stepTypes = { "AuditionMid1|exam" } },
+                    }
+                }
+                local dp1 = planner.plan_dp(ps1, opts1, sched1, cfg)
+
+                -- Case 2: Low stamina (4/30) with EventActivity (外出 +40% = +12 HP) today ->
+                -- DP picks EventActivity (+12 -> 16) -> SP (-8 -> 8) -> EventSchool (-5 -> 3) -> Exam (+15 -> 18) with ZERO refreshes!
+                local ps2 = {
+                    stamina = 4, maxStamina = 30, producePoint = 60,
+                    vocal = 200, dance = 200, visual = 200,
+                    pendingStepNumber = 5
+                }
+                local opts2 = {
+                    pendingStepNumber = 5,
+                    refreshAvailable = true,
+                    selectableStepTypes = { "LessonVocalNormal", "EventActivity", "Refresh" },
+                    cells = {
+                        { index = 1, stepType = "LessonVocalNormal", kind = "lesson", parameterType = "Vocal", selectable = true },
+                        { index = 2, stepType = "EventActivity", kind = "outing", parameterType = "", selectable = true },
+                    }
+                }
+                local sched2 = {
+                    remainRefreshCount = 2,
+                    days = {
+                        { stepNumber = 5, stepTypes = { "LessonVocalNormal|lesson", "EventActivity|outing", "Refresh|refresh" } },
+                        { stepNumber = 6, stepTypes = { "LessonVocalSp|lesson", "Refresh|refresh" } },
+                        { stepNumber = 7, stepTypes = { "EventSchool|event" } },
+                        { stepNumber = 8, stepTypes = { "AuditionMid1|exam" } },
+                    }
+                }
+                local dp2 = planner.plan_dp(ps2, opts2, sched2, cfg)
+                -- Case 2b: Dry stamina (2/30) with 3 consecutive lesson-only days -> DP DOES take 1 Refresh on Day 0!
+                local ps2b = { stamina = 2, maxStamina = 30, producePoint = 40, vocal = 200, dance = 200, visual = 200, pendingStepNumber = 1 }
+                local opts2b = {
+                    pendingStepNumber = 1,
+                    refreshAvailable = true,
+                    selectableStepTypes = { "LessonVocalNormal", "Refresh" },
+                    cells = { { index = 1, stepType = "LessonVocalNormal", kind = "lesson", parameterType = "Vocal", selectable = true } }
+                }
+                local sched2b = {
+                    refreshRecoveryPermil = 500,
+                    remainRefreshCount = 2,
+                    days = {
+                        { stepNumber = 1, stepTypes = { "LessonVocalNormal|lesson", "Refresh|refresh" } },
+                        { stepNumber = 2, stepTypes = { "LessonDanceNormal|lesson", "Refresh|refresh" } },
+                        { stepNumber = 3, stepTypes = { "LessonVisualNormal|lesson", "Refresh|refresh" } },
+                        { stepNumber = 4, stepTypes = { "AuditionMid1|exam" } },
+                    }
+                }
+                local dp2b = planner.plan_dp(ps2b, opts2b, sched2b, cfg)
+                local ps3 = {
+                    stamina = 24, maxStamina = 30, producePoint = 50,
+                    vocal = 1500, dance = 900, visual = 900,
+                    vocalLimit = 1500, danceLimit = 1500, visualLimit = 1500,
+                    vocalGrowthRatePermil = 200, danceGrowthRatePermil = 100, visualGrowthRatePermil = 100,
+                    pendingStepNumber = 10
+                }
+                local opts3 = {
+                    pendingStepNumber = 10,
+                    refreshAvailable = true,
+                    selectableStepTypes = { "LessonVocalNormal", "LessonDanceNormal", "Refresh" },
+                    cells = {
+                        { index = 1, stepType = "LessonVocalNormal", kind = "lesson", parameterType = "Vocal", selectable = true },
+                        { index = 2, stepType = "LessonDanceNormal", kind = "lesson", parameterType = "Dance", selectable = true },
+                    }
+                }
+                local dp3 = planner.plan_dp(ps3, opts3, { days = {} }, cfg)
+
+                -- Case 4: Multi-discard DrinkMax (discard 2 of 5 -> discards N and R, keeps SSR and both SRs).
+                local multiItems = {
+                    { slot = 0, rarity = "Sr",  id = "d_sr1",  name = "SR1",  description = "カードを引く" },
+                    { slot = 1, rarity = "N",   id = "d_n1",   name = "N1",   description = "スコア" },
+                    { slot = 2, rarity = "Ssr", id = "d_ssr1", name = "SSR1", description = "スキルカード使用数追加" },
+                    { slot = 3, rarity = "R",   id = "d_r1",   name = "R1",   description = "体力回復" },
+                    { slot = 4, rarity = "Sr",  id = "d_sr2",  name = "SR2",  description = "好調" },
+                }
+                local multiSlots = handlers.pick_drinks_to_discard(multiItems, 2, cfg, ps1)
+
+                -- Case 5: Reward drink upgrade when drinkLimitWarning=true:
+                -- Offered SSR drink vs held N drink gets upgrade bonus and beats an N drink offer.
+                local psFull = {
+                    stamina = 20, maxStamina = 30, isDrinkMax = true,
+                    drinks = {
+                        { index = 0, id = "d_sr", rarity = "Sr", name = "SR" },
+                        { index = 1, id = "d_n",  rarity = "N",  name = "N" },
+                        { index = 2, id = "d_r",  rarity = "R",  name = "R" },
+                    }
+                }
+                local ssrRewardScore = handlers.score_reward({ resourceType = "ProduceDrink", drinkRarity = "Ssr", name = "SSR Drink" }, cfg, true, psFull)
+                local nRewardScore = handlers.score_reward({ resourceType = "ProduceDrink", drinkRarity = "N", name = "N Drink" }, cfg, true, psFull)
+
+                -- Case 6: Live handle_drink_max calls produce_drink_max_discard with slot 2 (N drink).
+                local okDm, dmMsg = handlers.handle_drink_max(cfg, psFull)
+
+                -- Case 7: Interval step is NOT treated as Refresh (legal even at full stamina and remainRefreshCount == 0).
+                local psInt = {
+                    stamina = 30, maxStamina = 30, producePoint = 80,
+                    vocal = 200, dance = 200, visual = 200,
+                    pendingStepNumber = 12
+                }
+                local optsInt = {
+                    pendingStepNumber = 12,
+                    refreshAvailable = false,
+                    selectableStepTypes = { "Interval" },
+                    cells = {
+                        { index = 1, stepType = "Interval", kind = "", parameterType = "Unknown", selectable = true },
+                    }
+                }
+                local schedInt = {
+                    refreshRecoveryPermil = 500,
+                    beforeAuditionRefreshRecoveryPermil = 500,
+                    remainRefreshCount = 0,
+                    refreshLimitReached = true,
+                    days = {
+                        { stepNumber = 12, stepTypes = { "Interval|interval" } },
+                        { stepNumber = 13, stepTypes = { "LessonVocalSp|lesson" } },
+                        { stepNumber = 14, stepTypes = { "AuditionMid1|exam" } },
+                    }
+                }
+                local dpInt = planner.plan_dp(psInt, optsInt, schedInt, cfg)
+
+                -- Case 8: Mandatory Exam Day 0 returns full metadata and plan[1].startStamina/endStamina,
+                -- with beforeAuditionRefreshRecoveryPermil=700 driving preExamAutoRecovery (30 * 0.7 = 21).
+                local psExam = {
+                    stamina = 5, maxStamina = 30, producePoint = 100,
+                    vocal = 300, dance = 300, visual = 300,
+                    pendingStepNumber = 10
+                }
+                local optsExam = {
+                    pendingStepNumber = 10,
+                    refreshAvailable = false,
+                    selectableStepTypes = { "AuditionMid1" },
+                    cells = {
+                        { index = 1, stepType = "AuditionMid1", kind = "exam", parameterType = "Unknown", selectable = true },
+                    }
+                }
+                local schedExam = {
+                    refreshRecoveryPermil = 500,
+                    beforeAuditionRefreshRecoveryPermil = 700,
+                    remainRefreshCount = 1,
+                    refreshLimitReached = false,
+                    days = {
+                        { stepNumber = 10, stepTypes = { "AuditionMid1|exam" } },
+                    }
+                }
+                local dpExam = planner.plan_dp(psExam, optsExam, schedExam, cfg)
+
+                -- Case 9: beforeAuditionRefreshRecoveryPermil=700 drives preExamAutoRecovery (+21),
+                -- while refreshRecoveryPermil=500 drives manual Refresh (+15) even on the day before an exam.
+                local psPre = {
+                    stamina = 1, maxStamina = 30, producePoint = 40,
+                    vocal = 200, dance = 200, visual = 200,
+                    pendingStepNumber = 1
+                }
+                local optsPre = {
+                    pendingStepNumber = 1,
+                    refreshAvailable = true,
+                    selectableStepTypes = { "LessonVocalNormal", "Refresh" },
+                    cells = {
+                        { index = 1, stepType = "LessonVocalNormal", kind = "lesson", parameterType = "Vocal", selectable = true },
+                    }
+                }
+                local schedPre = {
+                    refreshRecoveryPermil = 500,
+                    beforeAuditionRefreshRecoveryPermil = 700,
+                    remainRefreshCount = 2,
+                    refreshLimitReached = false,
+                    days = {
+                        { stepNumber = 1, stepTypes = { "LessonVocalNormal|lesson", "Refresh|refresh" } },
+                        { stepNumber = 2, stepTypes = { "AuditionMid1|exam" } },
+                    }
+                }
+                local dpPre = planner.plan_dp(psPre, optsPre, schedPre, cfg)
+                local preRefreshDelta = nil
+                for _, cand in ipairs(dpPre.candidates or {}) do
+                    if cand.stepType == "Refresh" then
+                        preRefreshDelta = cand.deltaStamina
+                    end
+                end
+
+                -- Case 10: handlers.handle_event does NOT give recovery bonus to stamina-costing text like "体力-5" (staminaCost=5).
+                local psLow = { stamina = 10, maxStamina = 30, producePoint = 50 }
+                local evCost = {
+                    active = true,
+                    choicesReady = true,
+                    choices = {
+                        { index = 1, active = true, valid = true, ready = true, text = "体力-5 少し頑張る", staminaCost = 5, statGain = 0 },
+                        { index = 2, active = true, valid = true, ready = true, text = "静かに過ごす", staminaCost = 0, statGain = 0 },
+                    }
+                }
+                local okEv, evMsg = handlers.handle_event(evCost, psLow)
+
+                return {
+                    dp1_step = dp1.stepType,
+                    dp1_next = dp1.plan[2] and dp1.plan[2].stepType or "",
+                    dp1_refreshes = dp1.plannedRefreshes,
+                    dp1_exam_hp = dp1.plan[3] and dp1.plan[3].endStamina or 0,
+                    dp2_step = dp2.stepType,
+                    dp2_refreshes = dp2.plannedRefreshes,
+                    dp2b_step = dp2b.stepType,
+                    dp2b_refreshes = dp2b.plannedRefreshes,
+                    dp3_step = dp3.stepType,
+                    multiSlots = multiSlots,
+                    ssrRewardScore = ssrRewardScore,
+                    nRewardScore = nRewardScore,
+                    okDm = okDm,
+                    dmMsg = dmMsg,
+                    dpInt_step = dpInt.stepType,
+                    dpInt_kind = dpInt.plan[1] and dpInt.plan[1].kind or "",
+                    dpInt_refreshes = dpInt.plannedRefreshes,
+                    dpExam_max = dpExam.maxStamina,
+                    dpExam_cur = dpExam.currentStamina,
+                    dpExam_autoRec = dpExam.preExamAutoRecovery,
+                    dpExam_start = dpExam.plan[1] and dpExam.plan[1].startStamina or -1,
+                    dpExam_end = dpExam.plan[1] and dpExam.plan[1].endStamina or -1,
+                    dpPre_autoRec = dpPre.preExamAutoRecovery,
+                    dpPre_refreshDelta = preRefreshDelta,
+                    okEv = okEv,
+                    evMsg = evMsg,
+                }
+                "#,
+                false,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(out.result["dp1_step"], "LessonVocalSp");
+        assert_eq!(out.result["dp1_next"], "LessonVisualNormal");
+        assert_eq!(out.result["dp1_refreshes"], 0);
+        assert_eq!(out.result["dp1_exam_hp"], 16);
+        assert_eq!(out.result["dp2_step"], "EventActivity");
+        assert_eq!(out.result["dp2_refreshes"], 0);
+        assert_eq!(out.result["dp2b_step"], "Refresh");
+        assert_eq!(out.result["dp2b_refreshes"], 1);
+        assert_eq!(out.result["dp3_step"], "LessonDanceNormal");
+        assert_eq!(out.result["multiSlots"], json!([1, 3]));
+        assert!(
+            out.result["ssrRewardScore"].as_f64().unwrap()
+                > out.result["nRewardScore"].as_f64().unwrap() + 50.0,
+            "SSR upgrade should strongly beat N drink when full: {:?}",
+            out.result
+        );
+        assert_eq!(out.result["okDm"], true);
+
+        assert_eq!(out.result["dpInt_step"], "Interval");
+        assert_eq!(out.result["dpInt_kind"], "interval");
+        assert_eq!(out.result["dpInt_refreshes"], 0);
+
+        assert_eq!(out.result["dpExam_max"], 30);
+        assert_eq!(out.result["dpExam_cur"], 5);
+        assert_eq!(out.result["dpExam_autoRec"], 21);
+        assert_eq!(out.result["dpExam_start"], 5);
+        assert_eq!(out.result["dpExam_end"], 26);
+
+        assert_eq!(out.result["dpPre_autoRec"], 21);
+        assert_eq!(out.result["dpPre_refreshDelta"], 15);
+
+        assert_eq!(out.result["okEv"], true);
+
+        let calls = mock.recorded_calls().await;
+        let discard_call = calls
+            .iter()
+            .find(|(m, _)| m == "produce_drink_max_discard")
+            .expect("produce_drink_max_discard must be called");
+        assert_eq!(discard_call.1["index"], 2);
+        assert_eq!(discard_call.1["indices"], json!([2]));
+        assert_eq!(discard_call.1["keepIndices"], json!([0, 1, 3]));
+        let event_call = calls
+            .iter()
+            .find(|(m, _)| m == "produce_event_choose")
+            .expect("produce_event_choose must be called");
+        assert_eq!(
+            event_call.1["index"], 2,
+            "stamina-costing text '体力-5' must not get a recovery bonus"
+        );
+
+        // Restore active DrinkMax mock before testing live SDUI preview rendering.
+        mock.set_response("produce_drink_max", drink_max_active)
+            .await;
+
+        // Verify connected `render_script_ui` fetches produce_state/schedule/options/drink_max
+        // concurrently and renders real live stamina instead of falling back to offline preview!
+        mock.set_response(
+            "produce_state",
+            json!({
+                "inProgress": true,
+                "produceName": "レジェンド",
+                "characterName": "葛城 リーリヤ",
+                "idolCardName": "Atmosphere",
+                "week": 1, "day": 1,
+                "stepNumber": 0, "pendingStepNumber": 1,
+                "stamina": 33, "maxStamina": 33,
+                "producePoint": 250,
+                "vocal": 160, "dance": 152, "visual": 199,
+                "vocalLimit": 3000, "danceLimit": 3000, "visualLimit": 3000,
+                "refreshRecoveryPermil": 700,
+                "selectableOptions": ["EventSchool|event"],
+                "drinks": [], "drinkLimit": 3, "isDrinkMax": false
+            }),
+        )
+        .await;
+        mock.set_response(
+            "produce_options",
+            json!({
+                "scheduleScreenOpen": true,
+                "pendingStepNumber": 1,
+                "refreshAvailable": false,
+                "selectableStepTypes": ["EventSchool"],
+                "cells": [
+                    { "index": 1, "stepType": "EventSchool", "kind": "event", "parameterType": "Unknown", "selectable": true }
+                ]
+            }),
+        )
+        .await;
+        mock.set_response(
+            "produce_schedule",
+            json!({
+                "inProgress": true,
+                "pendingStepNumber": 1,
+                "refreshRecoveryPermil": 700,
+                "days": [
+                    { "stepNumber": 1, "stepTypes": ["EventSchool|event"] },
+                    { "stepNumber": 2, "stepTypes": ["LessonVocalNormal|lesson", "Refresh|refresh"] },
+                    { "stepNumber": 3, "stepTypes": ["AuditionMid1|exam"] }
+                ]
+            }),
+        )
+        .await;
+        let live_tree = runner
+            .render_script_ui("produce/run_produce.lua", json!({}), true, false)
+            .await
+            .unwrap();
+        let live_children = live_tree["children"]
+            .as_array()
+            .expect("live tree children must be array");
+        let live_dp_card = live_children
+            .iter()
+            .find(|n| n["type"] == "card" && n["title"] == "体力动态规划（DP）轨迹可视化")
+            .expect("live DP card present");
+        assert!(
+            live_dp_card["badge"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("实况规划"),
+            "expected live DP badge, got: {}",
+            live_dp_card
+        );
+        let live_chart = live_dp_card["children"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|n| n["type"] == "stamina_chart"))
+            .expect("live stamina_chart present");
+        assert_eq!(live_chart["currentStamina"], 33);
+        assert_eq!(live_chart["maxStamina"], 33);
+        assert!(
+            live_children
+                .iter()
+                .any(|n| n["type"] == "card" && n["title"] == "饮料超限智能丢弃预览（DrinkMax）"),
+            "expected live DrinkMax preview card"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

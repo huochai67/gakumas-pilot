@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import {
   AlertTriangle,
   Code2,
@@ -9,7 +9,14 @@ import {
   SlidersHorizontal,
   Terminal,
 } from "lucide-react";
-import { api, ScriptManifest, SduiNode, UiActionOutput } from "../api";
+import {
+  api,
+  ScriptManifest,
+  SduiNode,
+  SduiStaminaChartCandidate,
+  SduiStaminaChartStep,
+  UiActionOutput,
+} from "../api";
 import { Badge, Card, CardHeader, MetricTile, StatProgressBar } from "../components/ui";
 
 interface ScriptUiViewProps {
@@ -26,6 +33,15 @@ type BadgeTone = "neutral" | "emerald" | "rose" | "amber" | "sky" | "indigo";
 
 function asArray<T>(v: unknown): T[] {
   return Array.isArray(v) ? (v as T[]) : [];
+}
+
+function finiteNum(v: unknown, fallback: number): number {
+  if (typeof v === "number") return Number.isFinite(v) ? v : fallback;
+  if (typeof v === "string" && v.trim() !== "") {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : fallback;
+  }
+  return fallback;
 }
 
 function asTone(t?: string): BadgeTone {
@@ -74,19 +90,25 @@ function pillClasses(tone?: string, highlight?: boolean, muted?: boolean) {
 }
 
 function tileClasses(tone?: string, highlight?: boolean, muted?: boolean) {
-  if (highlight || tone === "indigo" || tone === "violet") {
-    return "border-indigo-400/70 bg-indigo-500/15 shadow-lg shadow-indigo-950/50";
+  let base = "border-white/[0.06] bg-black/30";
+  let hi = "border-indigo-400/70 bg-indigo-500/15 ring-1 ring-indigo-400/50 shadow-lg shadow-indigo-950/50";
+  if (tone === "indigo" || tone === "violet") {
+    base = "border-indigo-400/45 bg-indigo-500/12";
+    hi = "border-indigo-400/70 bg-indigo-500/15 ring-1 ring-indigo-400/50 shadow-lg shadow-indigo-950/50";
+  } else if (tone === "amber") {
+    base = "border-amber-400/45 bg-amber-500/12";
+    hi = "border-amber-400/80 bg-amber-500/20 ring-1 ring-amber-400/55 shadow-lg shadow-amber-950/50";
+  } else if (tone === "emerald") {
+    base = "border-emerald-500/30 bg-emerald-500/[0.07]";
+    hi = "border-emerald-400/70 bg-emerald-500/15 ring-1 ring-emerald-400/50 shadow-lg shadow-emerald-950/50";
+  } else if (tone === "sky") {
+    base = "border-sky-500/30 bg-sky-500/10";
+    hi = "border-sky-400/70 bg-sky-500/15 ring-1 ring-sky-400/50 shadow-lg shadow-sky-950/50";
+  } else if (tone === "rose") {
+    base = "border-rose-500/35 bg-rose-500/10";
+    hi = "border-rose-400/70 bg-rose-500/15 ring-1 ring-rose-400/50 shadow-lg shadow-rose-950/50";
   }
-  if (tone === "emerald") {
-    return "border-emerald-500/30 bg-emerald-500/[0.07]";
-  }
-  if (tone === "sky") {
-    return "border-sky-500/30 bg-sky-500/10";
-  }
-  if (tone === "rose") {
-    return "border-rose-500/35 bg-rose-500/10";
-  }
-  return `border-white/[0.06] bg-black/30 ${muted ? "opacity-55" : ""}`;
+  return `${highlight ? hi : base}${muted ? " opacity-55" : ""}`;
 }
 
 function buttonClasses(tone?: string) {
@@ -117,6 +139,7 @@ export function ScriptUiView({
   onOpenLua,
   notify,
 }: ScriptUiViewProps) {
+  const chartUid = useId().replace(/[^a-zA-Z0-9_]/g, "_");
   const [tree, setTree] = useState<SduiNode | null>(null);
   const [loading, setLoading] = useState(false);
   const [runningAction, setRunningAction] = useState<string | null>(null);
@@ -579,6 +602,437 @@ export function ScriptUiView({
                     </div>
                   );
                 })}
+              </div>
+            )}
+          </div>
+        );
+      }
+
+      case "stamina_chart": {
+        const steps = asArray<SduiStaminaChartStep>(node.steps);
+        const candidates = asArray<SduiStaminaChartCandidate>(node.candidates);
+        const maxHp = Math.max(1, finiteNum(node.maxStamina, 30));
+        const curHp = Math.max(0, Math.min(maxHp, finiteNum(node.currentStamina, 0)));
+        const targetHp = Math.max(0, Math.min(maxHp, finiteNum(node.targetStamina, 0)));
+        const dangerHp = Math.max(0, Math.min(maxHp, finiteNum(node.dangerStamina, 0)));
+        const endsWithExam = Boolean(node.endsWithExam);
+        const remainRefresh = finiteNum(node.remainRefreshCount, NaN);
+        const plannedRefreshes = finiteNum(node.plannedRefreshes, NaN);
+        const dpValue = finiteNum(node.dpValue, NaN);
+
+        const padL = 44;
+        const padR = 96;
+        const padT = 26;
+        const padB = 56;
+        const W = Math.max(760, padL + padR + steps.length * 72);
+        const H = 226;
+        const plotW = W - padL - padR;
+        const plotH = H - padT - padB;
+
+        const yOf = (hp: number) => {
+          const clamped = Math.max(0, Math.min(maxHp, hp));
+          return padT + plotH * (1 - clamped / maxHp);
+        };
+
+        // Trajectory points: index 0 = current stamina (start of day 0), index i+1 = end stamina after steps[i]
+        const pts: {
+          x: number;
+          y: number;
+          hp: number;
+          delta: number | null;
+          kind: string;
+          stepType: string;
+          shortLabel: string;
+          subLabel: string;
+          imm?: number;
+        }[] = [];
+
+        const totalNodes = Math.max(1, steps.length + 1);
+        const xOf = (idx: number) =>
+          totalNodes <= 1 ? padL + plotW / 2 : padL + (plotW * idx) / (totalNodes - 1);
+
+        const startHp = steps.length > 0 ? finiteNum(steps[0].startStamina, curHp) : curHp;
+        pts.push({
+          x: xOf(0),
+          y: yOf(startHp),
+          hp: startHp,
+          delta: null,
+          kind: "start",
+          stepType: "Start",
+          shortLabel: "当前",
+          subLabel: steps[0]?.stepNumber ? `S${steps[0].stepNumber}前` : "Now",
+        });
+
+        steps.forEach((st, i) => {
+          const stepStartHp = finiteNum(st.startStamina, curHp);
+          const endHp = finiteNum(st.endStamina, stepStartHp);
+          const delta = endHp - stepStartHp;
+          const kind = String(st.kind ?? "other");
+          const stType = String(st.stepType ?? "");
+          pts.push({
+            x: xOf(i + 1),
+            y: yOf(endHp),
+            hp: endHp,
+            delta,
+            kind,
+            stepType: stType,
+            shortLabel: String(st.shortLabel ?? stType),
+            subLabel: st.stepNumber ? `S${st.stepNumber}` : `D+${i + 1}`,
+            imm: st.imm,
+          });
+        });
+
+        const kindColor = (kind: string, stepType: string) => {
+          if (kind === "start") return "#e4e4e7";
+          if (kind === "refresh" || kind === "interval") return "#34d399";
+          if (kind === "exam") return "#818cf8";
+          if (kind === "lesson") return stepType.includes("Sp") ? "#fb7185" : "#38bdf8";
+          if (kind === "outing" || kind === "present") return "#2dd4bf";
+          if (kind === "shop" || kind === "customize") return "#fbbf24";
+          return "#a1a1aa";
+        };
+
+        const polyPoints = pts.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ");
+        const areaPath =
+          pts.length >= 2
+            ? `M ${pts[0].x.toFixed(1)},${(padT + plotH).toFixed(1)} ` +
+              pts.map((p) => `L ${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ") +
+              ` L ${pts[pts.length - 1].x.toFixed(1)},${(padT + plotH).toFixed(1)} Z`
+            : "";
+
+        const seenYTickHp = new Set<number>();
+        const yTicks = [0, 0.25, 0.5, 0.75, 1]
+          .map((frac) => {
+            const hp = Math.round(maxHp * frac);
+            return { hp, y: yOf(hp) };
+          })
+          .filter((tk) => {
+            if (seenYTickHp.has(tk.hp)) return false;
+            seenYTickHp.add(tk.hp);
+            return true;
+          });
+
+        const gradId = `hpArea_${chartUid}_${key.replace(/[^a-zA-Z0-9_]/g, "_")}`;
+        const candQs = candidates.map((c) => finiteNum(c.q, 0));
+        const maxCandQ = candQs.reduce((m, q) => Math.max(m, q), -Infinity);
+        const minCandQ = candQs.reduce((m, q) => Math.min(m, q), Infinity);
+        const rawSpan = maxCandQ - minCandQ;
+
+        return (
+          <div key={key} className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-400">
+              <div className="flex flex-wrap items-center gap-3">
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="h-2 w-2 rounded-full bg-rose-400" />
+                  SP课
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="h-2 w-2 rounded-full bg-sky-400" />
+                  普通课
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="h-2 w-2 rounded-full bg-emerald-400" />
+                  休息
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="h-2 w-2 rounded-full bg-teal-400" />
+                  外出/赠礼
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="h-2 w-2 rounded-full bg-amber-400" />
+                  商店/强化
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="h-2 w-2 rounded-full bg-indigo-400" />
+                  考试
+                </span>
+              </div>
+              <div className="flex items-center gap-2 font-mono text-[11px] text-zinc-400">
+                {Number.isFinite(plannedRefreshes) && (
+                  <span className={plannedRefreshes === 0 ? "text-emerald-300" : "text-amber-300"}>
+                    {plannedRefreshes === 0 ? "全程0休" : `计划休む ${plannedRefreshes}次`}
+                  </span>
+                )}
+                {Number.isFinite(remainRefresh) && remainRefresh >= 0 && (
+                  <span>剩余休む {remainRefresh}</span>
+                )}
+                {Number.isFinite(dpValue) && (
+                  <span className="text-indigo-300">DP V={dpValue.toFixed(1)}</span>
+                )}
+              </div>
+            </div>
+
+            {steps.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-white/[0.08] bg-black/20 py-6 text-center text-xs text-zinc-500">
+                {node.emptyText ?? "暂无日程规划数据"}
+              </div>
+            ) : (
+              <div className="overflow-x-auto rounded-xl border border-white/[0.07] bg-[#0a0d14] p-2">
+                <svg
+                  viewBox={`0 0 ${W} ${H}`}
+                  style={{ minWidth: W }}
+                  className="h-auto w-full select-none"
+                  role="img"
+                  aria-label="体力动态规划轨迹图"
+                >
+                  <defs>
+                    <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="0%" stopColor="#34d399" stopOpacity="0.24" />
+                      <stop offset="100%" stopColor="#34d399" stopOpacity="0.01" />
+                    </linearGradient>
+                  </defs>
+
+                  {/* Target band (>= targetHp) */}
+                  {targetHp > 0 && targetHp < maxHp && (
+                    <rect
+                      x={padL}
+                      y={padT}
+                      width={plotW}
+                      height={Math.max(0, yOf(targetHp) - padT)}
+                      fill="#10b981"
+                      fillOpacity="0.06"
+                    />
+                  )}
+
+                  {/* Danger zone (<= dangerHp) */}
+                  {dangerHp > 0 && (
+                    <rect
+                      x={padL}
+                      y={yOf(dangerHp)}
+                      width={plotW}
+                      height={Math.max(0, padT + plotH - yOf(dangerHp))}
+                      fill="#f43f5e"
+                      fillOpacity="0.08"
+                    />
+                  )}
+
+                  {/* Y gridlines */}
+                  {yTicks.map((tk, ti) => (
+                    <g key={ti}>
+                      <line
+                        x1={padL}
+                        y1={tk.y}
+                        x2={padL + plotW}
+                        y2={tk.y}
+                        stroke="rgba(255,255,255,0.06)"
+                        strokeWidth="1"
+                      />
+                      <text
+                        x={padL - 8}
+                        y={tk.y + 3.5}
+                        textAnchor="end"
+                        fill="#71717a"
+                        fontSize="10"
+                        fontFamily="ui-monospace, monospace"
+                      >
+                        {tk.hp}
+                      </text>
+                    </g>
+                  ))}
+
+                  {/* Reference line: Target */}
+                  {targetHp > 0 && (
+                    <g>
+                      <line
+                        x1={padL}
+                        y1={yOf(targetHp)}
+                        x2={padL + plotW}
+                        y2={yOf(targetHp)}
+                        stroke="#34d399"
+                        strokeOpacity="0.65"
+                        strokeWidth="1.2"
+                        strokeDasharray="4 4"
+                      />
+                      <text
+                        x={padL + plotW + 24}
+                        y={yOf(targetHp) + 3.5}
+                        fill="#6ee7b7"
+                        fontSize="10"
+                        fontFamily="ui-monospace, monospace"
+                      >
+                        {endsWithExam ? `考标 ${targetHp}` : `目标 ${targetHp}`}
+                      </text>
+                    </g>
+                  )}
+
+                  {/* Reference line: Danger (when distinct from Target) */}
+                  {dangerHp > 0 && (targetHp === 0 || Math.abs(yOf(dangerHp) - yOf(targetHp)) >= 12) && (
+                    <g>
+                      <line
+                        x1={padL}
+                        y1={yOf(dangerHp)}
+                        x2={padL + plotW}
+                        y2={yOf(dangerHp)}
+                        stroke="#fb7185"
+                        strokeOpacity="0.65"
+                        strokeWidth="1.2"
+                        strokeDasharray="3 3"
+                      />
+                      <text
+                        x={padL + plotW + 24}
+                        y={yOf(dangerHp) + 3.5}
+                        fill="#fda4af"
+                        fontSize="10"
+                        fontFamily="ui-monospace, monospace"
+                      >
+                        {targetHp > 0 ? `危险 ${dangerHp}` : `安全线 ${dangerHp}`}
+                      </text>
+                    </g>
+                  )}
+
+                  {/* Area & Trajectory line */}
+                  {areaPath && <path d={areaPath} fill={`url(#${gradId})`} />}
+                  {pts.length >= 2 && (
+                    <polyline
+                      points={polyPoints}
+                      fill="none"
+                      stroke="#34d399"
+                      strokeWidth="2.2"
+                      strokeLinejoin="round"
+                      strokeLinecap="round"
+                    />
+                  )}
+
+                  {/* Nodes & labels */}
+                  {pts.map((p, idx) => {
+                    const c = kindColor(p.kind, p.stepType);
+                    const deltaStr =
+                      p.delta === null
+                        ? `${p.hp}`
+                        : p.delta > 0
+                          ? `${p.hp} (+${p.delta})`
+                          : p.delta < 0
+                            ? `${p.hp} (${p.delta})`
+                            : `${p.hp}`;
+                    const deltaColor =
+                      p.delta === null
+                        ? "#e4e4e7"
+                        : p.delta > 0
+                          ? "#6ee7b7"
+                          : p.delta < 0
+                            ? "#fda4af"
+                            : "#a1a1aa";
+                    return (
+                      <g key={idx}>
+                        <line
+                          x1={p.x}
+                          y1={p.y}
+                          x2={p.x}
+                          y2={padT + plotH}
+                          stroke={c}
+                          strokeOpacity="0.18"
+                          strokeDasharray="2 3"
+                        />
+                        <circle
+                          cx={p.x}
+                          cy={p.y}
+                          r={idx === 1 ? 6 : 4.5}
+                          fill="#0a0d14"
+                          stroke={c}
+                          strokeWidth={idx === 1 ? 2.8 : 2.2}
+                        />
+                        <text
+                          x={p.x}
+                          y={Math.max(13, p.y - 11)}
+                          textAnchor="middle"
+                          fill={deltaColor}
+                          fontSize="10"
+                          fontWeight="600"
+                          fontFamily="ui-monospace, monospace"
+                        >
+                          {deltaStr}
+                        </text>
+                        <text
+                          x={p.x}
+                          y={padT + plotH + 22}
+                          textAnchor="middle"
+                          fill={c}
+                          fontSize="11"
+                          fontWeight={idx === 1 ? "700" : "500"}
+                        >
+                          {p.shortLabel}
+                        </text>
+                        <text
+                          x={p.x}
+                          y={padT + plotH + 38}
+                          textAnchor="middle"
+                          fill="#71717a"
+                          fontSize="9.5"
+                          fontFamily="ui-monospace, monospace"
+                        >
+                          {p.subLabel}
+                        </text>
+                      </g>
+                    );
+                  })}
+                </svg>
+              </div>
+            )}
+
+            {candidates.length > 0 && (
+              <div className="space-y-1.5">
+                <div className="text-[11px] font-medium text-zinc-400">
+                  今日候选动作 DP 价值对比（Q = 即时收益 + 后续最优体力价值）
+                </div>
+                <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 lg:grid-cols-3">
+                  {candidates.map((cand, ci) => {
+                    const q = candQs[ci];
+                    const pct =
+                      candidates.length === 1 || rawSpan <= 1e-6
+                        ? 100
+                        : Math.max(8, Math.round(((q - minCandQ) / rawSpan) * 100));
+                    const d = finiteNum(cand.deltaStamina, 0);
+                    const dText = d > 0 ? `+${d}` : `${d}`;
+                    const imm = finiteNum(cand.imm, 0);
+                    const nextHp = finiteNum(cand.nextStamina, curHp);
+                    return (
+                      <div
+                        key={ci}
+                        className={`rounded-xl border px-3 py-2 text-xs ${
+                          cand.chosen
+                            ? "border-indigo-400/60 bg-indigo-500/12"
+                            : "border-white/[0.06] bg-black/25"
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="truncate font-semibold text-zinc-100">
+                            {cand.label ?? cand.stepType}
+                          </span>
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            {cand.chosen && <Badge tone="indigo">DP最优</Badge>}
+                            <span className="font-mono text-[11px] text-indigo-300">
+                              {q.toFixed(1)}
+                            </span>
+                          </div>
+                        </div>
+                        <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-white/[0.06]">
+                          <div
+                            className={`h-full rounded-full ${
+                              cand.chosen
+                                ? "bg-gradient-to-r from-indigo-500 to-sky-400"
+                                : "bg-zinc-600"
+                            }`}
+                            style={{ width: `${pct}%` }}
+                          />
+                        </div>
+                        <div className="mt-1 flex items-center justify-between font-mono text-[10.5px] text-zinc-400">
+                          <span>即时 {imm.toFixed(1)}</span>
+                          <span
+                            className={
+                              d > 0
+                                ? "text-emerald-300"
+                                : d < 0
+                                  ? "text-rose-300"
+                                  : "text-zinc-400"
+                            }
+                          >
+                            HP→{nextHp} ({dText})
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
             )}
           </div>
