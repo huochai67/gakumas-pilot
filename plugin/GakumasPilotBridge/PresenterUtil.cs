@@ -122,6 +122,148 @@ namespace GakumasPilotBridge
             catch { return false; }
         }
 
+        private static UnityEngine.Canvas ResolveEffectiveCanvas(UnityEngine.Transform t)
+        {
+            if (t == null) return null;
+            try
+            {
+                var c = t.GetComponentInParent<UnityEngine.Canvas>();
+                while (c != null && !c.isRootCanvas && !c.overrideSorting)
+                {
+                    var parent = c.transform.parent;
+                    if (parent == null) break;
+                    var next = parent.GetComponentInParent<UnityEngine.Canvas>();
+                    if (next == null || next == c) break;
+                    c = next;
+                }
+                return c;
+            }
+            catch { return null; }
+        }
+
+        private static bool IsCanvasAtOrAbove(UnityEngine.Canvas blocker, UnityEngine.Canvas target)
+        {
+            if (blocker == null || target == null) return false;
+            try
+            {
+                int bLayer = UnityEngine.SortingLayer.GetLayerValueFromID(blocker.sortingLayerID);
+                int tLayer = UnityEngine.SortingLayer.GetLayerValueFromID(target.sortingLayerID);
+                if (bLayer != tLayer) return bLayer > tLayer;
+                return blocker.sortingOrder >= target.sortingOrder;
+            }
+            catch { return false; }
+        }
+
+        private static bool IsBlockingCanvasInteractive(UnityEngine.Transform root)
+        {
+            if (root == null) return false;
+            try
+            {
+                if (!root.gameObject.activeInHierarchy) return false;
+                bool ignoreParent = false;
+                for (var node = root; node != null; node = node.parent)
+                {
+                    var cg = node.GetComponent<UnityEngine.CanvasGroup>();
+                    if (cg == null) continue;
+                    if (!ignoreParent && !cg.blocksRaycasts) return false;
+                    ignoreParent |= cg.ignoreParentGroups;
+                }
+                var gr = root.GetComponent<UnityEngine.UI.GraphicRaycaster>()
+                    ?? root.GetComponentInParent<UnityEngine.UI.GraphicRaycaster>();
+                if (gr != null && !gr.enabled) return false;
+                return true;
+            }
+            catch { return false; }
+        }
+
+        /// <summary>
+        /// Returns true if Unity's real UI input system would block pointer clicks to <paramref name="target"/>:
+        /// inactive hierarchy, non-interactable / non-raycastable CanvasGroup, disabled GraphicRaycaster,
+        /// active CampusBlockingView (DialogBackBlocking / DialogFrontBlocking) above target's Canvas,
+        /// or active LoadingManager overlay above target's Canvas.
+        /// Prevents duplicate API requests (e.g. Error 1001 on ExamResult CompleteResultAsync).
+        /// </summary>
+        internal static bool IsBlockedByOverlay(UnityEngine.Transform target, out string blocker)
+        {
+            blocker = "";
+            if (target == null) { blocker = "null target"; return true; }
+            try
+            {
+                if (!target.gameObject.activeInHierarchy)
+                {
+                    blocker = "inactive";
+                    return true;
+                }
+
+                bool ignoreParent = false;
+                for (var node = target; node != null; node = node.parent)
+                {
+                    var cg = node.GetComponent<UnityEngine.CanvasGroup>();
+                    if (cg == null) continue;
+                    if (!ignoreParent && (!cg.interactable || !cg.blocksRaycasts))
+                    {
+                        blocker = "CanvasGroup(" + node.name + ")";
+                        return true;
+                    }
+                    ignoreParent |= cg.ignoreParentGroups;
+                }
+
+                var nearCanvas = target.GetComponentInParent<UnityEngine.Canvas>();
+                if (nearCanvas != null)
+                {
+                    var gr = nearCanvas.GetComponent<UnityEngine.UI.GraphicRaycaster>();
+                    if (gr != null && !gr.enabled)
+                    {
+                        blocker = "GraphicRaycaster(" + nearCanvas.name + ")";
+                        return true;
+                    }
+                }
+
+                var targetCanvas = ResolveEffectiveCanvas(target);
+                if (targetCanvas == null) return false;
+
+                try
+                {
+                    var blockers = UnityEngine.Object.FindObjectsOfType<Campus.Common.CampusBlockingView>();
+                    if (blockers != null)
+                    {
+                        foreach (var bv in blockers)
+                        {
+                            if (bv == null || bv.gameObject == null || !bv.gameObject.activeInHierarchy) continue;
+                            if (target.IsChildOf(bv.transform)) continue;
+                            var bc = bv._canvas ?? bv.GetComponentInParent<UnityEngine.Canvas>();
+                            if (bc == null || !bc.enabled || bc == targetCanvas) continue;
+                            if (!IsBlockingCanvasInteractive(bv.transform)) continue;
+                            if (IsCanvasAtOrAbove(bc, targetCanvas))
+                            {
+                                blocker = "CampusBlocking(" + bv.gameObject.name + ")";
+                                return true;
+                            }
+                        }
+                    }
+                }
+                catch { }
+
+                try
+                {
+                    var lm = Campus.Common.LoadingManager.Instance;
+                    if (lm != null && Campus.Common.LoadingManager.IsActive && !target.IsChildOf(lm.transform))
+                    {
+                        var lc = (lm._canvas != null ? lm._canvas.GetComponent<UnityEngine.Canvas>() : null)
+                            ?? lm.GetComponentInChildren<UnityEngine.Canvas>();
+                        if (lc != null && lc.enabled && lc != targetCanvas && IsCanvasAtOrAbove(lc, targetCanvas))
+                        {
+                            blocker = "LoadingManager";
+                            return true;
+                        }
+                    }
+                }
+                catch { }
+            }
+            catch { }
+            return false;
+        }
+
         internal static bool InvokeCampusButton(Campus.Common.CampusButton cb, out string detail)
         {
             detail = "";
@@ -129,6 +271,11 @@ namespace GakumasPilotBridge
             try
             {
                 if (!cb.gameObject.activeInHierarchy || !cb.IsEnabled || cb.IsDisabled) return false;
+                if (IsBlockedByOverlay(cb.transform, out var blocker))
+                {
+                    detail = "blocked: " + blocker + " on " + cb.gameObject.name;
+                    return false;
+                }
                 var prop = typeof(Qua.UI.ButtonBase).GetProperty("onClickedCallback", Flags);
                 if (prop != null && prop.GetValue(cb, null) is Il2CppSystem.Action cbk)
                 {
@@ -147,7 +294,6 @@ namespace GakumasPilotBridge
             catch (Exception e) { detail = e.Message; }
             return false;
         }
-
         internal static bool ClickSheetExecute(UnityEngine.Component sheet, out string detail)
         {
             detail = "";

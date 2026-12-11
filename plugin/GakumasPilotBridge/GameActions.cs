@@ -151,6 +151,8 @@ namespace GakumasPilotBridge
         {
             var t = FindTarget(path);
             if (t == null) return "not found: " + path;
+            if (!t.activeInHierarchy) return "inactive: " + path;
+            if (PresenterUtil.IsBlockedByOverlay(t.transform, out var blocker)) return "blocked: " + blocker;
             PointerClick(t);
             return "tapped " + t.name;
         }
@@ -159,11 +161,13 @@ namespace GakumasPilotBridge
         {
             var t = FindTarget(path);
             if (t == null) return "not found: " + path;
+            if (!t.activeInHierarchy) return "inactive: " + path;
+            if (PresenterUtil.IsBlockedByOverlay(t.transform, out var blocker)) return "blocked: " + blocker;
             if (PointerClick(t)) return "clicked " + t.name;
             var cb = t.GetComponent<Campus.Common.CampusButton>() ?? t.GetComponentInParent<Campus.Common.CampusButton>();
             if (cb != null && PresenterUtil.InvokeCampusButton(cb, out var detail)) return "clicked via " + detail;
             var btn = t.GetComponent<Button>() ?? t.GetComponentInParent<Button>();
-            if (btn != null) { btn.onClick.Invoke(); return "clicked uGUI " + t.name; }
+            if (btn != null && btn.interactable) { btn.onClick.Invoke(); return "clicked uGUI " + t.name; }
             return "no clickable handler on " + t.name;
         }
 
@@ -171,13 +175,14 @@ namespace GakumasPilotBridge
         {
             var t = FindTarget(path);
             if (t == null) return "not found: " + path;
+            if (!t.activeInHierarchy) return "inactive: " + path;
+            if (PresenterUtil.IsBlockedByOverlay(t.transform, out var blocker)) return "blocked: " + blocker;
             var cb = t.GetComponent<Campus.Common.CampusButton>() ?? t.GetComponentInChildren<Campus.Common.CampusButton>();
             if (cb != null && PresenterUtil.InvokeCampusButton(cb, out var detail)) return "invoked " + detail;
             var btn = t.GetComponent<Button>() ?? t.GetComponentInChildren<Button>();
-            if (btn != null) { btn.onClick.Invoke(); return "invoked uGUI onClick on " + t.name; }
+            if (btn != null && btn.interactable) { btn.onClick.Invoke(); return "invoked uGUI onClick on " + t.name; }
             return "no wired callback on " + t.name;
         }
-
         internal static string TapAt(float x, float y)
         {
             var es = EventSystem.current;

@@ -189,6 +189,9 @@ function M.handle_drink_max(cfg, ps)
     local res = pilot.act.produce_drink_max_discard(params)
     local msg = tostring(res and res.message or "")
     pilot.log("[produce.drink_max] -> " .. msg)
+    -- Wait briefly before checking loading_done because the DrinkMax API loading flag
+    -- activates ~30-80ms after ExecuteButton is invoked.
+    pilot.sleep(250)
     pcall(function() pilot.wait.loading_done(10000) end)
 
     local stillActive = true
@@ -206,6 +209,8 @@ function M.handle_drink_max(cfg, ps)
         pilot.warn("[produce.drink_max] " .. failMsg)
         return false, failMsg
     end
+    pcall(function() pilot.wait.loading_done(10000) end)
+    pilot.sleep(350)
     return true, msg
 end
 

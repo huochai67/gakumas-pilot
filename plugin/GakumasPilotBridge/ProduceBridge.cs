@@ -3572,10 +3572,12 @@ namespace GakumasPilotBridge
                 foreach (var path in touches)
                 {
                     var touch = GameActions.FindTarget(path);
-                    if (touch == null) continue;
+                    if (touch == null || !touch.activeInHierarchy) continue;
                     string leaf = path.Substring(path.LastIndexOf('/') + 1);
                     if (!string.Equals(touch.name, leaf, StringComparison.Ordinal)) continue;
                     string cbMsg = GameActions.InvokeButtonCallback(path);
+                    if (cbMsg != null && cbMsg.StartsWith("blocked:", StringComparison.OrdinalIgnoreCase))
+                        return cbMsg;
                     if (cbMsg != null && cbMsg.StartsWith("no wired callback", StringComparison.OrdinalIgnoreCase))
                     {
                         string clickMsg = GameActions.ClickByPath(path);
@@ -3583,7 +3585,6 @@ namespace GakumasPilotBridge
                     }
                     return "screen: " + cbMsg;
                 }
-
                 return "nothing to advance";
             }
             catch (Exception e) { return "produce_advance failed: " + e.Message; }

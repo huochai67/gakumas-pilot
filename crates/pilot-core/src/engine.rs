@@ -446,9 +446,10 @@ impl PilotEngine {
         }
 
         let max_retries = self.guard.config().max_error_sheet_retries;
+        let mut fatal_no_retry = false;
         for attempt in 1..=max_retries {
             info!(attempt, max_retries, "attempting ErrorSheet retry");
-            let _ = self
+            let retry_res = self
                 .call_raw(
                     "invoke_callback",
                     json!({
@@ -460,6 +461,13 @@ impl PilotEngine {
                     "recovery",
                 )
                 .await;
+            if let Ok(v) = &retry_res {
+                let m = v.get("message").and_then(|x| x.as_str()).unwrap_or("");
+                if m.starts_with("not found:") || m.starts_with("inactive:") {
+                    fatal_no_retry = true;
+                    break;
+                }
+            }
             tokio::time::sleep(Duration::from_millis(1200)).await;
             let after = self.refresh_state().await?;
             if after.error_sheet_active != Some(true) {
@@ -467,11 +475,12 @@ impl PilotEngine {
             }
         }
 
-        self.request_handoff(
-            "error_sheet",
-            "Communication ErrorSheet persisted after max retries",
-        )
-        .await?;
+        let reason = if fatal_no_retry {
+            "Communication ErrorSheet has no retry button (fatal error, e.g. 1001)"
+        } else {
+            "Communication ErrorSheet persisted after max retries"
+        };
+        self.request_handoff("error_sheet", reason).await?;
         Ok(true)
     }
 

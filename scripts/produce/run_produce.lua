@@ -68,6 +68,7 @@ function M.run(ctx)
     local stepsChosen = 0
     local sawProduceResult = false
     local stallCount = 0
+    local blockedTicks = 0
     local sameAdvSkipCount = 0
     local lastChosenStep = -1
     local lastShopStep = -99
@@ -558,8 +559,20 @@ function M.run(ctx)
                 pilot.act.sheet_confirm()
                 pilot.sleep(600)
             end
+        elseif msg:find("blocked:", 1, true) then
+            -- Screen is currently covered by CampusBlocking / Loading (e.g. ExamResult CompleteResultAsync).
+            -- Wait passively instead of double-clicking behind the blocker (which triggers Error 1001).
+            sameAdvSkipCount = 0
+            blockedTicks = blockedTicks + 1
+            if blockedTicks >= 60 then
+                blockedTicks = 0
+                record_stall(st, tick, msg)
+            else
+                pilot.sleep(400)
+            end
         elseif msg ~= "nothing to advance" and msg ~= "" then
             stallCount = 0
+            blockedTicks = 0
             if msg:find("story skip") then
                 sameAdvSkipCount = sameAdvSkipCount + 1
                 if sameAdvSkipCount >= 3 then
@@ -578,9 +591,9 @@ function M.run(ctx)
             end
         else
             sameAdvSkipCount = 0
+            blockedTicks = 0
             record_stall(st, tick)
         end
-
         ::continue_tick::
     end
 
