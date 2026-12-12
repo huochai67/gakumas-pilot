@@ -265,10 +265,25 @@ impl PilotEngine {
             return Err(PilotError::Cancelled);
         }
 
+        // Planning describes *all* candidates, including unselected ones. Keep
+        // it in the trace, but guard and send exactly the same action payload.
+        let action_params = match (method, &params) {
+            ("produce_step_choose" | "produce_event_choose", Value::Object(fields))
+                if fields.contains_key("planning") =>
+            {
+                Some(Value::Object(
+                    fields.iter()
+                        .filter(|(key, _)| key.as_str() != "planning")
+                        .map(|(key, value)| (key.clone(), value.clone()))
+                        .collect(),
+                ))
+            }
+            _ => None,
+        };
         let cur_state = self.state.current();
         let req = ActionRequest {
             method,
-            params: &params,
+            params: action_params.as_ref().unwrap_or(&params),
             confirm_danger,
             is_recovery_action,
         };
@@ -287,7 +302,8 @@ impl PilotEngine {
         }
 
         let t0 = Instant::now();
-        let call_res = self.backend.call(method, params.clone(), timeout_ms).await;
+        let payload = action_params.unwrap_or_else(|| params.clone());
+        let call_res = self.backend.call(method, payload, timeout_ms).await;
         let elapsed_ms = t0.elapsed().as_millis() as u64;
 
         match call_res {
@@ -820,6 +836,49 @@ impl PilotEngine {
 mod tests {
     use super::*;
     use crate::backend::MockBackend;
+
+    #[tokio::test]
+    async fn planning_metadata_stays_in_trace_without_authorizing_unsafe_actions() {
+        let tmp = std::env::temp_dir().join(format!("pilot-planning-{}", uuid::Uuid::new_v4()));
+        let mut cfg = PilotConfig::default();
+        cfg.runs_dir = tmp.clone();
+        let mock = Arc::new(MockBackend::new());
+        let engine = PilotEngine::new(cfg, mock.clone(), HandoffMode::CliFailFast).unwrap();
+        let planning = json!({"candidates":[{
+            "source":"school-phase:paid-bound:event-detail-school-001-produce_006-plan3-early-01"
+        }]});
+        for (method, mut params) in [
+            ("produce_step_choose", json!({"step":"EventSchool"})),
+            ("produce_event_choose", json!({"index":2})),
+        ] {
+            mock.set_response(method, json!({"message":"ok"})).await;
+            params["planning"] = planning.clone();
+            engine.call(method, params, 500, false, "lua").await.unwrap();
+        }
+        for (method, params) in [
+            ("produce_step_choose", json!({"step":"paid","planning":planning})),
+            ("produce_event_choose", json!({"index":1,"extra":{"path":"jewel"},"planning":planning})),
+            ("click_path", json!({"path":"リタイア","planning":planning})),
+            ("click_path", json!({"path":"button","planning":planning})),
+        ] {
+            assert!(matches!(
+                engine.call(method, params, 500, false, "lua").await,
+                Err(PilotError::SafetyBlocked { .. })
+            ));
+        }
+        assert_eq!(mock.recorded_calls().await, vec![
+            ("produce_step_choose".to_owned(), json!({"step":"EventSchool"})),
+            ("produce_event_choose".to_owned(), json!({"index":2})),
+        ]);
+        let path = tmp.join(engine.tracer().current_run_id()).join("steps.jsonl");
+        let steps = std::fs::read_to_string(path).unwrap();
+        std::fs::remove_dir_all(tmp).unwrap();
+        for line in steps.lines().take(2) {
+            let row: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(row["ok"], true);
+            assert_eq!(row["params"]["planning"], planning);
+        }
+    }
 
     #[tokio::test]
     async fn idol_business_failure_is_visible_in_steps_and_returned_to_lua() {

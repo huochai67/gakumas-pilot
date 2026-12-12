@@ -1,5 +1,6 @@
 -- 0-LLM Produce Screen Handlers (Rewards, Events, Shop, Outing, Customize, DrinkMax).
 
+local planner = require("produce.planner")
 local M = {}
 
 local DEFAULT_DRINK_RARITY_SCORE = {
@@ -402,8 +403,9 @@ function M.has_ready_event_choice(ev)
     return false
 end
 
-function M.handle_event(ev, ps)
+function M.handle_event(ev, ps, cfg)
     local choices = ev.choices or {}
+    local cells, labels, hasAttributes = {}, {}, false
     local stamina = (ps and ps.stamina) or 20
     local maxStamina = math.max(1, (ps and ps.maxStamina) or 30)
     local ratio = stamina / maxStamina
@@ -454,10 +456,9 @@ function M.handle_event(ev, ps)
                 end
             end
 
-            -- Stat & reward valuation (so EventSchool takes high-stat options when HP allows)
-            if statGain > 0 then
-                score = score + statGain * 0.75
-            end
+            -- Do not add the scalar statGain on top of the per-axis projection.
+            local byAxis = c.vocal ~= nil or c.dance ~= nil or c.visual ~= nil
+            if not byAxis then score = score + statGain * 0.75 end
             if c.hasReward then
                 score = score + 14
             end
@@ -483,11 +484,39 @@ function M.handle_event(ev, ps)
                 score = score + (ratio < 0.6 and 20 or 5)
             end
 
-            if score > bestScore then
-                bestScore = score
-                bestIdx = c.index or 1
-                bestLabel = text ~= "" and text or ("#" .. tostring(bestIdx))
+            local label = text ~= "" and text or ("#" .. tostring(c.index))
+            if byAxis and ((c.vocal or 0) ~= 0 or (c.dance or 0) ~= 0 or (c.visual or 0) ~= 0
+                or (c.starGain or 0) ~= 0 or (c.voteCountGain or 0) ~= 0) then
+                hasAttributes = true
             end
+            labels[c.index] = label
+            cells[#cells + 1] = {
+                stepType = "EventChoice", kind = "event", selectable = true, choiceIndex = c.index,
+                reward = {
+                    vocal = c.vocal, dance = c.dance, visual = c.visual, includesGrowth = true,
+                    voteCountGain = c.voteCountGain, starGain = c.starGain, bonuses = c.bonuses,
+                    staminaCost = stCost, staminaRecoverFlat = stGain,
+                    producePointCost = ppCost, producePointGain = ppGain, choiceValue = score,
+                },
+            }
+            if score > bestScore then
+                bestScore, bestIdx, bestLabel = score, c.index, label
+            end
+        end
+    end
+
+    local planning
+    if hasAttributes and #cells > 1 and ps then
+        -- The current step has already been selected. Start with its live choices,
+        -- not the pending (next) week's schedule reward.
+        local schedule = pilot.read.produce_schedule() or {}
+        local result = planner.plan_dp(ps, {
+            pendingStepNumber = ps.stepNumber, cells = cells,
+        }, schedule, cfg)
+        if result.choiceIndex then
+            bestIdx, bestScore = result.choiceIndex, result.value
+            bestLabel = labels[bestIdx]
+            planning = planner.decision_trace(ps, result)
         end
     end
 
@@ -496,7 +525,7 @@ function M.handle_event(ev, ps)
     end
 
     pilot.log(string.format("[produce.event] choosing #%d %s (score=%.1f)", bestIdx, bestLabel, bestScore))
-    local res = pilot.act.produce_event_choose({ index = bestIdx })
+    local res = pilot.act.produce_event_choose({ index = bestIdx, planning = planning })
     local msg = tostring(res and res.message or "")
     pilot.log("[produce.event] -> " .. msg)
     if not msg:find("execution requested") then

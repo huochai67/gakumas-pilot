@@ -87,8 +87,8 @@
 ---@field support_enter fun(): table
 ---@field support_upgrade fun(): table
 ---@field produce_enter fun(): table
----@field produce_step_choose fun(params: { step?: string, index?: integer }): table
----@field produce_event_choose fun(params: { index: integer }): table
+---@field produce_step_choose fun(params: { step?: string, index?: integer, planning?: table }): table
+---@field produce_event_choose fun(params: { index: integer, planning?: table }): table
 ---@field produce_reward_action fun(params: { action: string, index?: integer }): table
 ---@field produce_advance fun(): table
 ---@field produce_shop_buy fun(params: { index: integer }): table

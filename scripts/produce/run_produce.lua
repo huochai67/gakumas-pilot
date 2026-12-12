@@ -412,7 +412,7 @@ function M.run(ctx)
             local evKey = string.format("%d:%s", tonumber(ps and ps.stepNumber) or -1, tostring(ev.eventId or ""))
             if evKey ~= lastEventKey or tostring(ev.eventId or "") == "" then
                 stallCount = 0
-                local okEv = handlers.handle_event(ev, ps)
+                local okEv = handlers.handle_event(ev, ps, cfg)
                 if okEv and tostring(ev.eventId or "") ~= "" then
                     lastEventKey = evKey
                 end
@@ -528,7 +528,7 @@ function M.run(ctx)
         if opts and opts.scheduleScreenOpen and (opts.pendingStepNumber or 0) > 0 and opts.pendingStepNumber ~= lastChosenStep then
             stallCount = 0
             local sched = pilot.read.produce_schedule()
-            local chosen, reason = planner.choose_step(ps, opts, sched, cfg)
+            local chosen, reason, planning = planner.choose_step(ps, opts, sched, cfg)
             if chosen then
                 pilot.log(string.format(
                     "[produce] W%dD%d (step %d) HP=%d/%d PP=%d Vo/Da/Vi=%d/%d/%d -> %s (%s)",
@@ -537,7 +537,7 @@ function M.run(ctx)
                     ps.vocal or 0, ps.dance or 0, ps.visual or 0,
                     chosen, reason
                 ))
-                pilot.act.produce_step_choose({ step = chosen })
+                pilot.act.produce_step_choose({ step = chosen, planning = planning })
                 lastChosenStep = opts.pendingStepNumber
                 stepsChosen = stepsChosen + 1
                 -- Wait for screen transition out of produce_schedule so we never double-invoke decide!
@@ -1053,14 +1053,9 @@ local function build_dp_visual_card(cfg, ps, opts, sched)
             or string.format("实况规划 · 计划休%d次 (H=%d)", ref_n, tonumber(dp_res.horizon or 1))
         badge_tone = (ref_n == 0) and "emerald" or "amber"
         local tgtStr = ""
-        if dp_res.statTargets and dp_res.statTargets.next and dp_res.projectedStats then
-            local nt = dp_res.statTargets.next
+        if dp_res.projectedStats and not (dp_res.statTargets and dp_res.statTargets.next) then
             local pj = dp_res.projectedStats
-            tgtStr = string.format(
-                " · 预计三围 %d/%d/%d (考试标 %d/%d/%d)",
-                pj.vocal or 0, pj.dance or 0, pj.visual or 0,
-                nt.vocal or 0, nt.dance or 0, nt.visual or 0
-            )
+            tgtStr = string.format(" · 预计三围 %d/%d/%d", pj.vocal, pj.dance, pj.visual)
         end
         subtitle = string.format(
             "当前 HP %d/%d · 考前自动回体 +%d%s · %s",

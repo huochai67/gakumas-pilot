@@ -227,6 +227,17 @@ M.schema = {
         step = 1,
     },
     {
+        key = "dpBeamWidth",
+        label = "日程 DP 每层保留路线数",
+        type = "integer",
+        section = "体力与经济策略",
+        description = "每个首日候选独立保留不同体力和属性分配的路线。越大越精细，但耗时越高。",
+        default = 64,
+        min = 4,
+        max = 256,
+        step = 4,
+    },
+    {
         key = "lessonStaminaCost",
         label = "普通课程预计体力消耗",
         type = "integer",
@@ -317,6 +328,7 @@ M.defaults = {
     preExamAutoRecoveryPermil = 500,
     refreshPenalty = 12,
     dpHorizonDays = 10,
+    dpBeamWidth = 64,
     lessonStaminaCost = 6,
     spLessonStaminaCost = 8,
     selfLessonStaminaCost = 6,
@@ -334,7 +346,6 @@ M.defaults = {
     -- Prefer SP lessons strongly over normal lessons
     spLessonBonus = 45,
     growthRateWeight = 0.04,
-    statDeficitWeight = 0.06,
 
     -- Reward scoring weights (0-LLM heuristic)
     rarityScore = {

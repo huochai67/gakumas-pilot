@@ -444,6 +444,7 @@ namespace GakumasPilotBridge
                 int pendingStep = 0;
                 int totalSteps = 0, maxRefresh = 0, remainRefresh = -1;
                 int refreshRecoveryPermil = 500, beforeAuditionRefreshRecoveryPermil = 0;
+                int examStaminaThreshold = 10;
                 bool refreshLimitReached = false;
                 string produceId = "", produceName = "", navigation = "";
                 try
@@ -460,6 +461,8 @@ namespace GakumasPilotBridge
                             var setting = prod.GetProduceSetting();
                             if (setting != null)
                             {
+                                if (setting.ExamStartAlertStaminaThreshold > 0)
+                                    examStaminaThreshold = setting.ExamStartAlertStaminaThreshold;
                                 if (setting.RefreshStaminaRecoveryPermil > 0)
                                     refreshRecoveryPermil = setting.RefreshStaminaRecoveryPermil;
                                 beforeAuditionRefreshRecoveryPermil = setting.BeforeAuditionRefreshStaminaRecoveryPermil;
@@ -492,6 +495,8 @@ namespace GakumasPilotBridge
                 bool refreshOk = false;
                 try { refreshOk = p.Stamina < p.MaxStamina && !refreshLimitReached; } catch { }
 
+                var lessons = new LessonRewards();
+                var events = new EventRewards(rawList, lessons);
                 foreach (var s in rawList)
                 {
                     var stepTypes = new List<string>();
@@ -544,7 +549,9 @@ namespace GakumasPilotBridge
                         refreshAvailable = hasRefresh && refreshOk,
                         stepTypes,
                         selectableStepTypes,
-                        stepData
+                        stepData,
+                        lessonRewards = s.StepNumber >= pendingStep ? lessons.Read(p, s) : null,
+                        eventRewards = s.StepNumber >= pendingStep ? events.Read(p, s) : null
                     });
                 }
 
@@ -566,6 +573,7 @@ namespace GakumasPilotBridge
                     refreshRecoveryPermil,
                     beforeAuditionRefreshRecoveryPermil,
                     remainingSteps,
+                    examStaminaThreshold,
                     nextExamTarget,
                     finalExamTarget,
                     auditionTargets,
@@ -674,6 +682,36 @@ namespace GakumasPilotBridge
                         try { turn = bc.Turn; } catch { }
                     }
 
+                    var scoreCurve = new List<object>();
+                    var rivals = new List<object>();
+                    // Optional projection data must not discard the underlying targets on older tables.
+                    try
+                    {
+                        var curve = bc?.GetProduceExamBattleScoreConfig(null);
+                        for (int i = 0; curve != null && i < curve.Count; ++i)
+                        {
+                            var point = curve[i];
+                            scoreCurve.Add(new {
+                                parameter = point.Parameter,
+                                vocal = point.VocalPermil,
+                                dance = point.DancePermil,
+                                visual = point.VisualPermil
+                            });
+                        }
+                    }
+                    catch (Il2CppInterop.Runtime.Il2CppException) { scoreCurve.Clear(); }
+                    try
+                    {
+                        var group = r.GetProduceExamBattleNpcGroup(null);
+                        for (int i = 0; group != null && i < group.Count; ++i)
+                        {
+                            var npc = group[i];
+                            if (npc.ScoreMax > 0 && npc.ScoreMin <= npc.ScoreMax)
+                                rivals.Add(new { min = npc.ScoreMin, max = npc.ScoreMax });
+                        }
+                    }
+                    catch (Il2CppInterop.Runtime.Il2CppException) { rivals.Clear(); }
+
                     byStepType[kv.Key] = new
                     {
                         stepType = kv.Key,
@@ -684,6 +722,8 @@ namespace GakumasPilotBridge
                         forceEndScore = r.ForceEndScore,
                         voteCountBaseLine = r.VoteCountBaseLine,
                         rankThreshold = r.RankThreshold,
+                        scoreCurve,
+                        rivals,
                         vocal,
                         dance,
                         visual,
@@ -959,6 +999,19 @@ namespace GakumasPilotBridge
                     }
                     if (string.IsNullOrEmpty(source)) source = "ui";
                     choicesReady = viewReady && anyBtnReady && !isEventExecuting && !isEventExecuted && !isBusy && !GameReaders.DetectLoading();
+                }
+
+                if (choicesReady && p != null && choices.Count > 0)
+                {
+                    var step = p.StepType == ProduceStepType.Event ? p.OriginStepType : p.StepType;
+                    if (step is ProduceStepType.EventSchool or ProduceStepType.EventSchoolVocal
+                        or ProduceStepType.EventSchoolDance or ProduceStepType.EventSchoolVisual
+                        or ProduceStepType.Business or ProduceStepType.EventBusiness or ProduceStepType.EventActivity)
+                    {
+                        var bonuses = new LessonRewards().EventBonuses(p, step == ProduceStepType.EventActivity);
+                        if (bonuses != null)
+                            foreach (var choice in choices) choice["bonuses"] = bonuses;
+                    }
                 }
 
                 return new
@@ -4002,7 +4055,7 @@ namespace GakumasPilotBridge
             ref int staminaRecoverPermil,
             ref int producePointCost,
             ref int producePointGain,
-            ref int statGain,
+            int[] gains,
             ref bool hasReward)
         {
             if (fx == null || weight <= 0.0) return;
@@ -4037,16 +4090,14 @@ namespace GakumasPilotBridge
                         if (currentProducePoint > 0)
                             producePointCost += (int)Math.Round(currentProducePoint * (avg / 1000.0) * weight);
                         break;
-                    case ProduceEffectType.VocalAddition:
-                    case ProduceEffectType.DanceAddition:
-                    case ProduceEffectType.VisualAddition:
-                        statGain += scaled;
-                        break;
-                    case ProduceEffectType.VocalDown:
-                    case ProduceEffectType.DanceDown:
-                    case ProduceEffectType.VisualDown:
-                        statGain -= scaled;
-                        break;
+                    case ProduceEffectType.VocalAddition: gains[0] += scaled; break;
+                    case ProduceEffectType.DanceAddition: gains[1] += scaled; break;
+                    case ProduceEffectType.VisualAddition: gains[2] += scaled; break;
+                    case ProduceEffectType.VocalDown: gains[0] -= scaled; break;
+                    case ProduceEffectType.DanceDown: gains[1] -= scaled; break;
+                    case ProduceEffectType.VisualDown: gains[2] -= scaled; break;
+                    case ProduceEffectType.VoteCountAddition: gains[3] += scaled; break;
+                    case ProduceEffectType.StarAddition: gains[4] += scaled; break;
                     case ProduceEffectType.ProduceReward:
                     case ProduceEffectType.ProduceRewardSet:
                     case ProduceEffectType.ProduceCardUpgrade:
@@ -4067,7 +4118,8 @@ namespace GakumasPilotBridge
         {
             var d = EmptyChoice();
             int rawStamina = 0, rawProducePoint = 0;
-            int staminaRecoverFlat = 0, staminaRecoverPermil = 0, producePointGain = 0, statGain = 0;
+            int staminaRecoverFlat = 0, staminaRecoverPermil = 0, producePointGain = 0;
+            var gains = new int[5];
             bool hasReward = false;
             bool alwaysSuccessful = true;
             int probPermyriad = 10000;
@@ -4111,7 +4163,7 @@ namespace GakumasPilotBridge
             try
             {
                 AccumulateProduceEffects(s.ProduceEffects, 1.0, currentProducePoint,
-                    ref staminaRecoverFlat, ref staminaRecoverPermil, ref producePointCost, ref producePointGain, ref statGain, ref hasReward);
+                    ref staminaRecoverFlat, ref staminaRecoverPermil, ref producePointCost, ref producePointGain, gains, ref hasReward);
             }
             catch { }
             if (successWeight > 0.0)
@@ -4119,7 +4171,7 @@ namespace GakumasPilotBridge
                 try
                 {
                     AccumulateProduceEffects(s.SuccessProduceEffects, successWeight, currentProducePoint,
-                        ref staminaRecoverFlat, ref staminaRecoverPermil, ref producePointCost, ref producePointGain, ref statGain, ref hasReward);
+                        ref staminaRecoverFlat, ref staminaRecoverPermil, ref producePointCost, ref producePointGain, gains, ref hasReward);
                 }
                 catch { }
             }
@@ -4128,7 +4180,7 @@ namespace GakumasPilotBridge
                 try
                 {
                     AccumulateProduceEffects(s.FailProduceEffects, failWeight, currentProducePoint,
-                        ref staminaRecoverFlat, ref staminaRecoverPermil, ref producePointCost, ref producePointGain, ref statGain, ref hasReward);
+                        ref staminaRecoverFlat, ref staminaRecoverPermil, ref producePointCost, ref producePointGain, gains, ref hasReward);
                 }
                 catch { }
             }
@@ -4138,7 +4190,13 @@ namespace GakumasPilotBridge
             d["staminaRecoverPermil"] = staminaRecoverPermil;
             d["producePointCost"] = producePointCost;
             d["producePointGain"] = producePointGain;
-            d["statGain"] = statGain;
+            d["statGain"] = gains[0] + gains[1] + gains[2];
+            d["includesGrowth"] = true;
+            d["vocal"] = gains[0];
+            d["dance"] = gains[1];
+            d["visual"] = gains[2];
+            d["voteCountGain"] = gains[3];
+            d["starGain"] = gains[4];
             d["hasReward"] = hasReward;
             return d;
         }

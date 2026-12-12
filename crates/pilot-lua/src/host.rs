@@ -2245,6 +2245,225 @@ return M
         }
     }
 
+    #[test]
+    fn planner_covers_legend_secondary_floors_then_specializes_to_cap() {
+        let lua = Lua::new();
+        configure_package_path(&lua, &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts")).unwrap();
+        lua.load(r#"
+            local planner = require("produce.planner")
+            -- Paused hski-3-015 run, with hypothetical alternative lessons.
+            local target = {stepType="AuditionFinal", vocal=1062, dance=1360, visual=1827,
+                parameterBaseLine=950, baseScore=173950, rivals={{min=146133,max=201803},{min=97422,max=129896}},
+                scoreCurve={
+                    {parameter=0,vocal=64,dance=482,visual=964},
+                    {parameter=1062,vocal=6436,dance=6854,visual=7336},
+                    {parameter=1360,vocal=7640,dance=8642,visual=9124},
+                    {parameter=1827,vocal=9527,dance=10529,visual=11926},
+                    {parameter=10000,vocal=42549,dance=43551,visual=44949}}}
+            local ps = {produceId="produce-006", stamina=34, maxStamina=34, pendingStepNumber=1,
+                vocal=767,dance=815,visual=2543,vocalLimit=3000,danceLimit=3000,visualLimit=3000}
+            local opts = {selectableStepTypes={"LegendLessonVisualSp","LegendLessonDanceNormal","LegendLessonVocalNormal"}}
+            local sched = {nextExamTarget=target, finalExamTarget=target, days={{stepNumber=1,lessonRewards={
+                LegendLessonVisualSp={visual=400},LegendLessonDanceNormal={dance=300},LegendLessonVocalNormal={vocal=300}
+            }},{stepNumber=2,stepTypes={"AuditionFinal"}}}}
+            local step, _, trace = planner.choose_step(ps, opts, sched, {})
+            assert(step=="LegendLessonVocalNormal", step)
+            local best=trace.candidates[1]
+            assert(best.chosen and best.secondaryGap==135 and best.gain.vocal==300)
+            assert(trace.exam.ratingDelta==best.ratingDelta and trace.exam.expectedRank>1)
+            assert(trace.primary=="Visual" and trace.baseline==950 and trace.secondaryGap==318)
+            for _, c in ipairs(trace.candidates) do
+                if c.stepType=="LegendLessonVisualSp" then
+                    assert(c.secondaryGap==318 and not c.chosen)
+                end
+            end
+            -- Skew is not an eligibility rule; a sole SP lesson is still legal.
+            local only = {selectableStepTypes={"LegendLessonVisualSp"}}
+            assert(planner.choose_step(ps,only,sched,{})=="LegendLessonVisualSp")
+            ps.vocal,ps.dance,ps.visual=950,949,2543
+            local near = planner.plan_dp(ps,opts,sched,{})
+            assert(near.stepType=="LegendLessonDanceNormal" and near.candidates[1].secondaryGap==0)
+            ps.dance=950
+            assert(planner.choose_step(ps,opts,sched,{})=="LegendLessonVisualSp")
+            ps.visual=3000
+            local capped = planner.plan_dp(ps,opts,sched,{})
+            assert(capped.stepType~="LegendLessonVisualSp")
+            -- A midterm has its own baseline, not the final's 950.
+            ps.vocal,ps.dance,ps.visual=300,300,1000
+            sched.nextExamTarget={stepType="AuditionMid1",vocal=400,dance=600,visual=800,parameterBaseLine=300}
+            sched.days[2].stepTypes={"AuditionMid1"}
+            local mid = planner.plan_dp(ps,opts,sched,{})
+            assert(mid.baseline==300 and mid.stepType=="LegendLessonVisualSp")
+            -- Equal references use growth; an unreported baseline stays unknown.
+            local tied={vocal=1000,dance=1000,visual=1000,stepType="AuditionFinal"}
+            ps.danceGrowthRatePermil=300
+            local tie=planner.plan_dp(ps,opts,{finalExamTarget=tied,days=sched.days},{})
+            assert(tie.primary=="Dance" and tie.baseline==0 and tie.stepType=="LegendLessonDanceNormal")
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn planner_uses_future_events_and_supports_to_cover_secondary_floors() {
+        let lua = Lua::new();
+        configure_package_path(&lua, &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts")).unwrap();
+        lua.load(r#"
+            local planner = require("produce.planner")
+            local ps = {produceId="produce-005",stamina=30,maxStamina=30,pendingStepNumber=1,
+                vocal=500,dance=500,visual=800}
+            local target = {stepType="AuditionFinal",vocal=1000,dance=1000,visual=1500,parameterBaseLine=900}
+            local opts = {selectableStepTypes={"LessonVisualSp","LessonDanceNormal"}}
+            local days = {{stepNumber=1,lessonRewards={
+                LessonDanceNormal={dance=180},LessonVisualSp={visual=200}}},
+                {stepNumber=2,stepTypes={"EventSchool"},eventRewards={EventSchool={
+                    vocal=400,dance=300,staminaCost=2,
+                    bonuses={{key=1,stat="Dance",amount=100,condition="",remaining=1}}}}},
+                {stepNumber=3,stepTypes={"AuditionFinal"}}}
+            local sched={days=days,finalExamTarget=target}
+            assert(planner.choose_step(ps,opts,sched,{dpHorizonDays=1})=="LessonDanceNormal")
+            local dp=planner.plan_dp(ps,opts,sched,{})
+            assert(dp.stepType=="LessonVisualSp" and dp.projectedStats.dance==900)
+            assert(dp.candidates[1].secondaryGap==0 and dp.projectedExam.ratingDelta==2300)
+            days[2].eventRewards.EventSchool.bonuses[1].amount=99
+            assert(planner.choose_step(ps,opts,sched,{})=="LessonDanceNormal")
+            days[2].eventRewards.EventSchool.bonuses[1].amount=100
+            -- Several routes share the same stats after choosing in opposite order.
+            -- Credit during beam pruning must not change final route value.
+            for i=2,6 do
+                table.insert(days,i,{stepNumber=i,stepTypes={"LessonDanceNormal","LessonVocalNormal","LessonVisualSp"},
+                    lessonRewards={LessonDanceNormal={dance=50,staminaCost=1},
+                    LessonVocalNormal={vocal=50,staminaCost=1},LessonVisualSp={visual=50,staminaCost=1}}})
+            end
+            days[7].stepNumber=7
+            days[8].stepNumber=8
+            local narrow=planner.plan_dp(ps,opts,sched,{dpBeamWidth=4})
+            local wide=planner.plan_dp(ps,opts,sched,{dpBeamWidth=256})
+            assert(narrow.value<=wide.value+1e-6)
+            local sum = narrow.plan[#narrow.plan].endStamina * 0.1
+            for _, p in ipairs(narrow.plan) do sum=sum+p.imm end
+            assert(math.abs(narrow.value-sum)<1e-6)
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn planner_preserves_cap_routes_and_limits_conditional_gains() {
+        let lua = Lua::new();
+        configure_package_path(&lua, &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts")).unwrap();
+        lua.load(r#"
+            local planner = require("produce.planner")
+            local ps = {stamina=25, maxStamina=30, vocal=900, dance=300, visual=100,
+                        vocalLimit=1000, danceGrowthRatePermil=500, pendingStepNumber=1}
+            local opts = {selectableStepTypes={"Interval"}}
+            local sched = {days={
+                {stepNumber=2,stepTypes={"LessonVocalNormal","LessonDanceNormal"},lessonRewards={
+                    LessonVocalNormal={vocal=100,staminaCost=5},
+                    LessonDanceNormal={dance=50,includesGrowth=false,staminaCost=5}}},
+                {stepNumber=3,stepTypes={"EventSchool"},eventRewards={
+                    EventSchool={vocal=100,staminaCost=3}}},
+            }}
+            -- The higher immediate score on day 2 would waste day 3's entire reward.
+            local dp = planner.plan_dp(ps,opts,sched,{dpBeamWidth=4})
+            assert(dp.plan[2].stepType=="LessonDanceNormal")
+            assert(dp.projectedStats.vocal==1000 and dp.projectedStats.dance==375)
+            assert(dp.plan[3].endStamina==17)
+            local lesson = {dance=100,visual=10,includesGrowth=true,staminaCost=4,bonuses={
+                {key=3,remaining=1,condition="dance-0400_0000",stat="Visual",amount=20},
+                {key=3,remaining=1,condition="dance-0400_0000",stat="Vocal",amount=5},
+                {key=1,remaining=2,condition="",stat="Vocal",amount=1}}}
+            local days = {}
+            for i=1,3 do
+                days[i]={stepNumber=i,stepTypes={"LessonDanceNormal"},lessonRewards={LessonDanceNormal=lesson}}
+            end
+            dp = planner.plan_dp(ps,{selectableStepTypes={"LessonDanceNormal"}},{days=days},{})
+            assert(dp.projectedStats.dance==600 and dp.projectedStats.visual==150)
+            assert(dp.projectedStats.vocal==907 and dp.plan[3].endStamina==13)
+            ps.stamina=2
+            dp = planner.plan_dp(ps,{selectableStepTypes={"LessonDanceNormal"}},{days=days},{dpHorizonDays=1})
+            assert(dp.projectedStats.dance==350 and dp.projectedStats.visual==105)
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn event_choice_uses_future_lessons_and_counts_each_gain_once() {
+        let lua = Lua::new();
+        configure_package_path(&lua, &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts")).unwrap();
+        lua.load(r#"
+            local chosen, trace
+            pilot={read={
+                produce_schedule=function() return {days={
+                    {stepNumber=4,eventRewards={EventSchool={dance=150}}},
+                    {stepNumber=5,stepTypes={"LessonVocalNormal"},lessonRewards={LessonVocalNormal={vocal=100}}}
+                }} end,
+                produce_event=function() return {active=false} end},
+                act={produce_event_choose=function(p)
+                    chosen,trace=p.index,p.planning
+                    return {message="execution requested"}
+                end}, sleep=function()end, log=function()end, wait={loading_done=function()end}}
+            local ps={stepNumber=4,pendingStepNumber=5,vocal=900,dance=300,visual=100,
+                      vocalLimit=1000,danceLimit=450,stamina=25,maxStamina=30,producePoint=30}
+            local handlers=require("produce.handlers")
+            assert(handlers.handle_event({choices={
+                {index=1,vocal=100,statGain=100},
+                {index=2,dance=65,statGain=65},
+                {index=3,visual=160,statGain=160,producePointCost=40},
+                {index=4,visual=200,statGain=200,disabled=true}
+            }},ps,{}))
+            assert(chosen==2)
+            assert(trace.candidates[1].choiceIndex==2 and trace.candidates[1].gain.dance==65)
+            assert(trace.candidates[1].projected.vocal==1000 and trace.candidates[1].secondaryGap==0)
+            local target={stepType="AuditionFinal",vocal=600,dance=500,visual=900,parameterBaseLine=350}
+            pilot.read.produce_schedule=function()
+                return {nextExamTarget=target,days={{stepNumber=5,stepTypes={"AuditionFinal"}}}}
+            end
+            local choices={{index=1,dance=50,statGain=50},{index=2,visual=160,statGain=160}}
+            assert(handlers.handle_event({choices=choices},ps,{}))
+            assert(chosen==1 and trace.primary=="Visual" and trace.secondaryGap==50)
+            ps.dance=350
+            assert(handlers.handle_event({choices=choices},ps,{}))
+            assert(chosen==2 and trace.secondaryGap==0)
+            ps.dance=300
+            local planner=require("produce.planner")
+            local dp=planner.plan_dp(ps,{pendingStepNumber=4,selectableStepTypes={"EventSchool"}},
+                {days={{stepNumber=4,eventRewards={EventSchool={choices={
+                    {dance=30,visual=-5,staminaCost=2,producePointCost=20},
+                    {visual=200,staminaCost=26}}}}}}},{})
+            assert(dp.projectedStats.dance==330 and dp.projectedStats.visual==95)
+            assert(dp.plan[1].producePoint==10 and dp.plan[1].endStamina==23)
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn evaluation_respects_score_breakpoints_rival_ranges_and_caps() {
+        let lua = Lua::new();
+        configure_package_path(&lua, &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts")).unwrap();
+        lua.load(r#"
+            local eval = require("produce.evaluation")
+            local final={stepType="AuditionFinal",vocal=1000,dance=1000,visual=1000,baseScore=300000,
+                rivals={{min=290000,max=309999}},scoreCurve={
+                    {parameter=0,vocal=0,dance=0,visual=0},
+                    {parameter=1000,vocal=1000,dance=1000,visual=1000}}}
+            local ctx={next=final,final=final,limits={Vocal=1000,Dance=1000,Visual=1000}}
+            local value=eval.build({produceId="produce-006"},{},ctx)
+            local points,score,rank,mid=value(1000,1000,1000,10)
+            assert(score==300000 and mid==nil and math.abs(rank-1.5)<0.001)
+            assert(math.abs(points-(6300+4500+1300))<0.1)
+            assert(value(1000,1000,1000,5)<points)
+            final.baseScore=2500000
+            value=eval.build({produceId="produce-006"},{},ctx)
+            assert(value(1000,1000,1000,10)==6300+8700+1700)
+            local nia=eval.build({produceId="produce-005"},{},ctx)
+            assert(nia(1000,1000,1000,nil,140000)==6900+9400)
+            local planner=require("produce.planner")
+            final.baseScore=300000
+            final.scoreCurve[2].vocal=2000
+            local dp=planner.plan_dp({produceId="produce-006",stamina=20,maxStamina=30,
+                vocal=900,dance=900,visual=1000,pendingStepNumber=1},
+                {selectableStepTypes={"LessonDanceNormal","LessonVocalNormal"}},
+                {nextExamTarget=final,finalExamTarget=final,days={{stepNumber=1,lessonRewards={
+                    LessonVocalNormal={vocal=100},LessonDanceNormal={dance=100}}}}},{})
+            assert(dp.stepType=="LessonVocalNormal" and dp.projectedExam.finalScore==292500)
+        "#).exec().unwrap();
+    }
+
     #[tokio::test]
     async fn lua_stamina_dp_planner_and_smart_drink_max_work_end_to_end() {
         let tmp = std::env::temp_dir().join(format!("pilot_lua_dp_drink_{}", std::process::id()));
@@ -2298,7 +2517,7 @@ return M
             .parent()
             .unwrap()
             .join("scripts");
-        let runner = LuaRunner::new(eng, scripts_dir);
+        let runner = LuaRunner::new(eng.clone(), scripts_dir);
         let out = runner
             .eval_snippet(
                 r#"
@@ -2555,11 +2774,13 @@ return M
                     }
                 }
                 local dpTgt = planner.plan_dp(psTgt, optsTgt, schedTgt, cfg)
+                local step, _, trace = planner.choose_step(psTgt, optsTgt, schedTgt, cfg)
+                pilot.act.produce_step_choose({step=step, planning=trace})
 
-                -- Case 12: Multi-day stat cap & target pivot (Vocal near 3000 cap -> pivot to Dance to clear 1360 target).
+                -- Case 12: Fully capped primary must pivot to the higher-yield secondary.
                 local psCap = {
                     stamina = 28, maxStamina = 30, producePoint = 80,
-                    vocal = 2940, dance = 1200, visual = 1100,
+                    vocal = 3000, dance = 1200, visual = 1100,
                     vocalGrowthRatePermil = 272, danceGrowthRatePermil = 344, visualGrowthRatePermil = 170,
                     vocalLimit = 3000, danceLimit = 3000, visualLimit = 3000,
                     pendingStepNumber = 14
@@ -2648,7 +2869,7 @@ return M
         );
         assert_eq!(
             out.result["dpCap_step"], "LegendLessonDanceNormal",
-            "Near-capped Vocal (2940/3000) must pivot to Dance (1200 vs target 1360): {:?}",
+            "Capped Vocal must pivot to the higher-yield Dance lesson: {:?}",
             out.result
         );
         assert!(
@@ -2656,6 +2877,17 @@ return M
             "Projected Dance should clear 1360 target: {:?}",
             out.result
         );
+        let log = tmp.join("runs").join(eng.tracer().current_run_id()).join("steps.jsonl");
+        let rows = fs::read_to_string(log).unwrap();
+        let decision = rows.lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|row| row["method"] == "produce_step_choose")
+            .unwrap();
+        let plan = &decision["params"]["planning"];
+        assert_eq!(plan["primary"], "Vocal");
+        assert_eq!(plan["candidates"][0]["stepType"], decision["params"]["step"]);
+        assert_eq!(plan["candidates"][0]["secondaryGap"], 0);
+        assert!(plan["candidates"][0]["q"].is_number());
         let calls = mock.recorded_calls().await;
         let discard_call = calls
             .iter()
