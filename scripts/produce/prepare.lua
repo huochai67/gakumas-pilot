@@ -82,15 +82,11 @@ local function scenario_matches_prepare(cfg, prep)
     end
     local want_pid = trim_lower(cfg.produceId)
     local want_gid = trim_lower(cfg.produceGroupId)
-    local want_scen = trim_lower(cfg.setupScenario)
     if want_pid ~= "" then
         return trim_lower(prep.selectedProduceId) == want_pid
     end
     if want_gid ~= "" then
         return trim_lower(prep.selectedProduceGroupId) == want_gid
-    end
-    if want_scen ~= "" and want_scen ~= "auto" then
-        return trim_lower(prep.selectedScenarioKey) == want_scen
     end
     return true
 end
@@ -156,7 +152,7 @@ local function select_idol(cfg, want_card, want_char, confirm)
 end
 
 --- Navigate to ProduceTop, select configured scenario/difficulty, then select configured character/P-Idol card.
---- @param cfg table resolved produce config (produceGroupId, produceId, scenario, targetCharacterId, targetIdolCardId)
+--- @param cfg table resolved produce config (produceGroupId, produceId, targetCharacterId, targetIdolCardId)
 --- @param opts table|nil { confirmIdol = true }
 function M.select_scenario_and_idol(cfg, opts)
     opts = opts or {}
@@ -219,17 +215,13 @@ function M.select_scenario_and_idol(cfg, opts)
             pilot.sleep(450)
         end
 
-        local setup_scen = tostring(cfg.setupScenario or "auto")
         pilot.log(string.format(
-            "[prepare] selecting scenario (group=%s, produceId=%s, setupScenario=%s)",
-            tostring(cfg.produceGroupId or ""),
-            tostring(cfg.produceId or ""),
-            setup_scen
+            "[prepare] selecting scenario (group=%s, produceId=%s)",
+            tostring(cfg.produceGroupId or ""), tostring(cfg.produceId or "")
         ))
         local scen_res = pilot.act.produce_select_scenario({
             produceId = tostring(cfg.produceId or ""),
             produceGroupId = tostring(cfg.produceGroupId or ""),
-            scenario = setup_scen,
         })
         local scen_msg = tostring(scen_res and scen_res.message or "")
         pilot.log("[prepare] produce_select_scenario -> " .. scen_msg)
@@ -262,13 +254,11 @@ function M.select_scenario_and_idol(cfg, opts)
         end
         if not scenario_matches_prepare(cfg, prep_idol) then
             local err_detail = string.format(
-                "expected(produceId=%s, group=%s, scenario=%s) != actual(produceId=%s, group=%s, scenario=%s)",
+                "expected(produceId=%s, group=%s) != actual(produceId=%s, group=%s)",
                 tostring(cfg.produceId or ""),
                 tostring(cfg.produceGroupId or ""),
-                tostring(cfg.setupScenario or "auto"),
                 tostring(prep_idol and prep_idol.selectedProduceId or ""),
-                tostring(prep_idol and prep_idol.selectedProduceGroupId or ""),
-                tostring(prep_idol and prep_idol.selectedScenarioKey or "")
+                tostring(prep_idol and prep_idol.selectedProduceGroupId or "")
             )
             pilot.warn("[prepare] scenario mismatch on ProduceIdolSelect: " .. err_detail)
             return {
@@ -324,7 +314,7 @@ function M.select_scenario_and_idol(cfg, opts)
             ok = ok_next,
             stage = next_stage,
             error = (not ok_next) and "confirm_idol_timeout" or nil,
-            scenarioResult = cfg.produceId ~= "" and cfg.produceId or tostring(cfg.setupScenario or "auto"),
+            scenarioResult = after_prep.selectedProduceId or cfg.produceId,
             idolResult = idol_msg,
             message = ok_next
                 and ("已完成剧本与角色选择：" .. idol_msg)

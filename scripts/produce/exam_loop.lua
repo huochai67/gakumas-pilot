@@ -1,4 +1,4 @@
--- 0-LLM Live Exam & Lesson Loop powered by `gakumas-engine` (`open-gnrpa` direct memory full-info by default).
+-- Live exams and lessons use Open-GNRPA with the live deck and random state.
 -- Can be run standalone via `gkpilot run produce/exam_loop.lua` or invoked from `run_produce.lua`.
 
 local config = require("produce.config")
@@ -53,7 +53,7 @@ function M.build_solve_opts(ex, cfg, args)
     end
 
     local opts = {
-        mode = cfg.solverMode or "open-gnrpa",
+        mode = "open-gnrpa",
         budgetMs = tonumber(cfg.solverBudgetMs) or 350,
         useDrinks = use_drinks,
     }
@@ -68,7 +68,7 @@ function M.run(ctx)
     local cfg = config.resolve(args, nil)
 
     pilot.solver.exam_session_reset()
-    pilot.log(string.format("[exam] starting 0-LLM exam loop (mode=%s, budget=%dms)", cfg.solverMode, cfg.solverBudgetMs))
+    pilot.log(string.format("[exam] starting Open-GNRPA (budget=%dms)", cfg.solverBudgetMs))
 
     local actionsTaken = 0
     local idleTicks = 0

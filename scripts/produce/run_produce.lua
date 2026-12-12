@@ -1,7 +1,7 @@
 -- End-to-End 0-LLM Produce Automation Loop (Hajime / N.I.A / H.I.F).
 -- Usage:
 --   gkpilot run produce/run_produce.lua
---   gkpilot run produce/run_produce.lua --args '{"scenario":"nia","solverBudgetMs":400}'
+--   gkpilot run produce/run_produce.lua --args '{"solverBudgetMs":400}'
 
 local config = require("produce.config")
 local prepare = require("produce.prepare")
@@ -59,10 +59,7 @@ function M.run(ctx)
     local ps0 = pilot.read.produce_state()
     local cfg = config.resolve(args, ps0)
 
-    pilot.log(string.format(
-        "[produce] starting 0-LLM produce loop (scenario=%s, solver=%s, maxTicks=%d)",
-        cfg.scenario, cfg.solverMode, cfg.maxProduceTicks
-    ))
+    pilot.log(string.format("[produce] starting Open-GNRPA produce loop (maxTicks=%d)", cfg.maxProduceTicks))
 
     local examsPlayed = 0
     local stepsChosen = 0
@@ -668,7 +665,6 @@ local function build_setup_card(cfg, cat)
 
     local sel_group_id = tostring(cfg.produceGroupId or "")
     local sel_prod_id = tostring(cfg.produceId or "")
-    local sel_scen = tostring(cfg.scenario or "auto")
     local sel_char_id = tostring(cfg.targetCharacterId or "")
     local sel_card_id = tostring(cfg.targetIdolCardId or "")
 
@@ -690,14 +686,6 @@ local function build_setup_card(cfg, cat)
     if not active_group then
         for _, g in ipairs(groups) do
             if sel_group_id ~= "" and tostring(g.id) == sel_group_id then
-                active_group = g
-                break
-            end
-        end
-    end
-    if not active_group and sel_scen ~= "auto" and sel_scen ~= "" then
-        for _, g in ipairs(groups) do
-            if tostring(g.scenarioKey or "") == sel_scen then
                 active_group = g
                 break
             end
@@ -737,8 +725,8 @@ local function build_setup_card(cfg, cat)
             lbl = lbl .. " · 最高难度"
         end
         table.insert(badges, { text = lbl, tone = "indigo" })
-    elseif sel_scen ~= "auto" then
-        table.insert(badges, { text = "剧本 " .. sel_scen, tone = "indigo" })
+    elseif sel_prod_id ~= "" or sel_group_id ~= "" then
+        table.insert(badges, { text = sel_prod_id ~= "" and sel_prod_id or sel_group_id, tone = "indigo" })
     else
         table.insert(badges, { text = "剧本 自动", tone = "neutral" })
     end
@@ -817,7 +805,6 @@ local function build_setup_card(cfg, cat)
                 action = "set_produce_id",
                 payload = {
                     produceGroupId = tostring(active_group.id),
-                    scenarioKey = tostring(active_group.scenarioKey or "auto"),
                 },
                 options = prod_opts,
             })
@@ -1258,8 +1245,6 @@ M.ui = {
         local dm = type(live.produce_drink_max) == "table" and live.produce_drink_max or nil
         local sess = type(ctx.examSession) == "table" and ctx.examSession or {}
         local all_scripts = type(ctx.scripts) == "table" and ctx.scripts or {}
-        local solver_mode = tostring(cfg.solverMode or "open-gnrpa")
-        local scenario = tostring(cfg.scenario or "auto")
         local budget_ms = tonumber(cfg.solverBudgetMs) or 350
 
         -- Active recommendation index from latest solver session decision
@@ -1580,7 +1565,7 @@ M.ui = {
             })
         end
 
-        local last_src = (type(sess.lastSource) == "string" and sess.lastSource ~= "") and sess.lastSource or solver_mode
+        local last_src = (type(sess.lastSource) == "string" and sess.lastSource ~= "") and sess.lastSource or "Open-GNRPA"
         -- Solver telemetry banner
         table.insert(right_children, {
             type = "banner",
@@ -1598,43 +1583,17 @@ M.ui = {
             {
                 type = "card",
                 title = "求解器控制台",
-                subtitle = "所有参数修改自动保存至 config/produce.run.json",
+                subtitle = "Open-GNRPA · 时间预算自动保存至 config/produce.run.json",
                 children = {
                     {
-                        type = "row",
-                        children = {
-                            {
-                                type = "select",
-                                value = solver_mode,
-                                action = "set_solver_mode",
-                                options = {
-                                    { value = "open-gnrpa", label = "Open-GNRPA" },
-                                    { value = "seedlock-fast", label = "Seedlock-Fast" },
-                                    { value = "ismcts", label = "ISMCTS" },
-                                },
-                            },
-                            {
-                                type = "select",
-                                value = scenario,
-                                action = "set_scenario",
-                                options = {
-                                    { value = "auto", label = "自动识别" },
-                                    { value = "hajime", label = "初 (Hajime)" },
-                                    { value = "nia", label = "N.I.A" },
-                                    { value = "hif", label = "H.I.F" },
-                                },
-                            },
-                            {
-                                type = "slider",
-                                label = "预算",
-                                value = budget_ms,
-                                min = 50,
-                                max = 30000,
-                                step = 50,
-                                unit = "ms",
-                                action = "set_budget",
-                            },
-                        },
+                        type = "slider",
+                        label = "求解预算",
+                        value = budget_ms,
+                        min = 50,
+                        max = 30000,
+                        step = 50,
+                        unit = "ms",
+                        action = "set_budget",
                     },
                     { type = "divider" },
                     {
@@ -1724,37 +1683,10 @@ M.ui = {
     on_action = function(_ctx, action, payload)
         local cfg = pilot.config.from_schema(M.configNamespace, M.configSchema)
 
-        if action == "set_solver_mode" then
-            cfg.solverMode = tostring(payload.value or "open-gnrpa")
-            pilot.config.save(M.configNamespace, cfg)
-            return { message = "求解器已切换为 " .. cfg.solverMode, tone = "success" }
-        end
-
-        if action == "set_scenario" then
-            cfg.scenario = tostring(payload.value or "auto")
-            cfg.produceGroupId = ""
-            cfg.produceId = ""
-            pilot.config.save(M.configNamespace, cfg)
-            return { message = "培育剧本已设为 " .. cfg.scenario, tone = "success" }
-        end
-
         if action == "set_produce_group" then
             local gid = tostring(payload.value or "")
             cfg.produceGroupId = gid
             cfg.produceId = ""
-            if gid == "" then
-                cfg.scenario = "auto"
-            else
-                local ok_c, cat = pcall(pilot.read.produce_catalog)
-                if ok_c and type(cat) == "table" and type(cat.groups) == "table" then
-                    for _, g in ipairs(cat.groups) do
-                        if tostring(g.id) == gid and type(g.scenarioKey) == "string" and g.scenarioKey ~= "" then
-                            cfg.scenario = g.scenarioKey
-                            break
-                        end
-                    end
-                end
-            end
             pilot.config.save(M.configNamespace, cfg)
             return { message = gid ~= "" and ("已选择剧本组 " .. gid) or "已切换为自动剧本", tone = "success" }
         end
@@ -1764,9 +1696,6 @@ M.ui = {
             cfg.produceId = pid
             if type(payload.produceGroupId) == "string" and payload.produceGroupId ~= "" then
                 cfg.produceGroupId = payload.produceGroupId
-            end
-            if type(payload.scenarioKey) == "string" and payload.scenarioKey ~= "" then
-                cfg.scenario = payload.scenarioKey
             end
             pilot.config.save(M.configNamespace, cfg)
             return { message = pid ~= "" and ("已选定难度/剧本 " .. pid) or "已设为自动最高难度", tone = "success" }
@@ -1843,14 +1772,7 @@ M.ui = {
         end
 
         if action == "run_exam" then
-            local run_args = {
-                solverMode = cfg.solverMode or "open-gnrpa",
-                solverBudgetMs = tonumber(cfg.solverBudgetMs) or 350,
-            }
-            if cfg.scenario and cfg.scenario ~= "auto" then
-                run_args.scenario = cfg.scenario
-            end
-            local res = exam_loop.run({ args = run_args })
+            local res = exam_loop.run()
             return {
                 message = "当前考试执行完成",
                 tone = "success",
@@ -1859,14 +1781,7 @@ M.ui = {
         end
 
         if action == "run_produce" then
-            local run_args = {
-                solverMode = cfg.solverMode or "open-gnrpa",
-                solverBudgetMs = tonumber(cfg.solverBudgetMs) or 350,
-            }
-            if cfg.scenario and cfg.scenario ~= "auto" then
-                run_args.scenario = cfg.scenario
-            end
-            local res = M.run({ args = run_args })
+            local res = M.run()
             local ok = res and res.ok ~= false
             return {
                 message = (not ok)

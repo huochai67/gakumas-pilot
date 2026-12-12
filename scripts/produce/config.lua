@@ -9,25 +9,11 @@ M.namespace = "produce.run"
 
 M.schema = {
     {
-        key = "scenario",
-        label = "目标培育剧本",
-        type = "select",
-        section = "开局配置",
-        description = "选择 auto 将自动根据当前进行中的培育识别初 / N.I.A / H.I.F 预设参数；若已选择具体剧本 ID 将自动同步。",
-        default = "auto",
-        options = {
-            { value = "auto", label = "自动识别" },
-            { value = "hajime", label = "初 (Hajime)" },
-            { value = "nia", label = "N.I.A" },
-            { value = "hif", label = "H.I.F" },
-        },
-    },
-    {
         key = "produceGroupId",
         label = "目标剧本组 ID",
         type = "string",
         section = "开局配置",
-        description = "连接游戏后建议在「培育 & 考试」页面直接点选剧本组与难度；留空时按目标培育剧本自动匹配。",
+        description = "在「培育 & 考试」的开局配置中选择剧本组与难度；两者留空时跟随游戏当前剧本。",
         placeholder = "留空则自动匹配…",
         default = "",
     },
@@ -73,19 +59,6 @@ M.schema = {
         description = "连接游戏后建议在「培育 & 考试」页面直接点选已有 P 偶像卡；留空时自动选择该角色最强卡。",
         placeholder = "留空则按角色自动选择最强卡…",
         default = "",
-    },
-    {
-        key = "solverMode",
-        label = "考试求解器后端",
-        type = "select",
-        section = "考试求解器",
-        description = "open-gnrpa 直接读取全知牌库与随机态，开局一次性求解并 0ms 回放；seedlock-fast 为盲扫种子锁。",
-        default = "open-gnrpa",
-        options = {
-            { value = "open-gnrpa", label = "Open-GNRPA (推荐)" },
-            { value = "seedlock-fast", label = "Seedlock Fast" },
-            { value = "ismcts", label = "ISMCTS" },
-        },
     },
     {
         key = "solverBudgetMs",
@@ -309,11 +282,6 @@ M.defaults = {
     targetCharacterId = "",
     targetIdolCardId = "",
 
-    -- Exam solver backend:
-    --   "open-gnrpa" (default, direct live-memory full-info board via exact randomState + deck, zero seed scan)
-    --   "seedlock-fast" (Zero-NN blind seed-locking on Auditions + auto open-gnrpa on Lessons)
-    --   "ismcts"
-    solverMode = "open-gnrpa",
     solverBudgetMs = 350,
     lessonUseDrinks = false,
     midtermTargetScore = 0,
@@ -367,18 +335,6 @@ M.defaults = {
     },
 }
 
-M.scenarios = {
-    hajime = {
-        shopMinPP = 140,
-    },
-    nia = {
-        shopMinPP = 160,
-    },
-    hif = {
-        shopMinPP = 180,
-    },
-}
-
 function M.resolve(args, produceState)
     local cfg = {}
     for k, v in pairs(M.defaults) do cfg[k] = v end
@@ -391,33 +347,20 @@ function M.resolve(args, produceState)
         end
     end
 
-    local scen = "hajime"
-    local raw_scen = (args and args.setupScenario) or (args and args.scenario) or (saved and saved.scenario)
-    local setup_scen = "auto"
-    if raw_scen ~= nil and tostring(raw_scen) ~= "" then
-        setup_scen = string.lower(tostring(raw_scen))
-    end
-    local explicit_scen = (args and args.scenario) or (saved and saved.scenario)
-    if explicit_scen and explicit_scen ~= "" and explicit_scen ~= "auto" then
-        scen = string.lower(tostring(explicit_scen))
-    elseif produceState and produceState.produceName then
-        local nm = string.lower(produceState.produceName)
-        if nm:find("n.i.a") or nm:find("nia") then
-            scen = "nia"
-        elseif nm:find("h.i.f") or nm:find("hif") then
-            scen = "hif"
-        end
-    end
-
-    local preset = M.scenarios[scen]
-    if preset then
-        for k, v in pairs(preset) do cfg[k] = v end
+    -- Opening selections never override the strategy of a running produce.
+    local name = string.lower(produceState and produceState.produceName or "")
+    if name:find("n%.i%.a") or name:find("nia") then
+        cfg.shopMinPP = 160
+    elseif name:find("h%.i%.f") or name:find("hif") then
+        cfg.shopMinPP = 180
+    else
+        cfg.shopMinPP = 140
     end
 
     -- Overlay persisted user overrides from config/produce.run.json (if present)
     if saved then
         for k, v in pairs(saved) do
-            if k ~= "scenario" and cfg[k] ~= nil then cfg[k] = v end
+            if cfg[k] ~= nil then cfg[k] = v end
         end
     end
 
@@ -426,8 +369,6 @@ function M.resolve(args, produceState)
             if cfg[k] ~= nil then cfg[k] = v end
         end
     end
-    cfg.scenario = scen
-    cfg.setupScenario = setup_scen
     return cfg
 end
 

@@ -1741,7 +1741,11 @@ mod tests {
                 r#"
                 local config = require("produce.config")
                 local planner = require("produce.planner")
-                local cfg = config.resolve({ scenario = "hajime" }, nil)
+                local legacy = {solverMode="ismcts", scenario="hif", solverBudgetMs=1200}
+                local cfg = config.resolve(legacy, {produceName="N.I.A"})
+                assert(cfg.setupScenario == nil and cfg.solverMode == nil)
+                local solve = require("produce.exam_loop").build_solve_opts({}, legacy)
+                assert(solve.mode=="open-gnrpa" and solve.budgetMs==1200)
                 local ps = {
                     stamina = 22, maxStamina = 30, producePoint = 80,
                     vocal = 300, dance = 200, visual = 250,
@@ -2000,6 +2004,10 @@ return M
             .contains("绝好调"));
 
         let prod_m = manifests.iter().find(|m| m.id == "produce.run").unwrap();
+        assert!(!prod_m
+            .config_schema
+            .iter()
+            .any(|f| matches!(f.key.as_str(), "scenario" | "solverMode")));
         let prod_ui = prod_m.ui.as_ref().expect("produce.run must expose Lua SDUI");
         assert_eq!(prod_ui.title, "培育 & 考试");
         assert_eq!(prod_ui.placement.as_deref(), Some("sidebar"));
@@ -2016,6 +2024,9 @@ return M
             .await
             .unwrap();
         assert_eq!(prod_tree["type"], "column");
+        let controls = prod_tree.to_string();
+        assert!(!controls.contains("set_solver_mode") && !controls.contains("set_scenario"));
+        assert!(controls.contains("set_budget"));
         let top_children = prod_tree["children"]
             .as_array()
             .expect("top-level children must be array");
@@ -2079,7 +2090,7 @@ return M
             .invoke_script_ui_action(
                 "produce/run_produce.lua",
                 "set_produce_id",
-                json!({ "value": "produce-006", "produceGroupId": "produce_group-002", "scenarioKey": "nia" }),
+                json!({ "value": "produce-006", "produceGroupId": "produce_group-001" }),
                 false,
                 json!({}),
                 false,
@@ -2107,9 +2118,9 @@ return M
             .unwrap()
             .unwrap();
         assert_eq!(prod_cfg["solverBudgetMs"], 1200);
-        assert_eq!(prod_cfg["produceGroupId"], "produce_group-002");
+        assert_eq!(prod_cfg["produceGroupId"], "produce_group-001");
         assert_eq!(prod_cfg["produceId"], "produce-006");
-        assert_eq!(prod_cfg["scenario"], "nia");
+        assert!(prod_cfg.get("scenario").is_none() && prod_cfg.get("solverMode").is_none());
         assert_eq!(prod_cfg["targetCharacterId"], "hski");
         assert_eq!(prod_cfg["targetIdolCardId"], "p_card-hski-3-001");
 
@@ -2524,7 +2535,7 @@ return M
                 local config = require("produce.config")
                 local planner = require("produce.planner")
                 local handlers = require("produce.handlers")
-                local cfg = config.resolve({ scenario = "hajime" }, nil)
+                local cfg = config.resolve()
 
                 -- Case 1: Zero-refresh priority with 50% pre-exam auto-recovery!
                 -- HP=15/30, Day 1 SP (cost 8 -> 7), Day 2 Normal (cost 6 -> 1), Day 3 Exam (+15 auto -> 16).
