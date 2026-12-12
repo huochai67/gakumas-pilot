@@ -811,11 +811,38 @@ namespace GakumasPilotBridge
                     || name == "Parser" || name == "Descriptor" || name == "Pointer"
                     || name == "ObjectClass" || name == "WasCollected" || name == "Class")
                     continue;
+                if (name == "ProduceCardRatios")
+                {
+                    // Each entry is a weighted card form, not a reference to a card.
+                    // Preserve every ticket in source order: permutations consume RNG per ticket.
+                    d[name] = ProjectCardRatios(p.GetValue(obj));
+                    continue;
+                }
                 object v;
                 try { v = p.GetValue(obj); } catch { continue; }
                 d[name] = ProjectVal(v, depth + 1);
             }
             return d;
+        }
+
+        private static object ProjectCardRatios(object entries)
+        {
+            var type = entries.GetType();
+            var item = type.GetProperty("Item", new[] { typeof(int) });
+            var count = type.GetProperty("Count") ?? type.GetProperty("Length");
+            int n = Convert.ToInt32(count.GetValue(entries));
+            var rows = new List<object>(n);
+            for (int i = 0; i < n; i++)
+            {
+                var entry = item.GetValue(entries, new object[] { i });
+                var id = PresenterUtil.Member(entry, "Id") as string;
+                var ratio = PresenterUtil.Member(entry, "Ratio");
+                var upgrade = PresenterUtil.Member(entry, "UpgradeCount");
+                if (string.IsNullOrEmpty(id) || ratio == null || upgrade == null)
+                    throw new InvalidDataException($"Incomplete ProduceCardRatios[{i}]");
+                rows.Add(new { Id = id, Ratio = Convert.ToInt32(ratio), UpgradeCount = Convert.ToInt32(upgrade) });
+            }
+            return rows;
         }
 
         private static object ProjectVal(object v, int depth)

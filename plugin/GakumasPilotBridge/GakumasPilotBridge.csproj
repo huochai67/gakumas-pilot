@@ -33,6 +33,7 @@
     <Reference Include="ADV.Runtime"><HintPath>$(GakumasRoot)\BepInEx\interop\ADV.Runtime.dll</HintPath><Private>false</Private></Reference>
     <Reference Include="Uguiss.Runtime"><HintPath>$(GakumasRoot)\BepInEx\interop\Uguiss.Runtime.dll</HintPath><Private>false</Private></Reference>
     <Reference Include="Uguiss-Timeline.Runtime"><HintPath>$(GakumasRoot)\BepInEx\interop\Uguiss-Timeline.Runtime.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="UniRx"><HintPath>$(GakumasRoot)\BepInEx\interop\UniRx.dll</HintPath><Private>false</Private></Reference>
     <Reference Include="UniTask"><HintPath>$(GakumasRoot)\BepInEx\interop\UniTask.dll</HintPath><Private>false</Private></Reference>
     <Reference Include="quaunity-ui.Runtime"><HintPath>$(GakumasRoot)\BepInEx\interop\quaunity-ui.Runtime.dll</HintPath><Private>false</Private></Reference>
     <Reference Include="quaunity-userdata-manager.Runtime"><HintPath>$(GakumasRoot)\BepInEx\interop\quaunity-userdata-manager.Runtime.dll</HintPath><Private>false</Private></Reference>

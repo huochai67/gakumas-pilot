@@ -956,7 +956,7 @@ checksum = "4ef6b89e5b37196644d8796de5268852ff179b44e96276cf4290264843743bb7"
 [[package]]
 name = "engine-bench"
 version = "0.5.1"
-source = "git+https://github.com/huochai67/gakumas-engine.git?branch=main#925e1b7846a2232f3e724eba27f1edaa2eee4565"
+source = "git+https://github.com/huochai67/gakumas-engine.git?branch=main#9b9c0871203030ee72efabdbb5fdeabbf029e4f4"
 dependencies = [
  "engine-core",
  "engine-corpus",
@@ -970,7 +970,7 @@ dependencies = [
 [[package]]
 name = "engine-core"
 version = "0.5.1"
-source = "git+https://github.com/huochai67/gakumas-engine.git?branch=main#925e1b7846a2232f3e724eba27f1edaa2eee4565"
+source = "git+https://github.com/huochai67/gakumas-engine.git?branch=main#9b9c0871203030ee72efabdbb5fdeabbf029e4f4"
 dependencies = [
  "serde",
  "serde_json",
@@ -982,7 +982,7 @@ dependencies = [
 [[package]]
 name = "engine-corpus"
 version = "0.5.1"
-source = "git+https://github.com/huochai67/gakumas-engine.git?branch=main#925e1b7846a2232f3e724eba27f1edaa2eee4565"
+source = "git+https://github.com/huochai67/gakumas-engine.git?branch=main#9b9c0871203030ee72efabdbb5fdeabbf029e4f4"
 dependencies = [
  "cap-std",
  "crossbeam-channel",

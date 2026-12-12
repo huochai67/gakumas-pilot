@@ -122,7 +122,12 @@ namespace GakumasPilotBridge
                 // Phase 2 (v1.1): Produce & Exam Actions
                 case "produce_enter": return Msg(ProduceBridge.ProduceEnter());
                 case "produce_select_scenario": return Msg(ProduceBridge.ProduceSelectScenario(Str(p, "produceId"), Str(p, "produceGroupId"), Str(p, "scenario")));
-                case "produce_select_idol": return Msg(ProduceBridge.ProduceSelectIdol(Str(p, "idolCardId"), Str(p, "characterId"), Bool(p, "confirm", true)));
+                case "produce_select_idol":
+                {
+                    var message = ProduceBridge.ProduceSelectIdol(Str(p, "idolCardId"), Str(p, "characterId"),
+                        Bool(p, "confirm", true), Bool(p, "confirmOnly", false), out var idolCardId);
+                    return new { message, idolCardId };
+                }
                 case "produce_step_choose": return Msg(ProduceBridge.ProduceStepChoose(Str(p, "step"), Int(p, "index", 0)));
                 case "produce_event_choose": return Msg(ProduceBridge.ProduceEventChoose(Int(p, "index", 1)));
                 case "produce_reward_action": return Msg(ProduceBridge.ProduceRewardAction(Str(p, "action", "select"), Int(p, "index", 0)));

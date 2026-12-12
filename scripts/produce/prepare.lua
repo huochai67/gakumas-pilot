@@ -95,6 +95,66 @@ local function scenario_matches_prepare(cfg, prep)
     return true
 end
 
+local function select_idol(cfg, want_card, want_char, confirm)
+    -- Resolve auto-best only once. Confirmation is pinned to that exact instance's card ID.
+    local selected, msg
+    for attempt = 1, 5 do
+        selected = pilot.act.produce_select_idol({
+            idolCardId = want_card, characterId = want_char, confirm = false,
+        })
+        msg = tostring(selected and selected.message or "")
+        pilot.log("[prepare] select -> " .. msg)
+        if not msg:find("^IDOL_SELECT_NOT_READY:") then break end
+        if attempt < 5 then pilot.sleep(250) end
+    end
+    if not msg:find("^idol selection requested:") and not msg:find("^idol selected:") then
+        return false, msg
+    end
+    local expected = trim_lower(selected.idolCardId)
+    if expected == "" or (trim_lower(want_card) ~= "" and trim_lower(want_card) ~= expected) then
+        return false, "IDOL_TARGET_UNRESOLVED: " .. msg
+    end
+
+    -- Never send a second selection to work around a delayed reactive update.
+    -- The bridge rechecks the ID on the UI thread immediately before clicking.
+    pilot.sleep(200)
+    local success = false
+    local finished, prep = wait_for_prepare(function(p, st)
+        if st.loading or not p.idolSelectOpen then return false end
+        if not scenario_matches_prepare(cfg, p) then
+            msg = "IDOL_SCENARIO_CHANGED: " .. tostring(p.selectedProduceId)
+            return true
+        end
+        if trim_lower(p.selectedIdolCardId) ~= expected then
+            msg = string.format("IDOL_SELECT_NOT_APPLIED: current='%s', expected='%s'",
+                tostring(p.selectedIdolCardId or ""), expected)
+            return false
+        end
+        if p.selectedIdolDisabled then
+            msg = "IDOL_DISABLED: " .. tostring(p.selectedIdolDisableReason or expected)
+            return true
+        end
+        if not confirm then
+            success = true
+            return true
+        end
+        local res = pilot.act.produce_select_idol({
+            idolCardId = expected, confirm = true, confirmOnly = true,
+        })
+        msg = tostring(res and res.message or "")
+        pilot.log("[prepare] confirm -> " .. msg)
+        if msg:find("^IDOL_CONFIRM_NOT_READY:") or msg:find("^IDOL_ENTER_DISABLED:") then
+            return false
+        end
+        success = msg:find("^idol selected & confirmed:") ~= nil
+        return true
+    end, 5000)
+    if not finished then
+        return false, "IDOL_READY_TIMEOUT: " .. msg
+    end
+    return success, msg, prep
+end
+
 --- Navigate to ProduceTop, select configured scenario/difficulty, then select configured character/P-Idol card.
 --- @param cfg table resolved produce config (produceGroupId, produceId, scenario, targetCharacterId, targetIdolCardId)
 --- @param opts table|nil { confirmIdol = true }
@@ -230,14 +290,8 @@ function M.select_scenario_and_idol(cfg, opts)
         want_card ~= "" and want_card or "(auto-best)",
         tostring(confirm_idol)
     ))
-    local idol_res = pilot.act.produce_select_idol({
-        idolCardId = want_card,
-        characterId = want_char,
-        confirm = confirm_idol,
-    })
-    local idol_msg = tostring(idol_res and idol_res.message or "")
-    pilot.log("[prepare] produce_select_idol -> " .. idol_msg)
-    if not idol_msg:find("^idol selected") then
+    local selected, idol_msg, after_prep = select_idol(cfg, want_card, want_char, confirm_idol)
+    if not selected then
         return {
             ok = false,
             stage = "select_idol",
@@ -278,7 +332,6 @@ function M.select_scenario_and_idol(cfg, opts)
         }
     end
 
-    local after_prep = pilot.read.produce_prepare_state() or {}
     return {
         ok = true,
         stage = "idol_select",

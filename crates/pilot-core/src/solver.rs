@@ -849,6 +849,15 @@ fn live_card_to_open_card(c: &Value) -> OpenCard {
         dynamic_grow_effect_ids,
         dynamic_grow_effects,
         support_upgrade_ids,
+        growth_progress: c.get("growthProgress").and_then(|p| {
+            let id = p.get("id")?.as_str().filter(|s| !s.is_empty())?;
+            let count = |key: &str| p.get(key)?.as_u64()?.try_into().ok();
+            Some(engine_core::OpenGrowthProgress {
+                id: id.to_owned(),
+                phase_count: count("phaseCount"),
+                spend_count: count("spendCount"),
+            })
+        }),
         lesson_value_add,
         lesson_hit_add,
         fixed_deck_order,
@@ -876,6 +885,8 @@ pub fn live_exam_to_open_snapshot(exam: &Value, use_drinks: bool) -> OpenBoardSn
             .unwrap_or_default()
     };
 
+    let step_type = str_field("stepType");
+    let missing_target = if step_type.contains("Lesson") { "unknown" } else { "vocal" };
     let turn_targets: Vec<String> = exam
         .get("turnTargets")
         .and_then(Value::as_array)
@@ -884,7 +895,8 @@ pub fn live_exam_to_open_snapshot(exam: &Value, use_drinks: bool) -> OpenBoardSn
                 .map(|t| {
                     t.get("type")
                         .and_then(Value::as_str)
-                        .unwrap_or("vocal")
+                        .or_else(|| t.as_str())
+                        .unwrap_or(missing_target)
                         .to_string()
                 })
                 .collect()
@@ -1024,7 +1036,7 @@ pub fn live_exam_to_open_snapshot(exam: &Value, use_drinks: bool) -> OpenBoardSn
         setting_id: str_field("settingId"),
         produce_id: str_field("produceId"),
         idol_card_id: str_field("idolCardId"),
-        step_type: str_field("stepType"),
+        step_type,
         status_type: str_field("statusType"),
         plan_type: str_field("planType"),
         current_turn: i32_field("currentTurn", 1).max(1),
@@ -2016,6 +2028,109 @@ mod tests {
         assert_eq!(sl_res.source, "open-gnrpa:plan-solve");
         assert!(sl_res.seed_locked);
         assert!(sl_res.expected_score.unwrap_or(0.0) > 0.0);
+    }
+
+    #[test]
+    fn final_audition_aojiru_replays_generated_card_and_rng() {
+        let pack = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/master.gkmp");
+        if !pack.exists() {
+            return;
+        }
+        let mgr = MasterManager::new(pack);
+        let meta = mgr.load_cached().unwrap();
+        let master = mgr.master().unwrap();
+        let live = json!({
+            "stepType":"AuditionFinal", "planType":"Plan3", "currentTurn":6, "limitTurn":12,
+            "score":10783, "stamina":32, "maxStamina":32, "randomState":1256106732u32,
+            "turnTargets":["dance","visual","vocal","dance","vocal","visual"],
+            "supportCards":[{"supportCardId":"s_card-3-0007","permil":61,"filterParameterType":"Visual","cardSearchId":"p_card_search-hand"}],
+            "drinks":[{"id":"pdrink_00-3-005","canUse":true}],
+            "hand":[
+                {"id":"p_card-03-act-3_056","upgradeCount":1,"lessonValueAdd":28},
+                {"id":"p_card-03-men-3_062","upgradeCount":1},
+                {"id":"p_card-03-men-1_049","upgradeCount":0}
+            ]
+        });
+        let snap = live_exam_to_open_snapshot(&live, true);
+        let (mut board, _) = snap.build_engine(&master).unwrap();
+        board.step_with_selects(-2, vec![]).unwrap();
+        let generated = board.card_at(board.pools.hand[3]);
+        assert_eq!(generated.upgrade_count(), 1);
+        assert_ne!(board.rng, snap.random_state);
+        // Pool order and size may change across game revisions. This is seq 545
+        // from the final audition on the matching revision.
+        if meta.master_hash.as_deref() == Some("996dd3819c2993cc21aedbb64ea624b972da15036ee2b89e54a13f114ac0ea54") {
+            assert_eq!(generated.id(), "p_card-00-men-3_005");
+            assert_eq!(board.rng, 3417312415);
+        }
+    }
+
+    #[test]
+    fn midterm_replan_keeps_real_card_growth_limits_and_support_draws() {
+        let pack = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/master.gkmp");
+        if !pack.exists() {
+            return;
+        }
+        let master = Arc::new(engine_core::Master::open(&pack).unwrap());
+        let live = json!({
+            "stepType":"AuditionMid1", "planType":"Plan3", "currentTurn":6,
+            "limitTurn":10, "stamina":30, "maxStamina":32, "randomState":1,
+            "turnTargets":[{"type":"dance"}], "playableValueAddCount":1,
+            "supportCards":[{"supportCardId":"s_card-3-0069","permil":37}],
+            "hand":[
+                {"id":"p_card-03-men-0_049","upgradeCount":0},
+                {"id":"p_card-03-ido-3_247","upgradeCount":1,"lessonValueAdd":18,
+                 "growthProgress":{"id":"card_enchant-e_trigger-exam_play_count_interval-2-p_card_search-target-effect_group-visible-exam_full_power-000-3-g_effect-lesson_add-15","phaseCount":3,"spendCount":1}}
+            ],
+            "deck":[
+                {"id":"p_card-00-men-2_012","upgradeCount":1},
+                {"id":"p_card-03-act-3_057","upgradeCount":1,"lessonValueAdd":48,
+                 "growthProgress":{"id":"card_enchant-e_trigger-exam_stance_change_full_power-1-g_effect-lesson_add-30","phaseCount":1,"spendCount":1}},
+                {"id":"p_card-03-men-0_049","upgradeCount":0}
+            ]
+        });
+        let snap = live_exam_to_open_snapshot(&live, false);
+        let (mut board, _) = snap.build_engine(&master).unwrap();
+        board.step(0).unwrap();
+        assert_eq!(board.enchantments[0].remaining_uses(), Some(1));
+        assert_eq!(board.enchantments[1].remaining_uses(), Some(0));
+        board.step(-1).unwrap();
+        assert_eq!(board.card_at(board.pools.hand[0]).upgrade_count(), 2);
+    }
+
+    #[test]
+    fn dance_lesson_recovers_missing_target_and_matches_explicit_rng_through_recycle() {
+        let pack = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/master.gkmp");
+        if !pack.exists() {
+            return;
+        }
+        let mgr = MasterManager::new(pack);
+        mgr.load_cached().unwrap();
+        let master = mgr.master().unwrap();
+        let mut live = json!({
+            "stepType":"LegendLessonDanceNormal", "planType":"Plan3", "currentTurn":1,
+            "limitTurn":7, "stamina":26, "maxStamina":32, "randomState":1,
+            "turnTargets":[{"type":"unknown"},{}],
+            "supportCards":[{"supportCardId":"s_card-1-0002","permil":19,"filterParameterType":"Dance","cardSearchId":"p_card_search-hand"}],
+            "hand":[{"id":"p_card-03-act-0_048","upgradeCount":0}],
+            "deck":[
+                {"id":"p_card-03-men-2_064","upgradeCount":1},
+                {"id":"p_card-03-men-0_049","upgradeCount":0},
+                {"id":"p_card-03-men-1_039","upgradeCount":1}
+            ]
+        });
+        let (mut board, _) = live_exam_to_open_snapshot(&live, false).build_engine(&master).unwrap();
+        live["turnTargets"] = json!([{"type":"dance"},{"type":"dance"}]);
+        let (mut explicit, _) = live_exam_to_open_snapshot(&live, false).build_engine(&master).unwrap();
+        for turn in 2..=3 {
+            board.step(-1).unwrap();
+            explicit.step(-1).unwrap();
+            if turn == 2 {
+                assert_eq!(board.card_at(board.pools.hand[0]).upgrade_count(), 2);
+            }
+            assert_eq!(board.rng, explicit.rng);
+            assert_eq!(board.pools.hand, explicit.pools.hand);
+        }
     }
 
     #[test]

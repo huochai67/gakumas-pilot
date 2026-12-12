@@ -23,6 +23,31 @@ use crate::solver::{
 use crate::state::StateStore;
 use crate::trace::TraceRecorder;
 
+// Bridge navigation actions encode domain failures in a successful RPC.
+// Preserve the response for Lua's bounded retries, but don't log a false success.
+fn prepare_action_trace(method: &str, result: &Value) -> (Option<String>, String) {
+    let (message, success) = match method {
+        "produce_select_idol" | "produce_select_scenario" => {
+            let msg = result["message"].as_str().unwrap_or("");
+            let ok = if method == "produce_select_idol" {
+                msg.starts_with("idol selected:") || msg.starts_with("idol selection requested:")
+                    || msg.starts_with("idol selected & confirmed:")
+            } else {
+                msg.starts_with("scenario selected:")
+            };
+            (msg, ok)
+        }
+        _ => return (None, "ok".into()),
+    };
+    if success {
+        return (None, message.into());
+    }
+    let code = message.split(':').next().filter(|s| {
+        !s.is_empty() && s.bytes().all(|b| b.is_ascii_uppercase() || b == b'_')
+    }).unwrap_or("PREPARE_ACTION_FAILED");
+    (Some(code.into()), message.into())
+}
+
 /// Controls how human-in-the-loop handoffs behave:
 /// - `GuiSuspend`: pause task, emit handoff reason/notification, await `resume_handoff()`.
 /// - `CliFailFast`: immediately return `PilotError::HandoffRequired` with structured error code.
@@ -274,15 +299,16 @@ impl PilotEngine {
                 }
                 let post_state = self.state.current();
                 if source != "ui-render" {
+                    let (error_code, summary) = prepare_action_trace(method, &resp.result);
                     let _ = self.tracer.record_step(
                         source,
                         method,
                         params,
-                        true,
+                        error_code.is_none(),
                         elapsed_ms,
                         &post_state,
-                        None,
-                        "ok".into(),
+                        error_code,
+                        summary,
                     );
                 }
                 Ok(resp.result)
@@ -548,7 +574,7 @@ impl PilotEngine {
             .to_string_lossy()
             .trim_start_matches(r"\\?\")
             .to_string();
-        let _ = self
+        let dump = self
             .call(
                 "master_dump",
                 json!({ "outDir": dump_dir_str }),
@@ -557,6 +583,14 @@ impl PilotEngine {
                 "master_sync",
             )
             .await?;
+        // A failed table leaves the previous dump on disk. Do not bless it with
+        // the new master hash even if the old file still parses.
+        let pool = dump["files"].as_array()
+            .and_then(|files| files.iter().find(|file| file["table"] == "ProduceCardPool"))
+            .ok_or_else(|| PilotError::Master("master_dump omitted ProduceCardPool".into()))?;
+        if let Some(error) = pool.get("error").and_then(Value::as_str) {
+            return Err(PilotError::Master(format!("ProduceCardPool: {error}")));
+        }
         self.master.rebuild_from_dump_dir(
             &abs_dump_dir,
             if live_hash.is_empty() {
@@ -640,6 +674,9 @@ impl PilotEngine {
                             "score": exam_state.get("score").and_then(Value::as_i64).unwrap_or(0),
                             "plannedScore": res.raw.get("plannedScore"),
                             "scoreDiff": score_diff,
+                            "handDrift": res.raw.get("handDrift"),
+                            "supportCardSource": exam_state.get("supportCardSource"),
+                            "supportCardCount": exam_state.get("supportCards").and_then(Value::as_array).map(Vec::len),
                             "stamina": exam_state.get("stamina").and_then(Value::as_i64).unwrap_or(0),
                             "plannedStamina": res.raw.get("plannedStamina"),
                             "conc": exam_state.pointer("/statusValues/lessonBuff").and_then(Value::as_i64).unwrap_or(0),
@@ -783,6 +820,30 @@ impl PilotEngine {
 mod tests {
     use super::*;
     use crate::backend::MockBackend;
+
+    #[tokio::test]
+    async fn idol_business_failure_is_visible_in_steps_and_returned_to_lua() {
+        let tmp = std::env::temp_dir().join(format!("pilot-idol-{}", uuid::Uuid::new_v4()));
+        let mut cfg = PilotConfig::default();
+        cfg.runs_dir = tmp.clone();
+        let mock = Arc::new(MockBackend::new());
+        let engine = PilotEngine::new(cfg, mock.clone(), HandoffMode::CliFailFast).unwrap();
+        let method = "produce_select_idol";
+        for message in ["IDOL_CONFIRM_NOT_READY: transitioning", "idol selected & confirmed: Agitato"] {
+            mock.set_response(method, json!({"message":message})).await;
+            let result = engine.call(method, json!({"confirm":true}), 500, false, "lua").await.unwrap();
+            assert_eq!(result["message"], message);
+        }
+        let path = tmp.join(engine.tracer().current_run_id()).join("steps.jsonl");
+        let steps = std::fs::read_to_string(path).unwrap();
+        std::fs::remove_dir_all(tmp).unwrap();
+        let rows: Vec<Value> = steps.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(rows[0]["ok"], false);
+        assert_eq!(rows[0]["errorCode"], "IDOL_CONFIRM_NOT_READY");
+        assert_eq!(rows[0]["summary"], "IDOL_CONFIRM_NOT_READY: transitioning");
+        assert_eq!(rows[1]["ok"], true);
+        assert!(rows[1]["errorCode"].is_null());
+    }
 
     #[tokio::test]
     async fn solve_exam_state_propagates_invalid_ismcts_target_score_error() {

@@ -16,7 +16,12 @@ pub struct MasterMeta {
     pub master_hash: Option<String>,
     pub gkmp_sha256: Option<String>,
     pub pack_path: Option<String>,
+    #[serde(default)]
+    pub dump_version: u32,
 }
+
+// Version 0 flattened ProduceCardRatios to ID-only references.
+const DUMP_VERSION: u32 = 1;
 
 struct LoadedMaster {
     master: Arc<Master>,
@@ -83,7 +88,7 @@ impl MasterManager {
             return true;
         }
         let meta = self.meta();
-        meta.master_hash.as_deref() != Some(live_master_hash)
+        meta.dump_version != DUMP_VERSION || meta.master_hash.as_deref() != Some(live_master_hash)
     }
 
     /// Cold-load cached `.gkmp` from disk (~50ms).
@@ -127,6 +132,7 @@ impl MasterManager {
             .map_err(PilotError::Master)?;
         let meta = MasterMeta {
             master_hash,
+            dump_version: DUMP_VERSION,
             gkmp_sha256: Some(header.sha256_hex()),
             pack_path: Some(self.pack_path.display().to_string()),
         };

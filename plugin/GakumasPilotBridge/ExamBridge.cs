@@ -87,6 +87,7 @@ namespace GakumasPilotBridge
             var drinks = new List<object>();
             var items = new List<object>();
             var supportCards = new List<object>();
+            string supportCardSource = "none";
             var turnUsedSupportCardIds = new List<string>();
             var statusEffects = new List<object>();
             var turnTargets = new List<object>();
@@ -190,7 +191,7 @@ namespace GakumasPilotBridge
 
                         ReadTurnTargets(param, voBonus, daBonus, viBonus, turnTargets);
                         ReadItems(param, items);
-                        ReadSupportCards(param, supportCards);
+                        supportCardSource = ReadSupportCards(param, supportCards, produceId, idolCardId, stepType);
                         FillStringList(param.TurnUseSupportCardIdList, turnUsedSupportCardIds, 32);
                         ReadStatusEffects(param, statusEffects, statusValues,
                             ref playableValueAddCount, ref fullPowerPoint, ref stanceType, ref stanceStep);
@@ -267,6 +268,7 @@ namespace GakumasPilotBridge
                     drinks,
                     items,
                     supportCards,
+                    supportCardSource,
                     turnUsedSupportCardIds,
                     statusEffects,
                     statusValues,
@@ -745,14 +747,21 @@ namespace GakumasPilotBridge
             try
             {
                 var cl = PresenterUtil.Member(ov, "_cardList");
-                var models = PresenterUtil.Member(cl, "ItemModels") ?? PresenterUtil.Member(cl, "_itemModels");
+                var models = PresenterUtil.Member(cl, "ItemModels") ?? PresenterUtil.Member(cl, "_itemModels")
+                    ?? PresenterUtil.Member(cl, "_items") ?? cl;
                 int n = ProduceBridge.ArrayLength(models);
                 for (int i = 0; i < n && i < 40; i++)
                 {
                     var m = ProduceBridge.ListItem(models, i);
-                    if (m == null) continue;
+                    if (m == null) break; // Never shift indices relative to ExamSelectCards.
                     var cardObj = PresenterUtil.Member(m, "Card") ?? PresenterUtil.Member(m, "ExamCardData") ?? m;
-                    if (cardObj is ExamCardData ec)
+                    // Card is exposed as IProduceCardData even for an ExamCardData instance.
+                    var ec = cardObj as ExamCardData;
+                    if (ec == null && cardObj is Il2CppObjectBase wrapper)
+                    {
+                        try { ec = wrapper.TryCast<ExamCardData>(); } catch { }
+                    }
+                    if (ec != null)
                     {
                         cards.Add(MapCard(ec));
                     }
@@ -895,7 +904,35 @@ namespace GakumasPilotBridge
             }
             catch { }
             d["supportUpgradeIds"] = supUpgrades;
+            var progress = ReadGrowthProgress(c);
+            if (progress != null) d["growthProgress"] = progress;
             return d;
+        }
+
+        private static object ReadGrowthProgress(ExamCardData card)
+        {
+            // StatusEffectRaw is the master template, not this copy's live counter.
+            ProduceCardStatusEffect status;
+            string id;
+            try
+            {
+                status = card._statusEffect;
+                if (status == null) return null;
+                id = status.Id;
+                if (string.IsNullOrEmpty(id)) return null;
+            }
+            catch { return null; }
+
+            int? spendCount = null, phaseCount = null;
+            try { spendCount = status.SpendCount; } catch { }
+            try
+            {
+                // The engine subscribes to the trigger's first phase.
+                var phases = status.ProduceExamTrigger?.PhaseTypeList;
+                if (phases != null) phaseCount = status.GetPhaseCount(phases[0]);
+            }
+            catch { }
+            return new { id, spendCount, phaseCount };
         }
 
         private static void FillCards(
@@ -1337,38 +1374,86 @@ namespace GakumasPilotBridge
             try { return c.IsMoveProduceExamEffectUseInTurn; } catch { return false; }
         }
 
-        private static void ReadSupportCards(ExamParameterModel param, List<object> dst)
+        private static string ReadSupportCards(ExamParameterModel param, List<object> dst,
+            string produceId, string idolCardId, string stepType)
         {
-            object src = null;
+            // Use the declared interface indexer, just like hand and deck. A
+            // successful generic collection cast does not guarantee enumeration.
+            Il2CppSystem.Collections.Generic.IReadOnlyList<ExamSupportCardData> src = null;
             try { src = param.SupportCardList; } catch { }
             if (src == null)
             {
                 try { src = param._SupportCardList_k__BackingField; } catch { }
             }
-            var list = ReadExamList<ExamSupportCardData>(src, 20);
-            if (list == null || list.Count == 0) return;
-            foreach (var sc in list)
+            if (src != null)
             {
-                if (sc == null) continue;
-                string id = "";
-                int permil = 0;
-                string cardSearchId = "";
-                string filterParameterType = "";
-                try { id = sc.SupportCardId ?? ""; } catch { }
-                try { permil = sc.ProduceCardUpgradePermil; } catch { }
-                try { cardSearchId = sc.CardSearchId ?? ""; } catch { }
-                try { filterParameterType = sc.FilterParameterType.ToString(); } catch { }
-                if (!string.IsNullOrEmpty(id))
+                for (int i = 0; i < 20; i++)
                 {
-                    dst.Add(new
-                    {
-                        supportCardId = id,
-                        permil,
-                        cardSearchId,
-                        filterParameterType
+                    ExamSupportCardData sc;
+                    try { sc = src[i]; } catch { break; }
+                    if (sc == null) break;
+                    AppendSupportCard(sc, dst);
+                }
+                if (dst.Count > 0) return "exam";
+                foreach (var sc in ReadExamList<ExamSupportCardData>(src, 20))
+                    AppendSupportCard(sc, dst);
+                if (dst.Count > 0) return "examList";
+            }
+
+            // Only the active produce lineup is relevant. Never use the user's
+            // entire support inventory or merge two copies of the same lineup.
+            if (string.IsNullOrEmpty(produceId) || string.IsNullOrEmpty(idolCardId)
+                || !(stepType.Contains("Lesson") || stepType.Contains("Audition"))) return "none";
+            try
+            {
+                var progress = Campus.Common.User.UserDataManager.UserProduceProgress;
+                if (progress == null || progress.ProduceId != produceId || progress.IdolCardId != idolCardId)
+                    return "none";
+                var all = Campus.Common.User.UserDataManager.UserProduceProgressSupportCardList?.GetAll();
+                if (all == null) return "none";
+                var slots = new List<Campus.Common.Proto.Client.Transaction.UserProduceProgressSupportCard>();
+                foreach (var row in all)
+                    if (row != null && !string.IsNullOrEmpty(row.SupportCardId)) slots.Add(row);
+                slots.Sort((a, b) => a.Number.CompareTo(b.Number));
+                foreach (var row in slots)
+                {
+                    var master = row.GetSupportCard();
+                    dst.Add(new {
+                        supportCardId = row.SupportCardId,
+                        permil = row.ProduceCardUpgradePermil,
+                        cardSearchId = master?.UpgradeProduceCardSearchId,
+                        filterParameterType = master?.ProduceCardUpgradeLessonParameterType.ToString()
                     });
                 }
+                return dst.Count > 0 ? "produceProgress" : "none";
             }
+            catch
+            {
+                dst.Clear();
+                return "progressReadFailed";
+            }
+        }
+
+        private static void AppendSupportCard(ExamSupportCardData sc, List<object> dst)
+        {
+            if (sc == null) return;
+            string id;
+            int permil;
+            try { id = sc.SupportCardId; } catch { id = null; }
+            if (string.IsNullOrEmpty(id))
+            {
+                try { id = sc._supportCardId; } catch { return; }
+                if (string.IsNullOrEmpty(id)) return;
+            }
+            try { permil = sc.ProduceCardUpgradePermil; }
+            catch
+            {
+                try { permil = sc._produceCardUpgradePermil; } catch { return; }
+            }
+            string cardSearchId = null, filterParameterType = null;
+            try { cardSearchId = sc.CardSearchId; } catch { }
+            try { filterParameterType = sc.FilterParameterType.ToString(); } catch { }
+            dst.Add(new { supportCardId = id, permil, cardSearchId, filterParameterType });
         }
 
         private static void ReadStatusEffects(

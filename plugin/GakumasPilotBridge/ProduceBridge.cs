@@ -1747,6 +1747,17 @@ namespace GakumasPilotBridge
             return count;
         }
 
+        private static string CurrentIdolCardId(Campus.OutGame.ProduceIdolSelectScreenModel model)
+        {
+            // CurrentCard.Value is exposed as IUserCard, which has no CardId.
+            // Read the live instance, not the master cache or the requested ID.
+            var card = model.CurrentCard?.Value;
+            if (card == null) return "";
+            return card.TryCast<Campus.Common.Proto.Client.Transaction.UserIdolCard>()?.IdolCardId
+                ?? card.TryCast<Campus.Common.Data.IUserCardInfo>()?.CardId
+                ?? "";
+        }
+
         internal static object ReadProducePrepareState() => ReadPrepareSnapshot();
 
         private static object ReadPrepareSnapshot()
@@ -1805,10 +1816,9 @@ namespace GakumasPilotBridge
                         catch { }
                         try
                         {
-                            var cur = ReadReactiveValue(model, "CurrentCard");
-                            if (cur != null)
+                            selectedIdolCardId = CurrentIdolCardId(model);
+                            if (!string.IsNullOrEmpty(selectedIdolCardId))
                             {
-                                selectedIdolCardId = (PresenterUtil.Member(cur, "CardId") as string) ?? "";
                                 var ic = Campus.Common.Master.MasterManager.IdolCardMaster?.FindByKey(selectedIdolCardId);
                                 if (ic != null)
                                 {
@@ -2433,8 +2443,10 @@ namespace GakumasPilotBridge
             return best ?? (list.Count > 0 ? list[0] : null);
         }
 
-        internal static string ProduceSelectIdol(string idolCardId, string characterId, bool confirm)
+        internal static string ProduceSelectIdol(string idolCardId, string characterId, bool confirm,
+            bool confirmOnly, out string resolvedCardId)
         {
+            resolvedCardId = "";
             try
             {
                 var presenters = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.ProduceIdolSelectScreenPresenter>();
@@ -2447,6 +2459,8 @@ namespace GakumasPilotBridge
 
                 string wantCardId = (idolCardId ?? "").Trim();
                 string wantCharId = (characterId ?? "").Trim();
+                if (confirmOnly && (!confirm || wantCardId.Length == 0))
+                    return "IDOL_CONFIRM_INVALID: expected an explicit idolCardId";
                 Campus.Common.Proto.Client.Transaction.UserIdolCard targetUserCard = null;
                 Campus.Common.Proto.Client.Master.IdolCard targetMaster = null;
 
@@ -2496,14 +2510,13 @@ namespace GakumasPilotBridge
                 }
                 else
                 {
-                    var cur = ReadReactiveValue(model, "CurrentCard");
-                    string curId = cur != null ? (PresenterUtil.Member(cur, "CardId") as string) ?? "" : "";
+                    string curId = CurrentIdolCardId(model);
                     if (string.IsNullOrEmpty(curId)) return "NO_CURRENT_IDOL_SELECTED";
                     wantCardId = curId;
                     targetMaster = Campus.Common.Master.MasterManager.IdolCardMaster?.FindByKey(curId);
                 }
 
-                string resolvedCardId = targetUserCard != null ? targetUserCard.IdolCardId : wantCardId;
+                resolvedCardId = targetUserCard != null ? targetUserCard.IdolCardId : wantCardId;
                 string resolvedCharId = targetMaster?.CharacterId ?? wantCharId;
                 string resolvedCardName = targetMaster?.Name ?? resolvedCardId;
                 string resolvedCharName = targetMaster?.CharacterName ?? resolvedCharId;
@@ -2524,24 +2537,27 @@ namespace GakumasPilotBridge
                     catch { }
                 }
 
-                // Select card in grid & presenter model
-                if (targetUserCard != null)
+                // Confirmation must not restart the selection animation or silently
+                // switch back if the player changed cards between readback and click.
+                string currentId = CurrentIdolCardId(model);
+                if (!confirmOnly && targetUserCard != null &&
+                    !string.Equals(currentId, resolvedCardId, StringComparison.OrdinalIgnoreCase))
                 {
+                    if (model.IsTransitioning || model.IsBlockSetCurrentCard)
+                        return "IDOL_SELECT_NOT_READY: card selection is transitioning";
                     try { presenter._cardListPresenter?.SetCurrentCard(resolvedCardId, true); } catch { }
                     presenter.TrySetCurrentCard(true, resolvedCardId);
+                    if (!confirm)
+                        return $"idol selection requested: {resolvedCharName} [{resolvedCardName}] ({resolvedCardId})";
+                    currentId = CurrentIdolCardId(model);
                 }
 
-                if (!string.IsNullOrEmpty(resolvedCardId))
-                {
-                    var curAfter = ReadReactiveValue(model, "CurrentCard");
-                    string curAfterId = curAfter != null ? (PresenterUtil.Member(curAfter, "CardId") as string) ?? "" : "";
-                    if (!string.Equals(curAfterId, resolvedCardId, StringComparison.OrdinalIgnoreCase))
-                        return $"IDOL_SELECT_NOT_APPLIED: current card is '{curAfterId}', expected '{resolvedCardId}'";
-                }
+                if (!string.Equals(currentId, resolvedCardId, StringComparison.OrdinalIgnoreCase))
+                    return $"IDOL_SELECT_NOT_APPLIED: current card is '{currentId}', expected '{resolvedCardId}'";
 
                 if (confirm)
                 {
-                    if (BoolMember(model, "IsTransitioning", false))
+                    if (model.IsTransitioning)
                         return $"IDOL_CONFIRM_NOT_READY: screen is transitioning for {resolvedCharName} [{resolvedCardName}] ({resolvedCardId})";
 
                     var views = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.ProduceIdolSelectScreenView>();
@@ -2551,11 +2567,14 @@ namespace GakumasPilotBridge
                     var btn = views[0].EnterButton;
                     if (!IsCanvasChainReady(btn.transform))
                         return $"IDOL_CONFIRM_NOT_READY: EnterButton canvas not ready for {resolvedCharName} [{resolvedCardName}] ({resolvedCardId})";
-                    if (btn.IsDisabled)
+                    if (btn.IsDisabled || !btn.IsEnabled)
                         return $"IDOL_ENTER_DISABLED: {resolvedCharName} [{resolvedCardName}] ({resolvedCardId})";
                     if (PresenterUtil.InvokeCampusButton(btn, out var detail))
                         return $"idol selected & confirmed: {resolvedCharName} [{resolvedCardName}] ({resolvedCardId}) ({detail})";
-                    return $"IDOL_CONFIRM_NOT_READY: EnterButton not interactable ({detail}) for {resolvedCharName} [{resolvedCardName}] ({resolvedCardId})";
+                    // A callback exception may have occurred after dispatch. Never replay it.
+                    var code = detail.StartsWith("blocked:", StringComparison.Ordinal)
+                        ? "IDOL_CONFIRM_NOT_READY" : "IDOL_CONFIRM_FAILED";
+                    return $"{code}: EnterButton not interactable ({detail}) for {resolvedCharName} [{resolvedCardName}] ({resolvedCardId})";
                 }
 
                 return $"idol selected: {resolvedCharName} [{resolvedCardName}] ({resolvedCardId})";

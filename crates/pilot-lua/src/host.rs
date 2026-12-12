@@ -1660,6 +1660,59 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 
+    #[test]
+    fn idol_prepare_waits_for_matching_card_and_never_replays_a_click() {
+        let lua = Lua::new();
+        configure_package_path(&lua, &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts")).unwrap();
+        lua.load(r#"
+            local now, selected, clicked, attempts, reads, mode
+            local id = "i_card-hume-3-022"
+            package.loaded.pilot = {
+                log = function() end,
+                time = { now_local = function() return {timestampMs=now} end },
+                sleep = function(ms) now = now + ms end,
+                state = function() return {loading=false} end,
+                read = {
+                    produce_state = function() return {inProgress=false} end,
+                    produce_prepare_state = function()
+                        if clicked and mode ~= "no_transition" then return { supportSelectOpen=true } end
+                        reads = reads + 1
+                        local card = reads >= 4 and mode ~= "stale" and id or ""
+                        return {idolSelectOpen=true, selectedProduceId="produce-006", selectedIdolCardId=card}
+                    end
+                },
+                act = { produce_select_idol = function(p)
+                    if not p.confirm then
+                        selected = selected + 1
+                        if mode == "denied" then return {message="IDOL_CARD_NOT_OWNED: missing"} end
+                        return {message="idol selection requested: Agitato", idolCardId=id}
+                    end
+                    assert(not clicked and p.confirmOnly and p.idolCardId == id and reads >= 4)
+                    attempts = attempts + 1
+                    if mode == "blocked" or attempts == 1 then return {message="IDOL_CONFIRM_NOT_READY: canvas"} end
+                    if mode == "changed" then return {message="IDOL_SELECT_NOT_APPLIED: changed"} end
+                    clicked = true
+                    return {message="idol selected & confirmed: Agitato"}
+                end }
+            }
+            local prepare = require("produce.prepare")
+            local function run(case, confirm)
+                now, selected, clicked, attempts, reads, mode = 0, 0, false, 0, 0, case
+                local cfg = {produceId="produce-006",targetCharacterId="hume",targetIdolCardId=case=="auto" and "" or id}
+                local res = prepare.select_scenario_and_idol(cfg, {confirmIdol=confirm})
+                assert(selected == 1)
+                return res
+            end
+            assert(run("auto",true).stage == "support_select" and clicked and attempts == 2)
+            assert(run("preview",false).idolCardId == id and attempts == 0)
+            assert(run("stale",true).error:match("IDOL_SELECT_NOT_APPLIED") and attempts == 0)
+            assert(run("denied",true).error:match("IDOL_CARD_NOT_OWNED") and attempts == 0)
+            assert(run("blocked",true).error:match("IDOL_READY_TIMEOUT") and not clicked)
+            assert(run("changed",true).error:match("IDOL_SELECT_NOT_APPLIED") and attempts == 2)
+            assert(run("no_transition",true).error == "confirm_idol_timeout" and clicked)
+        "#).exec().unwrap();
+    }
+
     #[tokio::test]
     async fn lua_produce_planner_and_exam_solver_loop_work_against_mock() {
         let tmp = std::env::temp_dir().join(format!("pilot_lua_produce_{}", std::process::id()));
