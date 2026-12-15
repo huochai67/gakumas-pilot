@@ -35,13 +35,16 @@ M.run = function(ctx)
     for _, k in ipairs(kinds) do
       if k == m.kind then want = true end
     end
-    if want and m.unlocked and (m.coinBalance or 0) >= (m.drawCost or 10) then
-      pilot.log("Drawing coin gasha: " .. tostring(m.kind))
-      pilot.act.capsule_draw({ kind = m.kind })
-      pilot.sleep(800)
-      pilot.wait.loading_done(10000)
-      common.close_modals(4)
-      table.insert(drawn, m.kind)
+    if want and m.unlocked and (m.drawCost or 0) > 0 and (m.coinBalance or 0) >= m.drawCost then
+      local res = pilot.act.capsule_draw({ kind = m.kind })
+      if res and res.message == "capsule_draw opened: " .. m.kind then
+        pilot.sleep(800)
+        pilot.wait.loading_done(10000)
+        common.close_modals(4)
+        table.insert(drawn, m.kind)
+      else
+        pilot.warn("Skipped coin gasha " .. m.kind .. ": " .. tostring(res and res.message))
+      end
     end
   end
 

@@ -674,18 +674,19 @@ namespace GakumasPilotBridge
 
         internal static string CapsuleDraw(string kind)
         {
-            string[] kinds = { "friend", "sense", "logic", "anomaly" };
-            int idx = Array.IndexOf(kinds, (kind ?? "").Trim().ToLowerInvariant());
-            if (idx < 0) return "invalid kind";
-            var presenters = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.CoinGashaTopScreenPresenter>();
-            var model = presenters != null && presenters.Length > 0
-                ? PresenterUtil.ReadModel<Campus.OutGame.CoinGashaTopScreenModel>(presenters[0])
-                : null;
-            if (model?.ItemModels == null) return "CAPSULE_NOT_OPEN";
-            var hit = model.ItemModels[idx];
-            if (hit == null || hit.IsLock) return "CAPSULE_LOCKED";
-            presenters[0].OnDrawButtonClicked(hit);
-            return "capsule_draw opened: " + kind;
+            if (string.IsNullOrWhiteSpace(kind)) return "invalid kind";
+            var screen = UnityEngine.Object.FindObjectOfType<Campus.OutGame.CoinGashaTopScreenPresenter>();
+            if (screen == null) return "CAPSULE_NOT_OPEN";
+            foreach (var machine in GameReaders.CapsuleMachines(screen, kind.Trim()))
+            {
+                if (machine.item.IsLock) return "CAPSULE_LOCKED";
+                if (machine.coinBalance < machine.drawCost) return "CAPSULE_INSUFFICIENT_COINS";
+                if (machine.item.GashaButtonInfo?.TryCast<Campus.Common.Data.IGashaButtonInfo>()?.IsDrawable != true)
+                    return "CAPSULE_NOT_DRAWABLE";
+                screen.OnDrawButtonClicked(machine.item);
+                return "capsule_draw opened: " + machine.kind;
+            }
+            return "CAPSULE_NOT_FOUND";
         }
 
         internal static string SupportEnter() => ScreenGoto("support");

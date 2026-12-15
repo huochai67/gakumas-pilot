@@ -599,30 +599,48 @@ namespace GakumasPilotBridge
             return new { inClub, requestReceivable = reqReceivable, requestActive = reqActive, remainingDonations = remDonations, requestItems };
         }
 
+        // The mixed list includes event boxes. Only the standard draw button IDs
+        // identify the four daily machines, regardless of list order or currency.
+        private static string CapsuleKind(string buttonId) => buttonId switch
+        {
+            "coin_gasha_button-1-001" => "friend",
+            "coin_gasha_button-1-002" => "sense",
+            "coin_gasha_button-1-003" => "logic",
+            "coin_gasha_button-1-004" => "anomaly",
+            _ => null
+        };
+
+        internal static IEnumerable<(string kind, Campus.OutGame.CoinGashaListItemModelBase item, long coinBalance, int drawCost)>
+            CapsuleMachines(Campus.OutGame.CoinGashaTopScreenPresenter screen, string requestedKind = null)
+        {
+            var list = screen?._coinGashaListPresenter;
+            if (list == null || !list.IsInitialized || list._isDoingSetItemModels) yield break;
+            var items = list.ItemModels;
+            int count = items?.Count ?? 0;
+            var inventory = Campus.Common.User.UserDataManager.UserItemList;
+            for (int i = 0; i < count; i++)
+            {
+                var item = items[i]?.TryCast<Campus.OutGame.CoinGashaListItemModelBase>();
+                var info = item?.GashaInfo;
+                string kind = CapsuleKind(info?.CoinGashaButtonId);
+                if (kind == null || (requestedKind != null && !string.Equals(kind, requestedKind, StringComparison.OrdinalIgnoreCase)))
+                    continue;
+
+                var button = Campus.Common.Data.ICoinGashaInfoExtensions.GetCoinGashaButton(info);
+                if (button?.ResourceType != Campus.Common.Proto.Client.Enums.ResourceType.Item) continue;
+                int cost = button.Quantity;
+                string currency = button.ResourceId;
+                if (cost <= 0 || string.IsNullOrEmpty(currency)) continue;
+                yield return (kind, item, inventory?.GetItemQuantity(currency) ?? 0, cost);
+            }
+        }
+
         internal static object ReadCapsuleState()
         {
             var machines = new List<object>();
-            string[] defaultKinds = { "friend", "sense", "logic", "anomaly" };
-            try
-            {
-                var presenters = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.CoinGashaTopScreenPresenter>();
-                if (presenters != null && presenters.Length > 0)
-                {
-                    var model = PresenterUtil.ReadModel<Campus.OutGame.CoinGashaTopScreenModel>(presenters[0]);
-                    var items = model?.ItemModels;
-                    if (items != null)
-                    {
-                        for (int i = 0; i < 4; i++)
-                        {
-                            Campus.OutGame.CoinGashaListItemModel it;
-                            try { it = items[i]; } catch { break; }
-                            if (it == null) break;
-                            machines.Add(new { kind = defaultKinds[i], unlocked = !it.IsLock, coinBalance = 10, drawCost = 10 });
-                        }
-                    }
-                }
-            }
-            catch { }
+            var screen = UnityEngine.Object.FindObjectOfType<Campus.OutGame.CoinGashaTopScreenPresenter>();
+            foreach (var (kind, item, coinBalance, drawCost) in CapsuleMachines(screen))
+                machines.Add(new { kind, unlocked = !item.IsLock, coinBalance, drawCost });
             return new { machines };
         }
 

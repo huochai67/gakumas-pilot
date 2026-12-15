@@ -15,6 +15,15 @@ namespace GakumasPilotBridge
     {
         private const int MaxHandViews = 32;
 
+        private static ExamScreenPresenter FindActiveExam(out ExamDataStore store, out ExamParameterModel param)
+        {
+            var presenter = UnityEngine.Object.FindObjectOfType<ExamScreenPresenter>();
+            store = presenter?.DataStore;
+            param = store?.ExamParameter;
+            // A forced finish can leave the previous hand visible while NPC scores settle.
+            return param?.IsExamForceEnd == true ? null : presenter;
+        }
+
         // ---- Exam turn-ready signature for MainThreadPump push events -------
 
         internal static bool TryReadTurnReadyEvent(out string signature, out object payload)
@@ -23,13 +32,11 @@ namespace GakumasPilotBridge
             payload = null;
             try
             {
-                var presenters = UnityEngine.Object.FindObjectsOfType<ExamScreenPresenter>();
-                if (presenters == null || presenters.Length == 0) return false;
-                var p = presenters[0];
+                var p = FindActiveExam(out var store, out var param);
+                if (p == null || store == null) return false;
                 var model = p.Model;
+                if (model == null) return false;
                 var seq = p.Sequence;
-                var store = p.DataStore;
-                if (model == null || store == null) return false;
 
                 bool busy = false;
                 try { busy = model.IsBusy; } catch { }
@@ -44,7 +51,6 @@ namespace GakumasPilotBridge
                 // Only fire turn-ready when exam is waiting for player input (not animating) OR select modal is up.
                 if (!selectActive && (busy || cmdPlaying || !inProgress)) return false;
 
-                var param = store.ExamParameter;
                 int turn = param != null ? param.CurrentTurn : 0;
                 int playCount = param != null ? param.TurnCardPlayCount : 0;
                 int examPlayCount = param != null ? param.ExamCardPlayCount : 0;
@@ -97,13 +103,11 @@ namespace GakumasPilotBridge
 
             try
             {
-                var presenters = UnityEngine.Object.FindObjectsOfType<ExamScreenPresenter>();
-                if (presenters == null || presenters.Length == 0)
+                var p = FindActiveExam(out var store, out var param);
+                if (p == null)
                     return new { active = false, selectOverlay = ReadCardSelectorOverlay(), error = "no exam screen active" };
 
-                var p = presenters[0];
                 var model = p.Model;
-                var store = p.DataStore;
                 var seq = p.Sequence;
 
                 bool isBusy = false, isInitialized = false, isShowTurnEndButton = false;
@@ -138,7 +142,6 @@ namespace GakumasPilotBridge
 
                 if (store != null)
                 {
-                    var param = store.ExamParameter;
                     if (param != null)
                     {
                         try { seed = (uint)param.Seed; } catch { }
@@ -291,15 +294,12 @@ namespace GakumasPilotBridge
             var drinks = new List<object>();
             try
             {
-                var presenters = UnityEngine.Object.FindObjectsOfType<ExamScreenPresenter>();
-                if (presenters == null || presenters.Length == 0)
+                var p = FindActiveExam(out var store, out var param);
+                if (p == null)
                     return new { active = false, hand, drinks, error = "no exam screen active" };
-                var p = presenters[0];
-                var store = p.DataStore;
                 if (store != null) FillCards(store.HandList, hand, 20);
                 FillHandPlayability(hand);
                 ReadDrinks(p, drinks);
-                var param = store?.ExamParameter;
                 return new
                 {
                     active = true,
@@ -327,12 +327,10 @@ namespace GakumasPilotBridge
             var cards = new List<object>();
             try
             {
-                var presenters = UnityEngine.Object.FindObjectsOfType<ExamScreenPresenter>();
-                if (presenters == null || presenters.Length == 0)
+                var p = FindActiveExam(out var store, out _);
+                if (p == null)
                     return new { active = false, recommendIndex = -1, recommendSource = "none", cards, error = "no exam screen active" };
 
-                var p = presenters[0];
-                var store = p.DataStore;
                 var hand = new List<Dictionary<string, object>>();
                 if (store != null) FillCards(store.HandList, hand, 20);
                 FillHandPlayability(hand);
@@ -453,9 +451,9 @@ namespace GakumasPilotBridge
         {
             try
             {
-                var ps = UnityEngine.Object.FindObjectsOfType<ExamScreenPresenter>();
-                if (ps == null || ps.Length == 0) return "EXAM_NOT_ACTIVE";
-                ps[0].OnSkipExamTransition();
+                var p = FindActiveExam(out _, out _);
+                if (p == null) return "EXAM_NOT_ACTIVE";
+                p.OnSkipExamTransition();
                 return "exam transition skipped";
             }
             catch (Exception e) { return "exam_start failed: " + e.Message; }
@@ -465,12 +463,10 @@ namespace GakumasPilotBridge
         {
             try
             {
-                var ps = UnityEngine.Object.FindObjectsOfType<ExamScreenPresenter>();
-                if (ps == null || ps.Length == 0) return "EXAM_NOT_ACTIVE";
-                var p = ps[0];
+                var p = FindActiveExam(out var store, out _);
+                if (p == null) return "EXAM_NOT_ACTIVE";
                 if (p.Model != null && p.Model.IsBusy) return "BUSY: exam is resolving an action";
 
-                var store = p.DataStore;
                 int handCount = store != null ? CountList(store.HandList, 20) : 0;
                 if (index < 0)
                 {
@@ -507,9 +503,8 @@ namespace GakumasPilotBridge
         {
             try
             {
-                var ps = UnityEngine.Object.FindObjectsOfType<ExamScreenPresenter>();
-                if (ps == null || ps.Length == 0) return "EXAM_NOT_ACTIVE";
-                var p = ps[0];
+                var p = FindActiveExam(out _, out _);
+                if (p == null) return "EXAM_NOT_ACTIVE";
                 if (p.Model != null && p.Model.IsBusy) return "BUSY: exam is resolving an action";
 
                 var footer = p._examFooter ?? UnityEngine.Object.FindObjectOfType<ExamFooterPresenter>();
@@ -526,9 +521,8 @@ namespace GakumasPilotBridge
         {
             try
             {
-                var ps = UnityEngine.Object.FindObjectsOfType<ExamScreenPresenter>();
-                if (ps == null || ps.Length == 0) return "TURN_END_NOT_AVAILABLE: no exam screen";
-                var p = ps[0];
+                var p = FindActiveExam(out _, out _);
+                if (p == null) return "TURN_END_NOT_AVAILABLE: no exam screen";
                 var model = p.Model;
                 if (model == null || !model.IsShowTurnEndButton)
                     return "TURN_END_NOT_AVAILABLE: IsShowTurnEndButton=false";
@@ -1275,8 +1269,8 @@ namespace GakumasPilotBridge
                     {
                         try
                         {
-                            var se = el[k].Item3;
-                            if (se != null && !string.IsNullOrEmpty(se.Id)) effIds.Add(se.Id);
+                            var effectId = el[k].Item4?.Id;
+                            if (!string.IsNullOrEmpty(effectId)) effIds.Add(effectId);
                         }
                         catch { break; }
                     }

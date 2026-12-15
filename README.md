@@ -12,6 +12,8 @@
 
 ### 1. 编译薄桥插件（`GakumasPilotBridge.dll`）
 
+游戏更新后，先启动一次新版游戏，让 BepInEx 生成该版本的 `interop`。用同一游戏目录编译和部署插件，再重启游戏。不要沿用旧版的 `interop` 或桥接 DLL。
+
 ```powershell
 Copy-Item Directory.Build.props.example Directory.Build.props
 # 编辑 Directory.Build.props 指向你的 DMM 游戏根目录（含 BepInEx/core 与 BepInEx/interop）
