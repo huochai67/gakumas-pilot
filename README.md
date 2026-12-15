@@ -21,6 +21,8 @@ Copy-Item plugin/bin/Release/net6.0/GakumasPilotBridge.dll "<GakumasRoot>\BepInE
 
 ### 2. 构建前端与 Rust 工作区
 
+将 `gakumas-engine` 的 `main` 工作树放在本项目同级（`../gakumas-engine`），需包含 `engine-deck`。首次升级后请更新桥接插件并运行 `gkpilot master-sync` 刷新规则包。培育中的纯技能卡奖励由内置 Mean 在点击前比较，结果随 `produce_deck_decision` 写入 `steps.jsonl`，不需要外部选卡程序或排行榜文件。
+
 ```powershell
 # 构建 React + Tailwind + CodeMirror 6 UI
 npm --prefix ui install

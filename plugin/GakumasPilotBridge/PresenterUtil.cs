@@ -8,6 +8,25 @@ namespace GakumasPilotBridge
         private const BindingFlags Flags =
             BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
 
+        // Qua recycles cells. Model is the *wrapper*; GetItemModel is the row
+        // currently bound to it. Sibling order and card ID are not identities.
+        internal static TCell BoundCell<TView, TCell, TItem>(
+            Qua.UI.ListPresenterBase<TView, TCell, TItem> list, TItem item)
+            where TView : Qua.UI.ListViewBase
+            where TCell : Qua.UI.ListCellPresenterBase<TItem>
+            where TItem : Il2CppInterop.Runtime.InteropTypes.Il2CppObjectBase
+        {
+            var cells = list.Cells;
+            if (cells == null) return null;
+            for (int i = 0; i < cells.Count; i++)
+            {
+                var cell = cells[i];
+                if (cell != null && cell.gameObject.activeInHierarchy && cell.GetItemModel()?.Pointer == item.Pointer)
+                    return cell;
+            }
+            return null;
+        }
+
         internal static object ReadModel(object presenter)
         {
             if (presenter == null) return null;

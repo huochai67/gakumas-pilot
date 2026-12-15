@@ -20,8 +20,8 @@ pub struct MasterMeta {
     pub dump_version: u32,
 }
 
-// Version 0 flattened ProduceCardRatios to ID-only references.
-const DUMP_VERSION: u32 = 1;
+// Version 2 adds final difficulty metadata and HIF composite item recipes.
+const DUMP_VERSION: u32 = 2;
 
 struct LoadedMaster {
     master: Arc<Master>,

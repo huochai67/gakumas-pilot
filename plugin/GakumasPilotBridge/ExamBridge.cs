@@ -389,13 +389,42 @@ namespace GakumasPilotBridge
             }
         }
 
+        private static object ReadLessonResult()
+        {
+            // Keep active audition-only. The lesson's actual target value is distinct
+            // from the model's parameter growth, bonus rewards and clear/limit borders.
+            int? lessonScore = null;
+            string lessonMissingReason = null;
+            try
+            {
+                var presenter = UnityEngine.Object.FindObjectOfType<ExamResultScreenPresenter>();
+                var model = presenter?._model;
+                if (model == null || ProduceBridge.StepKind(model.StepType) != "lesson")
+                    lessonMissingReason = "no active lesson result model";
+                else
+                {
+                    var end = Campus.Common.User.UserDataManager.UserProduceProgress?.ExamEndResult;
+                    if (end == null || end.StepType != model.StepType)
+                        lessonMissingReason = "no matching lesson ExamEndResult";
+                    else lessonScore = end.ResultTargetValue;
+                }
+            }
+            catch (Exception e) { lessonMissingReason = "lesson result: " + e.Message; }
+            return new
+            {
+                active = false, error = "no audition result screen active",
+                lessonScore, lessonMissingReason,
+                lessonScoreSource = lessonScore.HasValue ? "UserProduceProgress.ExamEndResult.ResultTargetValue" : null
+            };
+        }
+
         internal static object ReadExamResult()
         {
             try
             {
                 var ps = UnityEngine.Object.FindObjectsOfType<AuditionBattleResultScreenPresenter>();
                 if (ps == null || ps.Length == 0)
-                    return new { active = false, error = "no audition result screen active" };
+                    return ReadLessonResult();
                 var model = ps[0]._model;
                 if (model == null)
                     return new { active = false, error = "no audition result model" };
@@ -510,179 +539,94 @@ namespace GakumasPilotBridge
             catch (Exception e) { return "exam_end_turn failed: " + e.Message; }
         }
 
-        internal static string ExamSelectCards(List<int> indices)
+        private static bool UpgradeConfirmReady(ProduceCardSelectorOverlayPresenter selector)
+        {
+            var button = selector._view?.CommonView?.ExecuteButton;
+            return button != null && button.IsEnabled && !button.IsDisabled
+                && selector.IsValidCount() && selector.SelectCount > 0
+                && ProduceBridge.IsCanvasChainReady(button.transform)
+                && !PresenterUtil.IsBlockedByOverlay(button.transform, out _);
+        }
+
+        internal static string ExamSelectCards(List<int> indices, int selectorId, bool confirmSelection)
         {
             try
             {
                 var sel = FindActiveCardSelector();
                 if (sel == null) return "NO_CARD_SELECTOR_ACTIVE";
-
-                var cardList = PresenterUtil.Member(sel, "_cardList");
-                var itemList = PresenterUtil.Member(cardList, "ItemModels")
-                    ?? PresenterUtil.Member(cardList, "_itemModels")
-                    ?? PresenterUtil.Member(cardList, "_items")
-                    ?? cardList;
-
-                var activeCells = new List<Campus.InGame.Card.ProduceCardGridListCellPresenter>();
-                var allCells = sel.GetComponentsInChildren<Campus.InGame.Card.ProduceCardGridListCellPresenter>();
-                if (allCells != null)
+                if (selectorId != 0)
                 {
-                    foreach (var c in allCells)
-                    {
-                        if (c != null && c.gameObject != null && c.gameObject.activeInHierarchy)
-                            activeCells.Add(c);
-                    }
+                    var top = Campus.Common.ScreenLayerManager.Instance?.GetTopLayer();
+                    if (top == null || top.Pointer != sel.Pointer || sel.GetInstanceID() != selectorId
+                        || GameReaders.DetectLoading() || GameReaders.GoNamedActive("ErrorSheet(Clone)"))
+                        return "NO_CARD_SELECTOR_ACTIVE";
                 }
 
-                var resolvedTargets = new List<(Campus.InGame.Card.ProduceCardGridListCellPresenter cell, Campus.InGame.Card.ProduceCardGridListItemModel model)>();
-                var usedCells = new HashSet<IntPtr>();
-                var usedModels = new HashSet<IntPtr>();
-                if (indices != null)
+                var grid = sel._cardList;
+                if (grid == null || !grid.IsInitialized || grid._isDoingSetItemModels)
+                    return "card select NOT confirmed: grid not ready";
+                var items = grid.ItemModels;
+                if (items == null) return "card select NOT confirmed: grid unavailable";
+
+                // A schedule upgrade owns a manual effect request. Its grid tap
+                // and execute button must not run in the same Unity update.
+                bool upgrade = selectorId != 0 && sel.TryCast<ProduceUpgradeCardSelectorOverlayPresenter>() != null;
+                if (confirmSelection && (!upgrade || !UpgradeConfirmReady(sel) || sel.SelectCount != indices.Count))
+                    return "card select NOT confirmed: upgrade button not ready";
+
+                // Resolve the whole request before tapping. Duplicates in the
+                // deck are distinct rows even if ID and upgrade count match.
+                var targets = new List<(ProduceCardGridListCellPresenter cell, ProduceCardGridListItemModel row)>(indices.Count);
+                foreach (int index in indices)
                 {
-                    foreach (var idx in indices)
-                    {
-                        var targetModel = ProduceBridge.ListItem(itemList, idx);
-                        if (targetModel == null)
-                            return $"card select failed: target card not resolved (index={idx}, missing in itemList)";
-
-                        string targetGuid = "";
-                        string targetId = "";
-                        var tc = PresenterUtil.Member(targetModel, "Card");
-                        if (tc != null)
-                        {
-                            targetGuid = (PresenterUtil.Member(tc, "Guid") as string) ?? "";
-                            targetId = (PresenterUtil.Member(tc, "Id") as string) ?? "";
-                        }
-
-                        Campus.InGame.Card.ProduceCardGridListCellPresenter matchedCell = null;
-
-                        // 1. Match active cell by exact ItemModel pointer or Card Guid
-                        IntPtr wantPtr = (targetModel is Il2CppInterop.Runtime.InteropTypes.Il2CppObjectBase il2) ? il2.Pointer : IntPtr.Zero;
-                        if (wantPtr != IntPtr.Zero && usedModels.Contains(wantPtr))
-                            return $"card select failed: duplicate target card (index={idx}, id={targetId}, guid={targetGuid})";
-                        foreach (var cell in activeCells)
-                        {
-                            if (usedCells.Contains(cell.Pointer)) continue;
-                            var cm = PresenterUtil.ReadModel(cell);
-                            if (cm == null) continue;
-                            if (wantPtr != IntPtr.Zero && cm is Il2CppInterop.Runtime.InteropTypes.Il2CppObjectBase cil2 && cil2.Pointer == wantPtr)
-                            {
-                                matchedCell = cell;
-                                break;
-                            }
-                            if (!string.IsNullOrEmpty(targetGuid))
-                            {
-                                var cc = PresenterUtil.Member(cm, "Card");
-                                var cg = cc != null ? (PresenterUtil.Member(cc, "Guid") as string) ?? "" : "";
-                                if (string.Equals(cg, targetGuid, StringComparison.Ordinal))
-                                {
-                                    matchedCell = cell;
-                                    break;
-                                }
-                            }
-                        }
-
-                        // 2. Match by Card Id ONLY when Guid is absent
-                        if (matchedCell == null && string.IsNullOrEmpty(targetGuid) && !string.IsNullOrEmpty(targetId))
-                        {
-                            foreach (var cell in activeCells)
-                            {
-                                if (usedCells.Contains(cell.Pointer)) continue;
-                                var cm = PresenterUtil.ReadModel(cell);
-                                IntPtr cellModelPtr = (cm is Il2CppInterop.Runtime.InteropTypes.Il2CppObjectBase cmIl2) ? cmIl2.Pointer : IntPtr.Zero;
-                                if (wantPtr != IntPtr.Zero && cellModelPtr != IntPtr.Zero && cellModelPtr != wantPtr)
-                                    continue;
-                                var cc = cm != null ? PresenterUtil.Member(cm, "Card") : null;
-                                var cid = cc != null ? (PresenterUtil.Member(cc, "Id") as string) ?? "" : "";
-                                if (string.Equals(cid, targetId, StringComparison.Ordinal))
-                                {
-                                    matchedCell = cell;
-                                    break;
-                                }
-                            }
-                        }
-
-                        if (matchedCell != null)
-                        {
-                            var cellModelObj = PresenterUtil.ReadModel(matchedCell);
-                            if (cellModelObj is Il2CppInterop.Runtime.InteropTypes.Il2CppObjectBase cellMObj)
-                            {
-                                var cellIm = cellMObj.TryCast<Campus.InGame.Card.ProduceCardGridListItemModel>();
-                                if (cellIm != null && cellIm.IsRestrict)
-                                    return $"card select failed: target card is restricted (index={idx}, id={targetId}, guid={targetGuid})";
-                            }
-                            usedCells.Add(matchedCell.Pointer);
-                            if (wantPtr != IntPtr.Zero) usedModels.Add(wantPtr);
-                            resolvedTargets.Add((matchedCell, null));
-                        }
-                        else if (targetModel is Il2CppInterop.Runtime.InteropTypes.Il2CppObjectBase mObj)
-                        {
-                            var im = mObj.TryCast<Campus.InGame.Card.ProduceCardGridListItemModel>();
-                            if (im == null || usedModels.Contains(im.Pointer))
-                                return $"card select failed: target card not resolved (index={idx}, id={targetId}, guid={targetGuid})";
-                            if (im.IsRestrict)
-                                return $"card select failed: target card is restricted (index={idx}, id={targetId}, guid={targetGuid})";
-                            usedModels.Add(im.Pointer);
-                            if (wantPtr != IntPtr.Zero) usedModels.Add(wantPtr);
-                            resolvedTargets.Add((null, im));
-                        }
-                        else
-                        {
-                            return $"card select failed: target card not resolved (index={idx}, id={targetId}, guid={targetGuid})";
-                        }
-                    }
+                    if ((uint)index >= (uint)items.Count)
+                        return $"card select failed: missing row {index}";
+                    var row = items[index];
+                    if (row == null || row.IsRestrict)
+                        return $"card select failed: restricted or missing row {index}";
+                    foreach (var target in targets)
+                        if (target.row.Pointer == row.Pointer)
+                            return $"card select failed: duplicate row {index}";
+                    if (confirmSelection && !row.IsSelected)
+                        return "card select NOT confirmed: upgrade selection changed";
+                    var cell = row.IsSelected ? null : PresenterUtil.BoundCell(grid, row);
+                    targets.Add((cell, row));
+                }
+                if (confirmSelection)
+                {
+                    if (!PresenterUtil.InvokeCampusButton(sel._view.CommonView.ExecuteButton, out var detail))
+                        return "card select NOT confirmed: upgrade execute unavailable: " + detail;
+                    return "card select confirmed via upgrade button: " + detail;
                 }
 
                 int selected = 0;
-                foreach (var target in resolvedTargets)
+                foreach (var (cell, row) in targets)
                 {
-                    if (target.cell != null)
+                    int index = indices[selected++];
+                    if (row.IsSelected) continue;
+                    if (cell != null)
                     {
-                        bool alreadySelected = false;
-                        try
+                        if (cell.GetItemModel()?.Pointer != row.Pointer)
+                            return "card select NOT confirmed: grid binding changed";
+                        if (!PresenterUtil.InvokeCampusButton(cell.View?.Button, out var detail))
                         {
-                            var cellModel = PresenterUtil.ReadModel(target.cell);
-                            if (cellModel is Il2CppInterop.Runtime.InteropTypes.Il2CppObjectBase cmObj)
-                            {
-                                var cellIm = cmObj.TryCast<Campus.InGame.Card.ProduceCardGridListItemModel>();
-                                if (cellIm != null && cellIm.IsSelected)
-                                    alreadySelected = true;
-                            }
+                            if (upgrade) return "card select NOT confirmed: upgrade card button unavailable: " + detail;
+                            sel.CardSelect(cell);
                         }
-                        catch { }
-                        if (alreadySelected)
-                        {
-                            selected++;
-                            continue;
-                        }
-
-                        bool clickedCellBtn = false;
-                        try
-                        {
-                            var cellView = target.cell.GetComponent<Campus.InGame.Card.ProduceCardGridListCellView>()
-                                ?? target.cell.GetComponentInChildren<Campus.InGame.Card.ProduceCardGridListCellView>();
-                            var cb = cellView?.Button;
-                            if (cb != null)
-                                clickedCellBtn = PresenterUtil.InvokeCampusButton(cb, out _);
-                        }
-                        catch { }
-                        if (!clickedCellBtn)
-                            sel.CardSelect(target.cell);
-                        selected++;
                     }
-                    else if (target.model != null)
+                    else if (upgrade)
                     {
-                        if (target.model.IsRestrict)
-                            return $"card select failed: target card is restricted (id={target.model.Card?.Id ?? ""})";
-                        if (!target.model.IsSelected)
-                        {
-                            target.model.IsSelected = true;
-                            target.model.SelectOrder = selected + 1;
-                        }
-                        selected++;
+                        grid.MoveScrollByHeadIndex(index);
+                        return $"card select NOT confirmed: scrolling to upgrade card {index}";
+                    }
+                    else
+                    {
+                        row.IsSelected = true;
+                        row.SelectOrder = selected;
                     }
                 }
 
+                if (upgrade) return "card select staged: waiting for upgrade preview";
                 try { sel.UpdateButtonState(); } catch { }
 
                 // Confirm selection (prefer the real Overlay ExecuteButton so native guards run)
@@ -698,13 +642,13 @@ namespace GakumasPilotBridge
                             ?? PresenterUtil.Member(ovView, "ExecuteButton") as Campus.Common.CampusButton
                             ?? PresenterUtil.Member(ovView, "_executeButton") as Campus.Common.CampusButton;
                         if (execBtn != null && PresenterUtil.InvokeCampusButton(execBtn, out var detail))
-                            return $"card select confirmed via button (selected={selected}, cells={activeCells.Count}, {detail})";
+                            return $"card select confirmed via button (selected={selected}, {detail})";
                     }
                     catch { }
                     sel.OnClickedExecuteButton();
-                    return $"card select confirmed (selected={selected}, cells={activeCells.Count})";
+                    return $"card select confirmed (selected={selected})";
                 }
-                return $"card select NOT confirmed (selected={selected}, cells={activeCells.Count}, validCount=false)";
+                return $"card select NOT confirmed (selected={selected}, validCount=false)";
             }
             catch (Exception e) { return "exam_select_cards failed: " + e.Message; }
         }
@@ -714,10 +658,13 @@ namespace GakumasPilotBridge
         private static ProduceCardSelectorOverlayPresenter FindActiveCardSelector()
         {
             var overlays = UnityEngine.Object.FindObjectsOfType<ProduceCardSelectorOverlayPresenter>();
-            if (overlays == null) return null;
+            if (overlays == null || overlays.Length == 0) return null;
+            var top = Campus.Common.ScreenLayerManager.Instance?.GetTopLayer()
+                ?.TryCast<ProduceCardSelectorOverlayPresenter>();
             foreach (var ov in overlays)
             {
-                if (ov == null || ov.gameObject == null || !ov.gameObject.activeInHierarchy) continue;
+                if (ov == null || (top != null && top.Pointer != ov.Pointer)
+                    || ov.gameObject == null || !ov.gameObject.activeInHierarchy) continue;
                 try { if (ov.IsClosing) continue; } catch { }
                 // Wait until OpenTransitionAsync finishes (alpha>=0.99 & interactable) so WaitSelectAsync is subscribed!
                 if (!ProduceBridge.IsCanvasChainReady(ov.transform)) continue;
@@ -746,37 +693,27 @@ namespace GakumasPilotBridge
 
             try
             {
-                var cl = PresenterUtil.Member(ov, "_cardList");
-                var models = PresenterUtil.Member(cl, "ItemModels") ?? PresenterUtil.Member(cl, "_itemModels")
-                    ?? PresenterUtil.Member(cl, "_items") ?? cl;
-                int n = ProduceBridge.ArrayLength(models);
-                for (int i = 0; i < n && i < 40; i++)
+                var models = ov._cardList?.ItemModels;
+                int n = models?.Count ?? 0;
+                for (int i = 0; i < n; i++)
                 {
-                    var m = ProduceBridge.ListItem(models, i);
-                    if (m == null) break; // Never shift indices relative to ExamSelectCards.
-                    var cardObj = PresenterUtil.Member(m, "Card") ?? PresenterUtil.Member(m, "ExamCardData") ?? m;
-                    // Card is exposed as IProduceCardData even for an ExamCardData instance.
-                    var ec = cardObj as ExamCardData;
-                    if (ec == null && cardObj is Il2CppObjectBase wrapper)
+                    var row = models[i];
+                    var card = row?.Card;
+                    if (card == null) break; // Never shift indices relative to ExamSelectCards.
+                    var ec = card.TryCast<ExamCardData>();
+                    if (ec != null) cards.Add(MapCard(ec));
+                    else cards.Add(new
                     {
-                        try { ec = wrapper.TryCast<ExamCardData>(); } catch { }
-                    }
-                    if (ec != null)
-                    {
-                        cards.Add(MapCard(ec));
-                    }
-                    else
-                    {
-                        string id = PresenterUtil.Member(cardObj, "Id") as string ?? "";
-                        string name = PresenterUtil.Member(cardObj, "Name") as string ?? "";
-                        int up = PresenterUtil.Member(cardObj, "UpgradeCount") is int u ? u : 0;
-                        cards.Add(new { id, name, upgradeCount = up });
-                    }
+                        id = card.Id, name = card.Name, upgradeCount = card.UpgradeCount,
+                        restricted = row.IsRestrict, selected = row.IsSelected
+                    });
                 }
             }
             catch { }
 
-            return new { active = true, min, max, description = desc, cards };
+            bool upgradeReady = ov.TryCast<ProduceUpgradeCardSelectorOverlayPresenter>() != null
+                && UpgradeConfirmReady(ov);
+            return new { active = true, selectorId = ov.GetInstanceID(), min, max, description = desc, cards, upgradeReady };
         }
 
         private static Dictionary<string, object> MapCard(ExamCardData c)

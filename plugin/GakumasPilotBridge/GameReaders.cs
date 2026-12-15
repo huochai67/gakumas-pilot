@@ -7,6 +7,8 @@ using System.Text;
 using System.Text.Json;
 using BepInEx;
 using UnityEngine;
+using AuditionSort = Campus.Common.Master.ProduceStepAuditionDifficultySortType;
+using MasterManager = Campus.Common.Master.MasterManager;
 
 namespace GakumasPilotBridge
 {
@@ -753,7 +755,7 @@ namespace GakumasPilotBridge
                     "ExamSetting", "ProduceCard", "ProduceExamEffect", "ProduceExamTrigger",
                     "ProduceExamStatusEnchant", "ProduceCardStatusEnchant", "ProduceCardGrowEffect",
                     "ProduceCardCustomize", "ProduceCardSearch", "ProduceCardPool",
-                    "ProduceItem", "ProduceItemEffect", "ProduceDrink", "ProduceDrinkEffect",
+                    "ProduceItem", "ProduceItemEffect", "ProduceCustomizeItem", "ProduceDrink", "ProduceDrinkEffect",
                     "ProduceExamGimmickEffectGroup", "EffectGroup", "ProduceEffect",
                     "ProduceExamAutoCardSelectEvaluation", "ProduceExamAutoTriggerEvaluation",
                     "ProduceExamAutoPlayProduceCardEvaluation", "Produce", "IdolCard", "SupportCard",
@@ -766,25 +768,23 @@ namespace GakumasPilotBridge
             {
                 try
                 {
-                    var prop = typeof(Campus.Common.Master.MasterManager).GetProperty(table + "Master", BindingFlags.Public | BindingFlags.Static);
-                    var tableObj = prop?.GetValue(null);
-                    if (tableObj == null) continue;
-                    var getAll = tableObj.GetType().GetMethods(BindingFlags.Public | BindingFlags.Instance)
-                        .FirstOrDefault(m => m.Name == "GetAllWithSortByKey" && m.GetParameters().Length == 1);
-                    if (getAll == null) continue;
-                    var sortType = getAll.GetParameters()[0].ParameterType;
-                    object sortVal = Enum.GetValues(sortType).GetValue(0);
-                    try { sortVal = Enum.Parse(sortType, "Id_Asc"); } catch { }
-                    var list = getAll.Invoke(tableObj, new[] { sortVal });
-                    if (list == null) continue;
+                    var list = MasterRows(table) ?? throw new InvalidDataException("missing master rows");
                     var countProp = list.GetType().GetProperty("Count");
-                    var itemProp = list.GetType().GetProperty("Item");
-                    int n = countProp != null ? Convert.ToInt32(countProp.GetValue(list)) : 0;
-                    var rows = new List<object>(limit > 0 ? Math.Min(n, limit) : n);
-                    for (int i = 0; i < n && (limit <= 0 || rows.Count < limit); i++)
+                    var itemProp = list.GetType().GetProperty("Item", new[] { typeof(int) });
+                    if (countProp == null || itemProp == null) throw new InvalidDataException("invalid master list");
+                    int n = Convert.ToInt32(countProp.GetValue(list));
+                    if (n == 0) throw new InvalidDataException("empty master table");
+                    if (limit > 0) n = Math.Min(n, limit);
+                    var rows = new List<object>(n);
+                    // Dump the actual protobuf columns, not computed links to entire NPC
+                    // groups or derived item effects. Required IDs must never be skipped.
+                    PropertyInfo[] columns = table is "ProduceStepAuditionDifficulty" or "ProduceCustomizeItem"
+                        ? MasterColumns(table, itemProp.PropertyType) : null;
+                    for (int i = 0; i < n; i++)
                     {
-                        var r = itemProp?.GetValue(list, new object[] { i });
-                        if (r != null) rows.Add(ProjectRow(r, 0));
+                        var r = itemProp.GetValue(list, new object[] { i })
+                            ?? throw new InvalidDataException($"missing row {i}");
+                        rows.Add(columns == null ? ProjectRow(r, 0) : ProjectMasterColumns(r, columns));
                     }
                     string dst = Path.Combine(dir, table + ".json");
                     File.WriteAllText(dst, JsonSerializer.Serialize(new { table, count = rows.Count, data = rows }, BridgeServer.JsonOpts), utf8);
@@ -792,10 +792,77 @@ namespace GakumasPilotBridge
                 }
                 catch (Exception e)
                 {
-                    written.Add(new { table, error = e.Message });
+                    written.Add(new { table, error = e.GetBaseException().Message });
                 }
             }
             return new { outDir = dir, masterHash = MainThreadPump.CachedMasterHash ?? "", files = written };
+        }
+
+        private static object MasterRows(string table)
+        {
+            // Sort the full composite key: several difficulty numbers can share
+            // an idol, produce and step. The last one must be the highest.
+            if (table == "ProduceStepAuditionDifficulty")
+                return MasterManager.ProduceStepAuditionDifficultyMaster?.GetAllWithSortByKey(
+                    AuditionSort.Id_Asc, AuditionSort.ProduceId_Asc, AuditionSort.StepType_Asc, AuditionSort.Number_Asc);
+            if (table == "ProduceCustomizeItem")
+                return MasterManager.ProduceCustomizeItemMaster?.GetAllWithSortByKey(
+                    Campus.Common.Master.ProduceCustomizeItemSortType.Id_Asc);
+
+            var prop = typeof(MasterManager).GetProperty(table + "Master", BindingFlags.Public | BindingFlags.Static);
+            var master = prop?.GetValue(null) ?? throw new InvalidDataException("master unavailable");
+            var getAll = master.GetType().GetMethods(BindingFlags.Public | BindingFlags.Instance)
+                .FirstOrDefault(m => m.Name == "GetAllWithSortByKey" && m.GetParameters().Length == 1
+                    && m.GetParameters()[0].ParameterType.IsEnum)
+                ?? throw new InvalidDataException("missing GetAllWithSortByKey");
+            var sortType = getAll.GetParameters()[0].ParameterType;
+            object sortVal = Enum.TryParse(sortType, "Id_Asc", out var idSort)
+                ? idSort : Enum.GetValues(sortType).GetValue(0);
+            return getAll.Invoke(master, new[] { sortVal });
+        }
+
+        private static PropertyInfo[] MasterColumns(string table, Type type)
+        {
+            var columns = type.GetProperties(BindingFlags.Public | BindingFlags.Instance)
+                .Where(p => type.GetProperty(p.Name + "FieldNumber", BindingFlags.Public | BindingFlags.Static) != null)
+                .ToArray();
+            string[] required = table == "ProduceCustomizeItem"
+                ? new[] { "Id", "ProduceEffectIds" }
+                : new[] { "Id", "ProduceId", "StepType", "Number", "ProduceExamBattleConfigId", "ProduceExamGimmickEffectGroupId" };
+            foreach (string name in required)
+            {
+                var field = columns.FirstOrDefault(p => p.Name == name);
+                if (field == null) throw new InvalidDataException($"missing {name} column");
+                if (name == "ProduceEffectIds" && field.PropertyType != typeof(Google.Protobuf.Collections.RepeatedField<string>))
+                    throw new InvalidDataException("invalid ProduceEffectIds column");
+            }
+            return columns;
+        }
+
+        private static Dictionary<string, object> ProjectMasterColumns(object row, PropertyInfo[] columns)
+        {
+            var d = new Dictionary<string, object>(columns.Length);
+            foreach (var column in columns)
+            {
+                var value = column.GetValue(row) ?? throw new InvalidDataException($"missing {column.Name}");
+                if (column.Name == "Id" && string.IsNullOrEmpty(value as string))
+                    throw new InvalidDataException("missing row ID");
+                if (value is Google.Protobuf.Collections.RepeatedField<string> ids)
+                {
+                    // HIF recipes use ProduceEffectIds, not the resolved ProduceEffects.
+                    // Preserve the complete ordered string list, including an empty list.
+                    var links = new string[ids.Count];
+                    for (int i = 0; i < links.Length; i++)
+                    {
+                        string id = ids[i];
+                        if (string.IsNullOrEmpty(id)) throw new InvalidDataException($"missing {column.Name}[{i}]");
+                        links[i] = id;
+                    }
+                    d[column.Name] = links;
+                }
+                else d[column.Name] = ProjectVal(value, 1);
+            }
+            return d;
         }
 
         private static Dictionary<string, object> ProjectRow(object obj, int depth)

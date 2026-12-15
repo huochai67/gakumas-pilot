@@ -749,6 +749,39 @@ fn build_pilot_module(
         )?;
     }
 
+    // Local observations only: never RPCs or parameters of a game action.
+    for (name, method) in [
+        ("record_deck_decision", "produce_deck_decision"),
+        ("record_deck_change", "produce_deck_change"),
+        ("record_exam_start", "produce_exam_start"),
+        ("record_exam_result", "produce_exam_result"),
+        ("record_produce_evaluation", "produce_evaluation"),
+    ] {
+        let eng = Arc::clone(&engine);
+        m.set(
+            name,
+            lua.create_function(move |_, observation: Table| {
+                let mut params = serde_json::to_value(&observation).map_err(mlua::Error::external)?;
+                // Lua encodes an unscored shop's empty table as {}, not [].
+                if params["scores"].as_object().is_some_and(Map::is_empty) {
+                    params["scores"] = Value::Array(Vec::new());
+                }
+                let summary = format!(
+                    "{}: {}",
+                    params["source"].as_str().unwrap_or("unknown"),
+                    params["decision"]["action"]
+                        .as_str()
+                        .or_else(|| params["phase"].as_str())
+                        .or_else(|| params["kind"].as_str())
+                        .unwrap_or(method),
+                );
+                eng.record_observation(method, params, summary)
+                    .map_err(mlua::Error::external)?;
+                Ok(())
+            })?,
+        )?;
+    }
+
     // Cancellable sleep
     {
         let eng = Arc::clone(&engine);
@@ -1108,6 +1141,20 @@ fn build_pilot_module(
 
     // pilot.solver (direct gakumas-engine seedlock-fast / open-gnrpa + stateful ExamSession)
     let solver_tbl = lua.create_table()?;
+    {
+        let eng = Arc::clone(&engine);
+        solver_tbl.set(
+            "choose_card",
+            lua.create_async_function(move |lua, req: Table| {
+                let eng = Arc::clone(&eng);
+                async move {
+                    let request = serde_json::to_value(&req).map_err(mlua::Error::external)?;
+                    let result = eng.choose_card(request).await.map_err(mlua::Error::external)?;
+                    lua.to_value(&result)
+                }
+            })?,
+        )?;
+    }
     {
         let eng = Arc::clone(&engine);
         solver_tbl.set(
@@ -1711,6 +1758,139 @@ mod tests {
             assert(run("changed",true).error:match("IDOL_SELECT_NOT_APPLIED") and attempts == 2)
             assert(run("no_transition",true).error == "confirm_idol_timeout" and clicked)
         "#).exec().unwrap();
+    }
+
+    #[tokio::test]
+    async fn produce_deck_decisions_preserve_offers_without_changing_actions() {
+        let tmp = std::env::temp_dir().join(format!("pilot_deck_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let cfg = PilotConfig {
+            runs_dir: tmp.join("runs"),
+            data_dir: tmp.join("data"),
+            config_dir: tmp.join("config"),
+            master_pack_path: tmp.join("data/missing.gkmp"),
+            ..PilotConfig::default()
+        };
+        let mock = Arc::new(MockBackend::new());
+        mock.set_response("produce_state", json!({
+            "stepNumber": 7, "idolCardId": "idol", "producePoint": 130, "drinks": [],
+            "deckContext": {
+                "cards": [{"id":"A","upgradeCount":1,"number":3,"deleted":false},
+                          {"id":"A","upgradeCount":0,"number":4,"deleted":true}],
+                "items": [{"id":"item","fireCount":1}], "supportCards": [],
+                "forecast": {"producerLevel":73, "excludedCardIds":[], "disabledCardIds":["before"],
+                    "memoryCards":[{"slot":1,"phase":"EndAuditionMid","valid":true,"id":"late","upgradeCount":1,"customizeGrowEffectIds":["grow"]}]},
+                "remaining": {"8":["Shop|shop","LessonVocalSp|lesson"]}, "errors":[]
+            }
+        })).await;
+        mock.set_response("produce_reward_action", json!({"message":"reward receive requested (slot=2)"})).await;
+        mock.set_response("produce_shop_buy", json!({"message":"produce shop buy clicked"})).await;
+        mock.set_response("produce_advance", json!({"message":"nothing to advance"})).await;
+        let eng = PilotEngine::new(cfg, mock.clone(), HandoffMode::CliFailFast).unwrap();
+        let runner = LuaRunner::new(
+            eng.clone(),
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts"),
+        );
+        let run_id = eng.tracer().current_run_id();
+        runner.eval_snippet(r#"
+            local config = require("produce.config")
+            local h = require("produce.handlers")
+            pilot.sleep = function() end
+            pilot.wait.loading_done = function() end
+            pilot.wait.event = function() end
+            local function run(cfg)
+                local reward = {active=true, rewardType="Mixed", skipVisible=true, rewards={
+                    {index=1, cardId="common", cardRarity="R", recommended=true},
+                    {index=2, cardId="rare", cardRarity="Ssr", cardUpgradeCount=1}
+                }}
+                local function reward_attempt(offer, reads)
+                    pilot.read.produce_reward = function() return table.remove(reads,1) end
+                    assert(h.handle_reward(offer,cfg,h.read_decision_state(cfg,offer)))
+                end
+                local ready = {active=true, receiveEnabled=true}
+                reward_attempt(reward,{ready})
+                reward_attempt(reward,{{active=true,receiveEnabled=false,skipVisible=true},ready})
+                reward_attempt({rewardType="ProduceCard",rerollEnabled=true,
+                                rewards={{index=1,cardId="weak",cardRarity="N"}}},{})
+                reward_attempt({rewardType="ProduceDrink",rewards={{index=1,drinkId="drink",
+                                resourceType="ProduceDrink",drinkRarity="Sr"}}},{ready})
+                local shop = {producePoint=130, remainRerollCount=2, items={
+                    {index=0,position=1,resourceType="ProduceCard",resourceId="sale",
+                     price=90,discount=true,upgradeCount=1,rarity="Sr"},
+                    {index=1,resourceType="ProduceCard",resourceId="locked",price=5,locked=true,discount=true},
+                    {index=2,resourceType="ProduceCard",resourceId="gone",price=5,purchased=true,discount=true},
+                    {index=3,resourceType="ProduceDrink",resourceId="drink",price=99}
+                }}
+                local confirm = true
+                pilot.state = function()
+                    if confirm then
+                        confirm = false
+                        return {layersActive=true,topLayer="ShopConfirm"}
+                    end
+                    return {}
+                end
+                assert(h.handle_shop(shop,cfg,h.read_decision_state(cfg)))
+                shop.producePoint = 129 -- no longer affordable after the 40 PP reserve
+                assert(h.handle_shop(shop,cfg,h.read_decision_state(cfg)))
+            end
+            run(config.resolve({},{}))
+            run(config.resolve({recordDeckDecisions=false},{}))
+            return true
+        "#, false).await.unwrap();
+
+        let calls = mock.recorded_calls().await;
+        let (on, off) = calls.split_at(calls.len() / 2);
+        let actions = |calls: &[(String, Value)]| {
+            calls.iter().filter(|(m, _)| m != "produce_state").cloned().collect::<Vec<_>>()
+        };
+        assert_eq!(actions(on), actions(off));
+        assert!(off.iter().all(|(_, p)| p.get("includeDeckContext").is_none()));
+        assert_eq!(on.iter().filter(|(_, p)| p["includeDeckContext"] == true).count(), 5);
+        assert!(on.iter().filter(|(_, p)| p["includeDeckContext"] == true)
+            .all(|(_, p)| p["includeDeckForecast"] == true));
+        assert!(on.iter().any(|(m, p)| m == "produce_shop_buy" && *p == json!({"index":0})));
+        assert!(on.iter().all(|(m, _)| m != "produce_deck_decision"));
+
+        let trace = fs::read_to_string(tmp.join("runs").join(&run_id).join("steps.jsonl")).unwrap();
+        let rows: Vec<Value> = trace.lines()
+            .map(|s| serde_json::from_str::<Value>(s).unwrap())
+            .filter(|step| step["method"] == "produce_deck_decision")
+            .map(|mut step| {
+                assert_eq!(step["runId"], run_id);
+                step["params"].take()
+            })
+            .collect();
+        assert_eq!(rows.len(), 5, "one observation per card reward/shop, none for drinks or opt-out");
+        assert_eq!(rows[0]["offer"]["rewards"][0]["cardId"], "common");
+        assert_eq!(rows[0]["scores"][1]["score"], 52);
+        assert_eq!(rows[0]["indexBase"], 1);
+        assert_eq!(rows[0]["decision"]["action"], "take");
+        assert_eq!(rows[0]["decision"]["index"], 2);
+        assert_eq!(rows[1]["bestIndex"], 2);
+        assert_eq!(rows[1]["decision"]["action"], "skip");
+        assert_eq!(rows[1]["decision"]["index"], 0);
+        assert_eq!(rows[2]["decision"]["action"], "reroll");
+        let shop = &rows[3];
+        assert_eq!(shop["source"], "shop");
+        assert_eq!(shop["state"]["deckContext"]["cards"][1]["deleted"], true);
+        assert_eq!(shop["state"]["deckContext"]["items"][0]["id"], "item");
+        assert_eq!(shop["state"]["deckContext"]["remaining"]["8"][0], "Shop|shop");
+        for row in [&rows[0], shop] {
+            let forecast = &row["state"]["deckContext"]["forecast"];
+            assert_eq!(forecast["memoryCards"][0]["customizeGrowEffectIds"][0], "grow");
+            assert_eq!(forecast["excludedCardIds"], json!([]));
+        }
+        assert_eq!(shop["offer"]["producePoint"], 130);
+        assert_eq!(shop["offer"]["items"][1]["locked"], true);
+        assert_eq!(shop["offer"]["items"][2]["purchased"], true);
+        assert_eq!(shop["decision"]["index"], 0);
+        assert_eq!(shop["decision"]["price"], 90);
+        assert_eq!(shop["decision"]["buyClicked"], true);
+        assert_eq!(shop["decision"]["confirmRequested"], true);
+        assert_eq!(rows[4]["offer"]["producePoint"], 129);
+        assert_eq!(rows[4]["decision"]["action"], "leave");
+        assert_eq!(rows[4]["scores"], json!([]));
+        fs::remove_dir_all(tmp).unwrap();
     }
 
     #[tokio::test]

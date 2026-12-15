@@ -2,6 +2,7 @@
 -- Can be run standalone via `gkpilot run produce/exam_loop.lua` or invoked from `run_produce.lua`.
 
 local config = require("produce.config")
+local observations = require("produce.observations")
 
 local M = {}
 
@@ -63,9 +64,66 @@ function M.build_solve_opts(ex, cfg, args)
     return opts, { phase = phase, isLesson = is_lesson, stepType = step_type }
 end
 
+local SKIP_PATH = "ScreenCanvas/ContentArea/ExamUserContents/ExamTurnEndButtonView/FooterImage/SkipButton"
+
+local function same_cards(a, b)
+    if a == b then return true end
+    if not a or not b or #a ~= #b then return false end
+    for i, c in ipairs(a) do
+        if c.id ~= b[i].id or c.guid ~= b[i].guid then return false end
+    end
+    return true
+end
+
+-- An event/timeout is not an acknowledgement. Ignore animations and transient
+-- button visibility, but allow extra plays, drink use and new selection prompts
+-- within a turn even when the score has not changed.
+local function same_prompt(a, b)
+    if a.currentTurn ~= b.currentTurn or a.turnCardPlayCount ~= b.turnCardPlayCount
+        or a.examCardPlayCount ~= b.examCardPlayCount or a.score ~= b.score
+        or a.stamina ~= b.stamina or a.block ~= b.block then return false end
+    local x, y = a.selectOverlay, b.selectOverlay
+    if (x and x.active) ~= (y and y.active) then return false end
+    if x and x.active and (x.description ~= y.description or x.min ~= y.min
+        or x.max ~= y.max or not same_cards(x.cards, y.cards)) then return false end
+    return same_cards(a.hand, b.hand) and same_cards(a.drinks, b.drinks)
+end
+
+local function request_end(expected)
+    -- Planning can take seconds. A turn may have advanced automatically, or
+    -- an extra play may now be offered under SKIP instead of the normal end.
+    local live = pilot.read.exam_state()
+    if not live or not live.active or not live.isInitialized or live.isBusy or live.isCommandPlaying
+        or live.isInProgress == false or (live.currentTurn or 0) < 1
+        or (live.selectOverlay and live.selectOverlay.active) or not same_prompt(expected, live) then
+        return false, "turn not ready or changed while planning"
+    end
+    local st = pilot.state()
+    if st.loading or st.layersActive or st.screen ~= "exam" then
+        return false, "exam not in foreground"
+    end
+    if live.isShowTurnEndButton then
+        local out = pilot.act.exam_end_turn()
+        local msg = tostring(out and out.message or "")
+        return msg:find("^ended turn via ") ~= nil, msg
+    end
+    -- IsShowTurnEndButton=false makes ExamEndTurn reject the request. Only
+    -- the active exam footer can substitute; never use an unscoped skip.
+    local found = pilot.read.find({ pattern = "SkipButton" })
+    for _, node in ipairs(found and found.matches or {}) do
+        if node.active and node.path == SKIP_PATH then
+            local out = pilot.act.click_path({ path = SKIP_PATH })
+            local msg = tostring(out and out.message or "")
+            return msg:find("^clicked") ~= nil, msg
+        end
+    end
+    return false, "no active turn end or exam SKIP button"
+end
+
 function M.run(ctx)
     local args = (ctx and ctx.args) or {}
     local cfg = config.resolve(args, nil)
+    local trace = (ctx and ctx.trace) or observations.new(cfg)
 
     pilot.solver.exam_session_reset()
     pilot.log(string.format("[exam] starting Open-GNRPA (budget=%dms)", cfg.solverBudgetMs))
@@ -75,6 +133,10 @@ function M.run(ctx)
     local waitInitTicks = 0
     local lastTurn = -1
     local finalResult = nil
+    local opened = false
+    local lastResult
+    local pending, lastOp, lastReply
+    local unchanged = 0
 
     for step = 1, cfg.maxExamActions do
         pilot.recover()
@@ -83,7 +145,8 @@ function M.run(ctx)
         local curSt = pilot.state()
         if curSt.layersActive and curSt.topLayer and curSt.topLayer ~= "(none)" then
             local layer = tostring(curSt.topLayer)
-            if layer:find("ProduceDrinkConfirmSheet") or layer:find("TurnEndConfirm") or layer:find("SimpleSheet") then
+            if layer:find("ProduceDrinkConfirmSheet") or layer:find("TurnEndConfirm")
+                or (pending and lastOp == "end" and layer:find("SkipConfirm")) or layer:find("SimpleSheet") then
                 pilot.log("[exam] confirming foreground sheet: " .. layer)
                 pilot.act.sheet_confirm()
                 pilot.sleep(500)
@@ -92,6 +155,7 @@ function M.run(ctx)
 
         -- Check if audition result screen appeared
         local res = pilot.read.exam_result()
+        lastResult = res
         if res and res.active then
             finalResult = res
             pilot.log(string.format(
@@ -105,7 +169,11 @@ function M.run(ctx)
         local selectActive = ex and ex.selectOverlay and ex.selectOverlay.active
         local handCount = ex and ex.hand and #ex.hand or 0
 
+        if opened and trace.exam and ex and ex.active and type(ex.score) == "number" then
+            trace.exam.lastObservedScore = ex.score
+        end
         if not ex or not ex.active then
+            if opened then trace:exam_result(res) end
             idleTicks = idleTicks + 1
             if idleTicks >= 4 then
                 pilot.log("[exam] exam screen no longer active; exiting exam loop")
@@ -129,10 +197,23 @@ function M.run(ctx)
             end)
             if not ok then pilot.sleep(500) end
             if waitInitTicks >= 12 then
-                pilot.warn("[exam] opening transition stalled >12 ticks; tapping SkipButton if present")
-                pilot.act.click_path({ path = "ScreenCanvas/ContentArea/ExamUserContents/ExamTurnEndButtonView/FooterImage/SkipButton" })
+                pilot.handoff("exam_opening_stalled", "考试尚未初始化，请检查开场界面后继续；未点击回合 SKIP。")
                 waitInitTicks = 0
-                pilot.sleep(800)
+            end
+        elseif pending and same_prompt(pending, ex) then
+            -- Don't advance the cached plan, resubmit an uncertain action or
+            -- spend another solver budget on the same unchanged input.
+            unchanged = unchanged + 1
+            if unchanged >= 8 then
+                pilot.handoff("exam_action_stalled", string.format(
+                    "第 %d 回合执行 %s 后局面未变化（%s），请手动推进后继续。",
+                    ex.currentTurn or 0, lastOp, lastReply))
+                -- Resuming alone is not evidence that an uncertain click failed.
+                -- Keep the pending prompt until the player or the game advances.
+                pilot.solver.exam_session_reset()
+                unchanged = 0
+            else
+                pilot.sleep(300)
             end
         elseif handCount == 0 and not selectActive and not ex.isShowTurnEndButton then
             -- Between turns / drawing animation in progress
@@ -140,6 +221,8 @@ function M.run(ctx)
         else
             idleTicks = 0
             waitInitTicks = 0
+            unchanged = 0
+            pending = nil
             if (ex.currentTurn or 0) ~= lastTurn then
                 lastTurn = ex.currentTurn or 0
                 pilot.log(string.format(
@@ -150,13 +233,17 @@ function M.run(ctx)
             end
 
             -- Determine objective (`targetScore`) and drink policy (`useDrinks`) for Lesson / Midterm / Final
-            local step_opts = M.build_solve_opts(ex, cfg, args)
+            local step_opts, meta = M.build_solve_opts(ex, cfg, args)
+            if not opened then
+                trace:exam_start(ex, meta, step_opts)
+                opened = true
+            end
             local target_score = step_opts.targetScore
 
             -- Solve via stateful `ExamSession` (upstream `OpenGnrpaSession` with `SearchObjective`)
-            local dec = pilot.solver.exam_session_step(ex, step_opts)
+            local dec = pilot.solver.exam_session_step(ex, step_opts) or {}
 
-            local action = dec and dec.action or { "end" }
+            local action = dec.action or {}
             local op = action[1]
             local drift = (type(dec.raw) == "table" and dec.raw.driftReason) and (" drift=" .. tostring(dec.raw.driftReason)) or ""
             local stam_info = (type(dec.raw) == "table" and type(dec.raw.stamina) == "number")
@@ -175,16 +262,17 @@ function M.run(ctx)
                 drift
             ))
 
+            pending, lastOp = ex, format_action(action)
             if op == "play" then
                 local idx = tonumber(action[2]) or 0
                 local out = pilot.act.exam_play({ index = idx })
                 actionsTaken = actionsTaken + 1
-                pilot.log("[exam] -> " .. tostring(out and out.message or "played"))
+                lastReply = tostring(out and out.message or "played")
             elseif op == "drink" then
                 local idx = tonumber(action[2]) or 0
                 local out = pilot.act.exam_drink({ index = idx })
                 actionsTaken = actionsTaken + 1
-                pilot.log("[exam] -> " .. tostring(out and out.message or "drank"))
+                lastReply = tostring(out and out.message or "drank")
                 -- Confirm ProduceDrinkConfirmSheetPresenter if the game opens a drink-use dialog
                 pilot.sleep(350)
                 local stAfterDrink = pilot.state()
@@ -201,21 +289,20 @@ function M.run(ctx)
                     local indices = action[2] or { 0 }
                     local out = pilot.act.exam_select_cards({ indices = indices })
                     actionsTaken = actionsTaken + 1
-                    pilot.log("[exam] -> " .. tostring(out and out.message or "selected"))
+                    lastReply = tostring(out and out.message or "selected")
                 else
-                    pilot.log("[exam] select overlay already closed before confirm")
+                    lastReply = "select overlay already closed before confirm"
                 end
             elseif op == "end" then
-                local out = pilot.act.exam_end_turn()
-                actionsTaken = actionsTaken + 1
-                pilot.log("[exam] -> " .. tostring(out and out.message or "end turn"))
-                -- If a turn-end confirmation sheet pops up, confirm it cleanly
-                pilot.sleep(350)
-                pilot.act.sheet_confirm()
+                local sent
+                sent, lastReply = request_end(ex)
+                if sent then actionsTaken = actionsTaken + 1 end
+                -- Confirm only an observed turn sheet on the next tick.
             else
-                pilot.warn("[exam] unknown action op: " .. tostring(op))
-                pilot.sleep(500)
+                lastReply = "unknown action op: " .. tostring(op)
+                pilot.warn("[exam] " .. lastReply)
             end
+            pilot.log("[exam] -> " .. lastReply)
 
             -- Wait for animation completion via event push (`exam_turn_ready`)
             local waited = pcall(function()
@@ -227,6 +314,11 @@ function M.run(ctx)
         end
     end
 
+    if opened then
+        trace:exam_result(lastResult)
+        -- The outer loop can still observe a late result after this screen disappears.
+        if not (ctx and ctx.trace) then trace:flush_exam() end
+    end
     return {
         ok = true,
         actionsTaken = actionsTaken,

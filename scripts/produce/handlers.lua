@@ -288,10 +288,227 @@ end
 
 M.score_reward = score_reward
 
-function M.handle_reward(rw, cfg, ps)
+-- CardId, DrinkId and ItemId can all be aliases for the same resource.
+-- A typed row wins over aliases and over the heading of a mixed offer.
+local function reward_kind(r, heading)
+    local rt = r.resourceType
+    if not rt or rt == "" or rt == "Unknown" or rt == "Mixed" then
+        local id = r.id or ""
+        if id:find("^pitem_") then return "item" end
+        if id:find("^pdrink_") then return "drink" end
+        if id:find("^p_card%-") then return "reward" end
+        rt = heading
+    end
+    if rt == "ProduceCard" or rt == "IdolCardProduceCard" or rt == "SupportCardProduceCard" then
+        return "reward"
+    end
+    if rt == "ProduceItem" then return "item" end
+    if rt == "ProduceDrink" then return "drink" end
+    if not rt or rt == "" or rt == "Mixed" or rt == "Unknown" then
+        local card = r.cardId or ""
+        if card:find("^pitem_") then return "item" end
+        if card ~= "" and not card:find("^pdrink_") then return "reward" end
+    end
+end
+
+local function offer_kind(rw)
+    local kind
+    for _, r in ipairs(rw.rewards or {}) do
+        local k = reward_kind(r, rw.rewardType)
+        if k == "reward" then return k end
+        if k == "item" then kind = k end
+    end
+    return kind
+end
+
+local function same_offer(a, b)
+    if a.rewardType ~= b.rewardType or #a.rewards ~= #(b.rewards or {}) then return false end
+    for i, r in ipairs(a.rewards) do
+        local s = b.rewards[i]
+        if r.index ~= s.index or r.resourceType ~= s.resourceType or r.id ~= s.id
+            or r.cardId ~= s.cardId or r.cardUpgradeCount ~= s.cardUpgradeCount
+            or r.itemId ~= s.itemId or r.drinkId ~= s.drinkId or r.quantity ~= s.quantity then
+            return false
+        end
+    end
+    return true
+end
+
+-- A temporarily invisible view is NOT proof that the request completed. Only
+-- suppress the same submitted selection, never a fresh unselected roll of the
+-- same cards. `cfg` is resolved per run; this guard also runs without logging.
+local function awaiting_dismissal(cfg, rw, ps)
+    local last = cfg._submittedReward
+    if not last then return false end
+    if last.step == (ps and ps.stepNumber) and same_offer(last.offer, rw) then
+        if last.index == 0 then
+            if rw.skipChecked or rw.selectStatus == "Skip" then return true end
+        elseif last.index == rw.selectedIndex and rw.selectStatus == "Selected" then
+            return true
+        end
+    end
+    cfg._submittedReward = nil
+    return false
+end
+
+local function card_menu(rw)
+    if not rw or not rw.active or rw.rewardType ~= "ProduceCard" or #(rw.rewards or {}) == 0 then
+        return false
+    end
+    for _, r in ipairs(rw.rewards) do
+        if r.resourceType ~= "ProduceCard" then return false end
+    end
+    return true
+end
+
+local function fresh(rw)
+    if rw.selectStatus ~= "None" or (rw.selectedIndex or 0) ~= 0 or rw.skipChecked then return false end
+    for _, r in ipairs(rw.rewards) do
+        if r.selected then return false end
+    end
+    return true
+end
+
+local function selected(rw, index)
+    return rw.selectStatus == "Selected" and rw.selectedIndex == index and not rw.skipChecked
+end
+
+local function before_final(ps)
+    if ps.stepType == "AuditionFinal" or ps.status == "Finished" then return false end
+    local days = ps.deckContext and ps.deckContext.remaining
+    assert(type(days) == "table" and ps.stepNumber, "Mean requires the remaining produce schedule")
+    for day, options in pairs(days) do
+        if tonumber(day) > ps.stepNumber then
+            for _, option in ipairs(options) do
+                if option == "AuditionFinal|exam" then return true end
+            end
+        end
+    end
+    return false
+end
+
+local function same_step(ps, live)
+    return live and live.inProgress ~= false and live.status ~= "Finished" and (not live.error or live.error == "")
+        and live.stepNumber == ps.stepNumber and live.stepType == ps.stepType and live.stepId == ps.stepId
+        and live.produceId == ps.produceId and live.idolCardId == ps.idolCardId
+end
+
+local function mean_card(choice, rewards)
+    local index = choice.index
+    assert(type(index) == "number" and index > 0 and math.tointeger(index), "Invalid Mean reward index")
+    local card
+    for _, r in ipairs(rewards) do
+        if r.index == index then
+            assert(not card, "Duplicate reward index")
+            card = r
+        end
+    end
+    local id = card and (card.cardId ~= "" and card.cardId or card.id)
+    assert(id and id ~= "" and id == choice.cardId and (card.cardUpgradeCount or 0) == choice.upgradeCount,
+        "Mean recommendation does not match the offered card")
+    return card
+end
+
+function M.read_decision_state(cfg, rw)
+    -- No rw means a shop: keep even the opportunities where we pass or buy a drink.
+    if (cfg.recordDeckDecisions and (not rw or offer_kind(rw)))
+        or (cfg.useDeckSolver and card_menu(rw) and fresh(rw)) then
+        return pilot.read.produce_state({ includeDeckContext = true, includeDeckForecast = true })
+    end
+    return pilot.read.produce_state()
+end
+
+-- Lua 5.4 closes this once per handler invocation, including early returns.
+-- The offer/state are the original pre-action tables, never a post-click read.
+local capture_mt = {
+    __close = function(row, err)
+        if err ~= nil then row.interrupted = true end
+        local ok, reason = pcall(pilot.record_deck_decision, row)
+        if not ok then pilot.warn("[produce.deck] recording failed: " .. tostring(reason)) end
+    end,
+}
+
+local function capture(source, offer, ps)
+    return setmetatable({
+        version = 2, source = source, state = ps, offer = offer,
+        contextMissing = type(ps and ps.deckContext) ~= "table",
+        indexBase = source == "shop" and 0 or 1,
+        decision = {}, scores = {},
+    }, capture_mt)
+end
+
+function M.handle_reward(rw, cfg, ps, trace)
+    cfg = cfg or {}
+    if rw.active == false then return false, "inactive reward" end
     local rewards = rw.rewards or {}
     if #rewards == 0 then
         return false, "empty reward list"
+    end
+
+    if awaiting_dismissal(cfg, rw, ps) then
+        pilot.sleep(300)
+        return false, "previously submitted reward still selected"
+    end
+
+    local cards = cfg.useDeckSolver and card_menu(rw)
+    if cards then
+        assert(ps and ps.produceId and ps.produceId ~= "", "Missing produce state for skill-card reward")
+        cards = ps.produceId:match("^produce%-00[4-8]$") ~= nil
+    end
+    -- A selected slot may be a receipt, even if automation just resumed.
+    -- Only finish a selection we staged ourselves and have not submitted.
+    local pending = cfg._pendingCard
+    if pending and (not cards or not same_step(pending.state, ps) or not same_offer(pending.offer, rw)) then
+        cfg._pendingCard = nil
+        pending = nil
+    end
+    if cards and not rw.skipChecked then
+        if pending then
+            if not selected(rw, pending.mean.index) then
+                return false, "waiting for staged skill card"
+            end
+        elseif not fresh(rw) then
+            return false, "skill-card offer is not fresh"
+        end
+    end
+
+    local source = offer_kind(rw)
+    if trace then trace:observe(ps, "before_reward") end
+    local row <close> = cfg.recordDeckDecisions and source and capture(source, rw, ps)
+    local function submit(action, index)
+        if row then
+            local decision = row.decision
+            decision.action = action
+            if action == "receive" then decision.action = index == 0 and "skip" or "take" end
+            decision.index = index
+            decision.request = action
+            decision.message = nil
+        end
+        local result = pilot.act.produce_reward_action({ action = action, index = index })
+        local msg = result and result.message or ""
+        if row then row.decision.message = msg end
+        return msg
+    end
+
+    local function receive(index)
+        local msg = submit("receive", index)
+        local requested = msg:find("^reward receive requested") ~= nil
+        if requested then
+            cfg._pendingCard = nil
+            cfg._submittedReward = { step = ps and ps.stepNumber, offer = rw, index = index }
+        end
+        if row then row.decision.requested = requested end
+        pilot.sleep(500)
+        pcall(function() pilot.wait.loading_done(10000) end)
+        for _ = 1, 10 do
+            local chk = pilot.read.produce_reward()
+            if not chk or not chk.active or not same_offer(rw, chk) then break end
+            pilot.sleep(300)
+        end
+        if requested and trace and row and index ~= 0 then
+            trace:checkpoint(source, row.decision)
+        end
+        return requested, msg
     end
 
     local bestIdx = 1
@@ -299,45 +516,67 @@ function M.handle_reward(rw, cfg, ps)
     local bestName = ""
     for _, r in ipairs(rewards) do
         local sc = score_reward(r, cfg, rw.drinkLimitWarning, ps)
+        if row then row.scores[#row.scores + 1] = { index = r.index or 1, score = sc } end
         if sc > bestScore then
             bestScore = sc
             bestIdx = r.index or 1
             bestName = r.name or r.cardId or r.drinkId or "?"
         end
     end
+    if row then
+        row.mean = pending and pending.mean
+        row.bestIndex = pending and pending.mean.index or bestIdx
+    end
     -- Only reroll skill-card rewards when all offered choices are very weak (e.g. only N / trouble cards)
     local isCardReward = tostring(rw.rewardType or ""):find("Card") ~= nil
-    if isCardReward and bestScore < 11 and rw.rerollEnabled then
+    if not pending and isCardReward and bestScore < 11 and rw.rerollEnabled then
         pilot.log(string.format("[produce.reward] best score %.1f too low -> reroll", bestScore))
-        pilot.act.produce_reward_action({ action = "reroll", index = bestIdx })
+        submit("reroll", bestIdx)
         pilot.sleep(700)
         return true, "rerolled reward"
     end
 
     -- If Skip is already checked and ready to confirm, submit it directly (index=0 so we don't re-select a slot)
     if rw.skipChecked and rw.receiveEnabled and rw.receiveReady ~= false then
-        local firstId = (rewards[1] and rewards[1].id) or ""
         pilot.log("[produce.reward] confirming already-checked skip")
-        pilot.act.produce_reward_action({ action = "receive", index = 0 })
-        pilot.sleep(500)
-        pcall(function() pilot.wait.loading_done(10000) end)
-        for _ = 1, 10 do
-            local chk = pilot.read.produce_reward()
-            if not chk or not chk.active then break end
-            local curId = (chk.rewards and chk.rewards[1] and chk.rewards[1].id) or ""
-            if curId ~= firstId then break end
-            pilot.sleep(300)
-        end
-        return true, "confirmed skipped reward"
+        local requested, msg = receive(0)
+        return requested, requested and "confirmed skipped reward" or msg
     end
 
-    pilot.log(string.format("[produce.reward] selecting #%d %s (score=%.1f)", bestIdx, bestName, bestScore))
-    pilot.act.produce_reward_action({ action = "select", index = bestIdx })
-    pilot.sleep(250)
+    if cards and rw.skipChecked then return false, "checked skip not ready" end
 
-    local after = pilot.read.produce_reward()
+    local after
+    if pending then
+        bestIdx, bestName = pending.mean.index, pending.mean.cardId
+        after = rw
+    elseif cards and before_final(ps) then
+        local mean = pilot.solver.choose_card({ state = ps, offer = rw })
+        if row then row.mean = mean end
+        local card = mean_card(mean, rewards)
+        bestIdx = mean.index
+        bestName = card.name and card.name ~= "" and card.name or mean.cardId
+        if row then row.bestIndex = bestIdx end
+        pilot.log(string.format("[produce.reward] Mean recommends #%d %s +%d (samples=%d, %.0fms)",
+            bestIdx, bestName, mean.upgradeCount, mean.samples, mean.elapsedMs))
+        -- The solver yields. Never apply a slot to a different roll, a
+        -- receipt, a user selection or the next step of the same run.
+        local live = pilot.read.produce_state()
+        local offer = pilot.read.produce_reward()
+        if not same_step(ps, live) or not offer or not offer.active or not same_offer(rw, offer)
+            or not fresh(offer) or offer.rerollText ~= rw.rerollText or offer.rerollEnabled ~= rw.rerollEnabled then
+            return false, "skill-card offer changed during Mean solve"
+        end
+        cfg._pendingCard = { state = ps, offer = rw, mean = mean }
+    else
+        pilot.log(string.format("[produce.reward] selecting #%d %s (score=%.1f)", bestIdx, bestName, bestScore))
+    end
+
+    if not pending then
+        submit("select", bestIdx)
+        pilot.sleep(250)
+        after = pilot.read.produce_reward()
+    end
     if after and after.active then
-        local firstId = (after.rewards and after.rewards[1] and after.rewards[1].id) or ""
         if after.receiveEnabled and after.receiveReady == false then
             for _ = 1, 6 do
                 pilot.sleep(250)
@@ -348,43 +587,231 @@ function M.handle_reward(rw, cfg, ps)
             end
         end
         if after and after.active then
+            local staged = cfg._pendingCard
+            if (staged or after.rewards) and not same_offer(rw, after) then
+                return false, "offer changed during selection"
+            end
+            if staged and (not same_step(ps, pilot.read.produce_state())
+                or not (selected(after, bestIdx) or (after.receiveEnabled == false and fresh(after)))) then
+                return false, "skill-card selection changed"
+            end
             if after.receiveEnabled and after.receiveReady ~= false then
-                pilot.act.produce_reward_action({ action = "receive", index = bestIdx })
-                pilot.sleep(500)
-                pcall(function() pilot.wait.loading_done(10000) end)
-                -- Wait for this reward offer view to dismiss or change so we never double-submit receive (Error 1001)!
-                for _ = 1, 10 do
-                    local chk = pilot.read.produce_reward()
-                    if not chk or not chk.active then break end
-                    local curId = (chk.rewards and chk.rewards[1] and chk.rewards[1].id) or ""
-                    if curId ~= firstId then break end
-                    pilot.sleep(300)
+                if row then
+                    for _, r in ipairs(rewards) do
+                        if r.index == bestIdx then
+                            row.decision.resourceType = r.resourceType or rw.rewardType
+                            row.decision.resourceId = staged and staged.mean.cardId or r.id or r.cardId or r.itemId
+                            break
+                        end
+                    end
                 end
-                return true, "received reward #" .. tostring(bestIdx) .. " " .. bestName
+                local requested, msg = receive(bestIdx)
+                return requested, requested and ("requested reward #" .. tostring(bestIdx) .. " " .. bestName) or msg
             elseif after.receiveEnabled == false and after.skipVisible and after.skipReady ~= false then
                 pilot.log("[produce.reward] receive disabled -> toggling skip & confirming (index=0)")
-                pilot.act.produce_reward_action({ action = "skip", index = 0 })
+                submit("skip", 0)
                 pilot.sleep(250)
                 local afterSkip = pilot.read.produce_reward()
-                if afterSkip and afterSkip.active and afterSkip.receiveEnabled and afterSkip.receiveReady ~= false then
-                    pilot.act.produce_reward_action({ action = "receive", index = 0 })
+                if afterSkip and afterSkip.active and afterSkip.receiveEnabled and afterSkip.receiveReady ~= false
+                    and (not (staged or afterSkip.rewards) or same_offer(rw, afterSkip))
+                    and (not staged or ((afterSkip.skipChecked or afterSkip.selectStatus == "Skip")
+                        and same_step(ps, pilot.read.produce_state()))) then
+                    local requested, msg = receive(0)
+                    return requested, requested and "skipped unreceivable reward" or msg
                 end
-                pilot.sleep(500)
-                pcall(function() pilot.wait.loading_done(10000) end)
-                for _ = 1, 10 do
-                    local chk = pilot.read.produce_reward()
-                    if not chk or not chk.active then break end
-                    local curId = (chk.rewards and chk.rewards[1] and chk.rewards[1].id) or ""
-                    if curId ~= firstId then break end
-                    pilot.sleep(300)
-                end
-                return true, "skipped unreceivable reward"
+                return false, "skip not ready"
             else
                 return false, "reward button not ready"
             end
         end
     end
     return true, "reward selected"
+end
+
+local function selector_indices(sel, upgrade, cfg)
+    local count = math.max(1, tonumber(sel.min) or 1)
+    local indices = {}
+    if not upgrade then
+        for i, c in ipairs(sel.cards) do
+            if not c.restricted then indices[#indices + 1] = i - 1 end
+            if #indices == count then return indices end
+        end
+        return nil
+    end
+
+    -- The overlay sorts the deck independently and includes greyed-out
+    -- cards. Inventory supplies rarity, never the index or CanCustomize.
+    local inventory = pilot.read.produce_cards()
+    local rarity = {}
+    for _, c in ipairs(inventory and inventory.cards or {}) do
+        if not c.deleted and c.upgradeCount == 0 and c.category ~= "Trouble" and c.produceCardId then
+            rarity[c.produceCardId] = c.rarity
+        end
+    end
+    local candidates = {}
+    for i, c in ipairs(sel.cards) do
+        if not c.restricted and c.upgradeCount == 0 and rarity[c.id] then
+            candidates[#candidates + 1] = {
+                index = i - 1, selected = c.selected == true,
+                score = score_reward({ cardRarity = rarity[c.id] }, cfg),
+            }
+        end
+    end
+    if #candidates < count then return nil end
+    table.sort(candidates, function(a, b)
+        if a.selected ~= b.selected then return a.selected end
+        if a.score ~= b.score then return a.score > b.score end
+        return a.index < b.index
+    end)
+    for i = 1, count do indices[i] = candidates[i].index end
+    return indices
+end
+
+local function selector_foreground(layer)
+    local st = pilot.state()
+    return st.layersActive and st.topLayer == layer and not st.loading and not st.errorSheetActive
+end
+
+local function read_upgrade(layer, sel, indices)
+    if not selector_foreground(layer) then return nil end
+    local ex = pilot.read.exam_state()
+    local grid = ex and not ex.active and ex.selectOverlay
+    if not grid or not grid.active or grid.selectorId ~= sel.selectorId or grid.min ~= sel.min
+        or grid.max ~= sel.max or not grid.cards then return nil end
+    for _, i in ipairs(indices) do
+        local old, now = sel.cards[i + 1], grid.cards[i + 1]
+        if not now or now.restricted or old.id ~= now.id or old.upgradeCount ~= now.upgradeCount then
+            return nil
+        end
+    end
+    return grid
+end
+
+local function confirm_upgrade(layer, sel, indices)
+    -- The first tap can be only a preview. Wait for the client to select
+    -- the requested rows and enable the execute button before submitting.
+    for _ = 1, 6 do
+        pilot.sleep(150)
+        local grid = read_upgrade(layer, sel, indices)
+        if not grid then return "NO_CARD_SELECTOR_ACTIVE" end
+        if grid.upgradeReady then
+            for _, i in ipairs(indices) do
+                if grid.cards[i + 1].selected ~= true then
+                    return "card select NOT confirmed: different card selected"
+                end
+            end
+            local res = pilot.act.exam_select_cards({
+                indices = indices, selectorId = sel.selectorId, confirmSelection = true,
+            })
+            return tostring(res and res.message or "")
+        end
+    end
+    return "card select NOT confirmed: waiting for upgrade preview"
+end
+
+function M.handle_card_selector(layer, sel, cfg, trace)
+    if not sel or not sel.active or not sel.cards or #sel.cards == 0 then
+        return false, "card selector not ready"
+    end
+    local upgrade = layer == "ProduceUpgradeCardSelectorOverlayPresenter"
+    local indices = selector_indices(sel, upgrade, cfg)
+    if not indices then return false, "not enough selectable cards" end
+    trace:checkpoint("before_selector")
+    if not selector_foreground(layer) then return false, "foreground changed before selection" end
+    if upgrade then
+        -- As in the exam loop, the layer can be reported before WaitSelectAsync
+        -- has subscribed. Revalidate the grid after its opening transition.
+        pilot.sleep(450)
+        if not read_upgrade(layer, sel, indices) then return false, "upgrade prompt changed" end
+    end
+    local res = pilot.act.exam_select_cards({ indices = indices, selectorId = sel.selectorId })
+    local msg = tostring(res and res.message or "")
+    if upgrade and msg:find("^card select staged:") then
+        msg = confirm_upgrade(layer, sel, indices)
+    end
+    pilot.log(string.format("[produce] %s [%s] -> %s", layer, table.concat(indices, ","), msg))
+    if msg:find("^card select NOT confirmed") or msg:find("^card select failed:")
+        or msg == "NO_CARD_SELECTOR_ACTIVE" then
+        return false, msg
+    end
+    -- An uncertain reply is not permission to repeat a possibly committed action.
+    pilot.sleep(700)
+    pcall(function() pilot.wait.loading_done(10000) end)
+    trace:checkpoint("card_selector", { layer = layer, indices = indices, overlay = sel, message = msg })
+    return true
+end
+
+-- An exchange or upgrade result can be embedded in either schedule screen.
+-- OverlayButton can stay active but non-interactive while ScreenButton owns input.
+local differenceButton = "ProduceCardDifferenceView(Clone)/ScreenButton"
+local differenceText = "ProduceCardDifferenceView(Clone)/UIContentArea/Message Container/Animation Root/Message Text"
+local dialogButton = "ProduceDialogOverlay/FullScreen/OverlayButton"
+
+local function active_path(name, path)
+    local res = pilot.read.find({ pattern = name })
+    for _, node in ipairs(res and res.matches or {}) do
+        if node.active and (node.path == path
+            or (node.path and node.path:sub(-#path - 1) == "/" .. path)) then
+            return node
+        end
+    end
+end
+
+local function event_foreground(st)
+    return (st.screen == "ScheduleEvent" or st.screen == "ScheduleCustomize")
+        and not st.loading and not st.layersActive and not st.errorSheetActive
+        and (not st.topLayer or st.topLayer == "" or st.topLayer == "(none)")
+end
+
+local function dismiss_difference(path, pointer)
+    local action = pointer and pilot.act.click_path or pilot.act.invoke_callback
+    local out = action({ path = path })
+    local reply = tostring(out and out.message or "")
+    pilot.log("[produce] card result " .. path .. " -> " .. reply)
+    return reply
+end
+
+function M.handle_card_change(st)
+    if not event_foreground(st) or not active_path("ScreenButton", differenceButton) then return false end
+
+    local sentScreen, sentDialog = false, false
+    local disabledDialog, pointer = false, nil
+    local reply = "等待换卡或强化结果"
+    for tick = 1, 14 do
+        pilot.sleep(300)
+        if not event_foreground(pilot.state()) then return true end
+        if not active_path("ScreenButton", differenceButton) then return true end
+        -- A successful dispatch is not proof of dismissal. Wait through
+        -- animation, without repeating a click that may already have landed.
+        if sentDialog or tick == 14 then goto wait end
+        local overlay = not disabledDialog and active_path("OverlayButton", dialogButton)
+        if overlay then
+            -- Shared with rewards and settlement; never act on the mask alone.
+            local label = active_path("Message Text", differenceText)
+            if not label or not label.text or label.text == "" then goto wait end
+        end
+        local path = overlay and dialogButton or differenceButton
+        if not overlay and sentScreen then goto wait end
+        if not event_foreground(pilot.state()) then return true end
+        reply = dismiss_difference(path, pointer == path or (not overlay and not disabledDialog))
+        if reply:find("^blocked:") then
+            -- Unity still lists a disabled overlay in FindMatches. The
+            -- underlying result has a separate, independently guarded button.
+            if overlay and reply:find("CanvasGroup(OverlayButton)", 1, true) then
+                disabledDialog = true
+            elseif not overlay and reply:find("DialogBackBlocking", 1, true) then
+                disabledDialog = false
+            end
+        elseif reply:find("^no wired callback") then
+            pointer = path
+        elseif overlay then
+            sentDialog = true
+        else
+            sentScreen = true
+        end
+        ::wait::
+    end
+    return true, "换卡或强化结果页未关闭，请点按结果页后继续（" .. reply .. "）"
 end
 
 function M.has_ready_event_choice(ev)
@@ -542,15 +969,39 @@ function M.handle_event(ev, ps, cfg)
         end
         pilot.sleep(300)
     end
-    return true, "chose event #" .. tostring(bestIdx)
+    return true, "chose event #" .. tostring(bestIdx), bestIdx
 end
 
-function M.handle_shop(shop, cfg, ps)
+-- Only these replies are emitted before the buy button has been clicked.
+-- A timeout, an unrecognised reply or a missing confirm is not safe to retry.
+local function definitely_not_bought(msg)
+    return msg:find("^SHOP_BUY_DISABLED:") or msg:find("^SHOP_ALREADY_PURCHASED:")
+        or msg:find("^SHOP_ITEM_LOCKED:") or msg:find("^SHOP_SLOT_EMPTY:")
+end
+
+local function still_offered(shop, item)
+    for _, live in ipairs(shop.items or {}) do
+        if live.index == item.index then
+            return not live.purchased and not live.locked and live.resourceType == item.resourceType
+                and live.resourceId == item.resourceId and live.upgradeCount == item.upgradeCount
+                and live.price == item.price
+        end
+    end
+    return false
+end
+
+function M.handle_shop(shop, cfg, ps, trace)
     cfg = cfg or {}
     local pp = shop.producePoint or 0
     local items = shop.items or {}
-    local bought = 0
+    local buyClicked = false
     local reservePP = cfg.shopReservePP or 40
+    if trace then trace:observe(ps, "before_shop") end
+    local row <close> = cfg.recordDeckDecisions and capture("shop", shop, ps)
+    if row then
+        row.reservePP = reservePP
+        row.decision.action = "leave"
+    end
     local isDrinkFull = (ps and ps.isDrinkMax == true) and (type(ps.drinks) == "table" and #ps.drinks > 0)
     local minHeldDrink = isDrinkFull and min_held_drink_score(ps, cfg) or nil
 
@@ -599,6 +1050,7 @@ function M.handle_shop(shop, cfg, ps)
             end
             if want then
                 candidates[#candidates + 1] = { item = it, price = price, priority = priority }
+                if row then row.scores[#row.scores + 1] = { index = it.index, score = priority } end
             end
         end
     end
@@ -610,20 +1062,43 @@ function M.handle_shop(shop, cfg, ps)
         return (a.item.index or 0) < (b.item.index or 0)
     end)
 
-    for _, cand in ipairs(candidates) do
+    local live = shop
+    local drinksBlocked = false
+    for rank, cand in ipairs(candidates) do
         local it = cand.item
         local price = cand.price
-        if price <= (pp - reservePP) then
+        local drink = tostring(it.resourceType):find("Drink", 1, true)
+        if price <= pp - reservePP and not (drink and drinksBlocked)
+            and (live == shop or still_offered(live, it)) then
             pilot.log(string.format(
                 "[produce.shop] buying #%d (pos=%d) [%s] %s (%d PP)",
                 it.index or 0, it.position or 0, tostring(it.rarity or ""), it.name or "?", price
             ))
+            if row then
+                row.attempts = row.attempts or {}
+                row.decision = {
+                    action = "buy", index = it.index or 0, resourceType = it.resourceType,
+                    resourceId = it.resourceId, price = price, confirmRequested = false,
+                }
+                row.attempts[#row.attempts + 1] = row.decision
+            end
             local res = pilot.act.produce_shop_buy({ index = it.index or 0 })
             local msg = tostring(res and res.message or "")
+            local clicked = msg:find("produce shop buy clicked", 1, true) ~= nil
+            if row then
+                row.decision.message = msg
+                row.decision.buyClicked = clicked
+            end
             pilot.log("[produce.shop] -> " .. msg)
-            if not msg:find("produce shop buy clicked") then
+            if not clicked then
                 pilot.sleep(500)
-                break
+                if not definitely_not_bought(msg) then break end
+                if row then row.decision = { action = "leave", reason = "not_purchased" } end
+                if rank == #candidates then break end
+                if drink and isDrinkFull and msg:find("^SHOP_BUY_DISABLED:") then drinksBlocked = true end
+                live = pilot.read.produce_shop()
+                if not live or not live.shopScreenOpen or not live.producePoint or live.producePoint ~= pp then break end
+                goto next_item
             end
             -- Wait for ScheduleShopConfirmSheetPresenter to open cleanly before confirming
             local confirmed = false
@@ -633,7 +1108,9 @@ function M.handle_shop(shop, cfg, ps)
                 if st.errorSheetActive then break end
                 if st.layersActive and tostring(st.topLayer or ""):find("Confirm") then
                     pilot.sleep(350)
+                    if row then row.decision.confirmRequested = true end
                     local cf = pilot.act.sheet_confirm()
+                    if row then row.decision.confirmMessage = cf and cf.message end
                     pilot.log("[produce.shop] confirm -> " .. tostring(cf and cf.message or ""))
                     confirmed = true
                     break
@@ -657,12 +1134,16 @@ function M.handle_shop(shop, cfg, ps)
                     pilot.sleep(500)
                 end
             end
-            bought = bought + 1
-            pp = pp - price
-            if bought >= 1 then break end
+            buyClicked = true
+            if trace and row then
+                local post = trace:checkpoint("shop", row.decision)
+                row.decision.observedPP = post and post.producePoint
+            end
+            break
         end
+        ::next_item::
     end
-    pilot.log(string.format("[produce.shop] exiting shop (bought=%d, remainingPP=%d)", bought, pp))
+    pilot.log("[produce.shop] exiting shop (buyClicked=" .. tostring(buyClicked) .. ")")
     pilot.act.produce_shop_exit()
     pilot.sleep(1000)
     local stExit = pilot.state()
@@ -672,7 +1153,7 @@ function M.handle_shop(shop, cfg, ps)
     end
     pcall(function() pilot.wait.event("state_changed", { timeout_ms = 6000 }) end)
     pcall(function() pilot.wait.loading_done(12000) end)
-    return true, "shop handled (bought=" .. tostring(bought) .. ")"
+    return true, "shop handled (buyClicked=" .. tostring(buyClicked) .. ")"
 end
 
 function M.handle_outing(outing, ps)
@@ -716,41 +1197,79 @@ function M.handle_outing(outing, ps)
     return true, "outing chose " .. tostring(best.type)
 end
 
-function M.handle_customize(cards, forceExit)
-    local phase = tostring((cards and cards.customizePhase) or "unknown")
-    if not forceExit and cards and cards.customizeListReady == false and not cards.overlayOpen
-        and (phase == "select_card" or phase == "transition") then
-        pilot.log("[produce.customize] customize list not ready yet -> waiting")
-        pilot.sleep(450)
-        return false, "customize list not ready"
-    end
-    local remain = (cards and cards.remainingCustomizeCount) or -1
-    local affordable = (cards and cards.affordableCardCount) or 0
-    local idx = 0
-    if forceExit or remain == 0 or (phase == "select_card" and affordable == 0) then
-        idx = -1
-    end
-    pilot.log(string.format("[produce.customize] phase=%s remain=%d affordable=%d idx=%d", phase, remain, affordable, idx))
-    local res = pilot.act.produce_customize_choose({ customizeIndex = idx })
-    local msg = tostring(res and res.message or "")
-    pilot.log("[produce.customize] -> " .. msg)
+local customizeSheets = {
+    SimpleSheetPresenter = true,
+    ScheduleCustomizeExecuteSheetPresenter = true,
+    ProduceCustomizeConfirmSheetPresenter = true,
+    ProduceReferenceConfirmSheetPresenter = true,
+}
 
-    if msg:find("no customize") then
-        pilot.act.produce_shop_exit()
-        pilot.sleep(700)
-    elseif msg:find("execute") or msg:find("go_next") or msg:find("GoNextAsync") or msg:find("completed") then
+function M.handle_customize(cards, progress)
+    local phase = cards.overlayOpen and "overlay" or cards.customizePhase
+    local remain = cards.remainingCustomizeCount or -1
+    local number = cards.selectedCardNumber or 0
+    local level = cards.selectedCustomizeCount or 0
+    if not cards.overlayOpen then
+        if cards.upgradePending then return false, "强化效果尚未结算，等待选卡或强化结果" end
+        if phase ~= "select_card" and phase ~= "select_option" then return false, "customize transitioning" end
+        if remain < 0 or (phase == "select_card" and (not cards.customizeListReady
+            or cards.affordableCardCount == nil)) then return false, "customize not ready" end
+    end
+    -- A reward can open its own selector between the inventory read and
+    -- submission. Never exit, go back or confirm on behalf of that layer.
+    local live = pilot.state()
+    local top = live.topLayer
+    if live.loading or live.errorSheetActive
+        or (cards.overlayOpen and top ~= "ProduceCustomizeCardSelectorOverlayPresenter")
+        or (not cards.overlayOpen and (live.screen ~= "ScheduleCustomize" or live.layersActive
+            or (top and top ~= "" and top ~= "(none)"))) then
+        return false, "customize not in foreground"
+    end
+    -- A successful callback is not proof of progress. Do not toggle the
+    -- same row or pay a second time while the client is still applying it.
+    local pending = progress.pending
+    if pending then
+        local sameCard = pending.phase == phase and pending.cardNumber == number
+        local unchanged = sameCard and pending.level == level and pending.remaining == remain
+            and pending.index == cards.selectCustomizeIndex and pending.recipe == cards.selectedCustomizeId
+            and pending.ready == cards.executeReady
+        if pending.exit or (pending.back and pending.phase == phase)
+            or (pending.execute and sameCard and level <= pending.level) or unchanged then
+            return false, "waiting for " .. pending.message
+        end
+        progress.pending = nil
+    end
+    -- 「あとN枚」 is the budget for distinct cards. A paid card can be
+    -- improved several times even when there are no new slots left.
+    local leave = (phase == "select_card" and cards.affordableCardCount == 0)
+        or (phase == "select_option" and cards.selectableOptionCount == 0 and not cards.executeReady)
+    local params = { phase = phase, cardNumber = number, cardCount = level,
+        remaining = remain, customizeIndex = leave and -1 or 0 }
+    local res = pilot.act.produce_customize_choose(params)
+    local msg = tostring(res and res.message or "")
+    pilot.log(string.format("[produce.customize] phase=%s remain=%d card=%d -> %s", phase, remain, number, msg))
+    if msg:find("^customize scrolling") or msg:find("^no customize") or msg:find("^customize blocked:")
+        or msg == "BUSY_LOADING" or msg == "customize transitioning" then
+        return false, msg
+    end
+    local execute = msg:find("^customize execute clicked") or msg:find("^customize overlay execute requested")
+    local exit = msg:find("^customize go_next clicked")
+    progress.pending = { phase = phase, remaining = remain, cardNumber = number, level = level,
+        index = cards.selectCustomizeIndex, recipe = cards.selectedCustomizeId, ready = cards.executeReady,
+        message = msg, execute = execute, exit = exit, back = msg:find("^customize back clicked") }
+    if execute or exit then
         -- Wait for confirmation sheet (e.g. ProduceReferenceConfirmSheet / exit confirm) or loading
         for _ = 1, 5 do
             pilot.sleep(350)
             local st = pilot.state()
-            if st.errorSheetActive then break end
+            if st.errorSheetActive or st.loading then break end
             if st.layersActive and st.topLayer and st.topLayer ~= "(none)" then
+                if not customizeSheets[st.topLayer] then break end
                 pilot.log("[produce.customize] confirming sheet: " .. tostring(st.topLayer))
                 pilot.act.sheet_confirm()
                 pilot.sleep(700)
                 break
             end
-            if st.loading then break end
         end
         pcall(function() pilot.wait.loading_done(10000) end)
         pilot.sleep(500)

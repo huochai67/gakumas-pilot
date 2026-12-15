@@ -103,7 +103,7 @@ namespace GakumasPilotBridge
                 case "support_upgrade": return Msg(GameActions.SupportUpgrade());
 
                 // Phase 2 (v1.1): Produce & Exam Readers
-                case "produce_state": return ProduceBridge.ReadProduceState();
+                case "produce_state": return ProduceBridge.ReadProduceState(Bool(p, "includeDeckContext"), Bool(p, "includeEvaluation"), Bool(p, "includeDeckForecast"));
                 case "produce_catalog": return ProduceBridge.ReadProduceCatalog();
                 case "produce_prepare_state": return ProduceBridge.ReadProducePrepareState();
                 case "produce_schedule": return ProduceBridge.ReadProduceSchedule();
@@ -136,13 +136,16 @@ namespace GakumasPilotBridge
                 case "produce_shop_reroll": return Msg(ProduceBridge.ProduceShopReroll());
                 case "produce_shop_exit": return Msg(ProduceBridge.ProduceShopExit());
                 case "produce_outing_choose": return Msg(ProduceBridge.ProduceOutingChoose(Str(p, "businessType"), Int(p, "index", 1)));
-                case "produce_customize_choose": return Msg(ProduceBridge.ProduceCustomizeChoose(Int(p, "customizeIndex", 0)));
+                case "produce_customize_choose": return Msg(ProduceBridge.ProduceCustomizeChoose(
+                    Int(p, "customizeIndex"), Str(p, "phase"), Int(p, "cardNumber"), Int(p, "remaining", -1),
+                    Int(p, "cardCount", -1)));
                 case "produce_drink_max_discard": return Msg(ProduceBridge.ProduceDrinkMaxDiscard(IntList(p, "indices"), Int(p, "index", 0), IntList(p, "keepIndices")));
                 case "exam_start": return Msg(ExamBridge.ExamStart());
                 case "exam_play": return Msg(ExamBridge.ExamPlay(Int(p, "index", -1)));
                 case "exam_drink": return Msg(ExamBridge.ExamDrink(Int(p, "index", 0)));
                 case "exam_end_turn": return Msg(ExamBridge.ExamEndTurn());
-                case "exam_select_cards": return Msg(ExamBridge.ExamSelectCards(IntList(p, "indices")));
+                case "exam_select_cards": return Msg(ExamBridge.ExamSelectCards(
+                    IntList(p, "indices"), Int(p, "selectorId"), Bool(p, "confirmSelection")));
 
                 default:
                     throw new InvalidOperationException("unknown bridge method: " + method);

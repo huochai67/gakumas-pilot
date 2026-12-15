@@ -315,7 +315,11 @@ M.defaults = {
     spLessonBonus = 45,
     growthRateWeight = 0.04,
 
-    -- Reward scoring weights (0-LLM heuristic)
+    -- Mean chooses which skill card to take, independently of local steps.jsonl recording.
+    useDeckSolver = true,
+    recordDeckDecisions = true,
+
+    -- Reroll gate and rewards outside the skill-card solver.
     rarityScore = {
         Legend = 55,
         Ssr = 40,

@@ -955,8 +955,7 @@ checksum = "4ef6b89e5b37196644d8796de5268852ff179b44e96276cf4290264843743bb7"
 
 [[package]]
 name = "engine-bench"
-version = "0.5.1"
-source = "git+https://github.com/huochai67/gakumas-engine.git?branch=main#9b9c0871203030ee72efabdbb5fdeabbf029e4f4"
+version = "0.6.0"
 dependencies = [
  "engine-core",
  "engine-corpus",
@@ -969,8 +968,7 @@ dependencies = [
 
 [[package]]
 name = "engine-core"
-version = "0.5.1"
-source = "git+https://github.com/huochai67/gakumas-engine.git?branch=main#9b9c0871203030ee72efabdbb5fdeabbf029e4f4"
+version = "0.6.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -981,8 +979,7 @@ dependencies = [
 
 [[package]]
 name = "engine-corpus"
-version = "0.5.1"
-source = "git+https://github.com/huochai67/gakumas-engine.git?branch=main#9b9c0871203030ee72efabdbb5fdeabbf029e4f4"
+version = "0.6.0"
 dependencies = [
  "cap-std",
  "crossbeam-channel",
@@ -992,6 +989,15 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "zstd",
+]
+
+[[package]]
+name = "engine-deck"
+version = "0.6.0"
+dependencies = [
+ "engine-core",
+ "rayon",
+ "serde",
 ]
 
 [[package]]
@@ -2845,6 +2851,7 @@ dependencies = [
  "dirs 5.0.1",
  "engine-bench",
  "engine-core",
+ "engine-deck",
  "pilot-protocol",
  "serde",
  "serde_json",

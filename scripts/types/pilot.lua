@@ -42,7 +42,7 @@
 ---@field support_list fun(): table
 ---@field layout fun(params?: { includeInactive?: boolean }): table
 ---@field find fun(params: { pattern: string }): table
----@field produce_state fun(): table
+---@field produce_state fun(params?: { includeDeckContext?: boolean, includeDeckForecast?: boolean, includeEvaluation?: boolean }): table
 ---@field produce_schedule fun(): table
 ---@field produce_options fun(): table
 ---@field produce_event fun(): table
@@ -95,15 +95,24 @@
 ---@field produce_shop_reroll fun(): table
 ---@field produce_shop_exit fun(): table
 ---@field produce_outing_choose fun(params: { businessType?: string, index?: integer }): table
----@field produce_customize_choose fun(params?: { customizeIndex?: integer }): table
+---@field produce_customize_choose fun(params: { customizeIndex: integer, phase: string, cardNumber: integer, cardCount: integer, remaining: integer }): table
 ---@field produce_drink_max_discard fun(params?: { index?: integer }): table
 ---@field exam_start fun(): table
 ---@field exam_play fun(params?: { index?: integer }): table
 ---@field exam_drink fun(params: { index: integer }): table
 ---@field exam_end_turn fun(): table
----@field exam_select_cards fun(params: { indices: integer[] }): table
+---@field exam_select_cards fun(params: { indices: integer[], selectorId?: integer, confirmSelection?: boolean }): table
+
+---@class PilotCardChoice
+---@field index integer One-based reward slot, not an offset into scores.
+---@field cardId string
+---@field upgradeCount integer
+---@field samples integer
+---@field elapsedMs number
+---@field scores {index: integer, mean: number}[]
 
 ---@class PilotSolver
+---@field choose_card fun(req: { state: table, offer: table }): PilotCardChoice
 ---@field solve_exam fun(req: { mode?: string, budgetMs?: integer, threads?: integer, openingJson?: table, obs?: table, loadout?: table }): table
 ---@field exam_session_reset fun()
 ---@field exam_session_info fun(): table
@@ -144,6 +153,11 @@
 ---@class PilotApi
 ---@field log fun(...: any)
 ---@field warn fun(...: any)
+---@field record_deck_decision fun(decision: table)
+---@field record_deck_change fun(change: table)
+---@field record_exam_start fun(snapshot: table)
+---@field record_exam_result fun(result: table)
+---@field record_produce_evaluation fun(evaluation: table)
 ---@field sleep fun(ms: integer)
 ---@field state fun(): GameSnapshot
 ---@field call fun(method: string, params?: table, opts?: { timeout_ms?: integer, confirm_danger?: boolean }): any

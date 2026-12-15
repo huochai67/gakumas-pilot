@@ -9,6 +9,7 @@ publish.workspace = true
 pilot-protocol.workspace = true
 engine-core.workspace = true
 engine-bench.workspace = true
+engine-deck.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

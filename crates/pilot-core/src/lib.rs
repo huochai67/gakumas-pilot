@@ -1,6 +1,7 @@
 pub mod backend;
 pub mod config;
 pub mod control;
+mod deck;
 pub mod engine;
 pub mod error;
 pub mod guard;

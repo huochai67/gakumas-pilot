@@ -13,6 +13,7 @@ use tracing::{info, warn};
 
 use crate::backend::GameBackend;
 use crate::config::PilotConfig;
+use crate::deck;
 use crate::error::{PilotError, PilotResult};
 use crate::guard::{ActionRequest, SafetyGuard};
 use crate::master::{MasterManager, MasterMeta};
@@ -177,6 +178,16 @@ impl PilotEngine {
 
     pub fn tracer(&self) -> &Arc<TraceRecorder> {
         &self.tracer
+    }
+
+    /// Observations never initiate a second solve or a bridge command.
+    pub fn record_observation(&self, method: &str, params: Value, summary: String) -> PilotResult<()> {
+        let interrupted = params["interrupted"] == true;
+        self.tracer.record_step(
+            "lua", method, params, !interrupted, 0, &self.state.current(),
+            interrupted.then(|| "DECISION_INTERRUPTED".into()), summary,
+        )?;
+        Ok(())
     }
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<BridgeEvent> {
@@ -601,11 +612,17 @@ impl PilotEngine {
             .await?;
         // A failed table leaves the previous dump on disk. Do not bless it with
         // the new master hash even if the old file still parses.
-        let pool = dump["files"].as_array()
-            .and_then(|files| files.iter().find(|file| file["table"] == "ProduceCardPool"))
-            .ok_or_else(|| PilotError::Master("master_dump omitted ProduceCardPool".into()))?;
-        if let Some(error) = pool.get("error").and_then(Value::as_str) {
-            return Err(PilotError::Master(format!("ProduceCardPool: {error}")));
+        let files = dump["files"].as_array()
+            .ok_or_else(|| PilotError::Master("master_dump omitted files".into()))?;
+        for name in ["ProduceCardPool", "ProduceStepAuditionDifficulty", "ProduceCustomizeItem"] {
+            let table = files.iter().find(|file| file["table"] == name)
+                .ok_or_else(|| PilotError::Master(format!("master_dump omitted {name}")))?;
+            if let Some(error) = table["error"].as_str() {
+                return Err(PilotError::Master(format!("{name}: {error}")));
+            }
+            if table["rows"].as_u64().unwrap_or(0) == 0 {
+                return Err(PilotError::Master(format!("empty master table {name}")));
+            }
         }
         self.master.rebuild_from_dump_dir(
             &abs_dump_dir,
@@ -615,6 +632,27 @@ impl PilotEngine {
                 Some(live_hash)
             },
         )
+    }
+
+    /// Evaluate before dispatch. No access to the exam session or the game
+    /// from the worker, and no historical plan survives a master reload.
+    pub async fn choose_card(&self, request: Value) -> PilotResult<Value> {
+        let start = Instant::now();
+        let solve = async {
+            if self.is_cancelled() {
+                return Err(PilotError::Cancelled);
+            }
+            self.ensure_master_loaded().await?;
+            let master = self.master.master()?;
+            let result = tokio::task::spawn_blocking(move || deck::choose(master, request, start))
+                .await.map_err(|e| PilotError::Solver(format!("deck worker: {e}")))??;
+            if self.is_cancelled() {
+                return Err(PilotError::Cancelled);
+            }
+            Ok(result)
+        };
+        tokio::time::timeout_at((start + Duration::from_secs(10)).into(), solve).await
+            .map_err(|_| PilotError::Solver("card decision timed out".into()))?
     }
 
     pub async fn solve_exam(&self, req: ExamSolveRequest) -> PilotResult<ExamSolveResult> {

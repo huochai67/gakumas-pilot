@@ -8,6 +8,7 @@ local prepare = require("produce.prepare")
 local planner = require("produce.planner")
 local handlers = require("produce.handlers")
 local exam_loop = require("produce.exam_loop")
+local observations = require("produce.observations")
 
 local M = {
     id = "produce.run",
@@ -58,6 +59,7 @@ function M.run(ctx)
     local args = (ctx and ctx.args) or {}
     local ps0 = pilot.read.produce_state()
     local cfg = config.resolve(args, ps0)
+    local trace = observations.new(cfg)
 
     pilot.log(string.format("[produce] starting Open-GNRPA produce loop (maxTicks=%d)", cfg.maxProduceTicks))
 
@@ -73,8 +75,9 @@ function M.run(ctx)
     local outingRetries = 0
     local outingRetryStep = -99
     local cardSelectRetries = 0
+    local pendingSelector
     local lastEventKey = ""
-    local customizeTicks = 0
+    local training
     local function record_stall(st, tick, detail)
         stallCount = stallCount + 1
         if stallCount >= 18 then
@@ -86,6 +89,22 @@ function M.run(ctx)
             stallCount = 0
         else
             pilot.sleep(600)
+        end
+    end
+    local function customize(cards, st, tick)
+        if not training then
+            training = {}
+            trace:checkpoint("before_customize")
+        end
+        local handled, msg = handlers.handle_customize(cards, training)
+        if handled then
+            stallCount = 0
+            trace:checkpoint("customize", { phase = cards.customizePhase, message = msg,
+                cardNumber = cards.selectedCardNumber, cardCount = cards.selectedCustomizeCount,
+                remaining = cards.remainingCustomizeCount,
+                selectCustomizeIndex = cards.selectCustomizeIndex, recipe = cards.selectedCustomizeId })
+        else
+            record_stall(st, tick, msg)
         end
     end
     for tick = 1, cfg.maxProduceTicks do
@@ -102,11 +121,58 @@ function M.run(ctx)
                 goto continue_tick
             end
             pcall(function() pilot.wait.loading_done(12000) end)
+            goto continue_tick -- the layer underneath the loading screen may have changed
+        end
+        if st.errorSheetActive then
+            -- Recovery may have returned from a handoff without clearing the error.
+            pilot.sleep(400)
+            goto continue_tick
+        end
+
+        -- All three presenters use the same card grid. The screen behind it
+        -- (including ScheduleCustomize) is not the owner of the input.
+        local layer = st.topLayer
+        local ex
+        if layer == "ProduceCardSelectorOverlayPresenter" or layer == "ProduceChangeCardSelectorOverlayPresenter"
+            or layer == "ProduceUpgradeCardSelectorOverlayPresenter" then
+            ex = pilot.read.exam_state()
+            if not (ex and ex.active) then
+                training = nil
+                local sel = ex and ex.selectOverlay
+                if pendingSelector and pendingSelector.layer == layer
+                    and (not sel or not sel.active or pendingSelector.id == sel.selectorId) then
+                    record_stall(st, tick, "waiting for submitted card selector to close")
+                    goto continue_tick
+                end
+                local sent, reason = handlers.handle_card_selector(layer, sel, cfg, trace)
+                if sent then
+                    pendingSelector = { layer = layer, id = sel.selectorId }
+                    stallCount, cardSelectRetries = 0, 0
+                else
+                    cardSelectRetries = cardSelectRetries + 1
+                    if cardSelectRetries >= 3 then
+                        pilot.handoff("card_select", layer .. ": " .. reason)
+                        cardSelectRetries = 0
+                    else
+                        pilot.sleep(600)
+                    end
+                end
+                goto continue_tick
+            end
+        elseif layer == "ProduceCustomizeCardSelectorOverlayPresenter" then
+            local cards = pilot.read.produce_cards()
+            if cards and cards.overlayOpen then
+                customize(cards, st, tick)
+            else
+                record_stall(st, tick, "waiting for customize selector")
+            end
+            goto continue_tick
+        elseif not st.layersActive and (not layer or layer == "" or layer == "(none)") then
+            pendingSelector, cardSelectRetries = nil, 0
         end
 
         -- 0. Foreground modal/sheet guard (prevents clicking SkipButton behind SimpleSheet!)
-        if st.layersActive and st.topLayer and st.topLayer ~= "(none)" then
-            local layer = tostring(st.topLayer)
+        if st.layersActive and layer and layer ~= "(none)" then
             if layer:find("ProduceDrinkMax") then
                 pilot.log("[produce] foreground DrinkMax sheet -> smart discard")
                 local ok_dm, dm_msg = handlers.handle_drink_max(cfg, pilot.read.produce_state())
@@ -134,55 +200,15 @@ function M.run(ctx)
                 goto continue_tick
             elseif layer:find("ProduceBulkRewardSelector") then
                 pilot.log("[produce] foreground ProduceBulkRewardSelector -> selecting first reward & executing")
+                trace:checkpoint("before_bulk_reward")
                 pilot.sleep(450)
                 pilot.act.click_path({ path = "Canvas/UIContentArea/ContentRoot/ProduceRewardGridList/Scroll/Viewport/Content/ProduceRewardGridListCell(Clone)/ProduceRewardIconButton" })
                 pilot.sleep(400)
                 pilot.act.click_path({ path = "Canvas/FrontUIContentArea/ButtonRoot/ExecuteButton" })
                 pilot.sleep(700)
                 pcall(function() pilot.wait.loading_done(10000) end)
+                trace:checkpoint("bulk_reward", { index = 1 })
                 goto continue_tick
-            elseif layer:find("ProduceCardSelectorOverlay") then
-                local exChk = pilot.read.exam_state()
-                if not exChk or not exChk.active then
-                    local sel = exChk and exChk.selectOverlay
-                    local cards = (sel and sel.cards) or {}
-                    local minK = math.max(1, tonumber(sel and sel.min) or 1)
-                    if sel and sel.active and #cards >= minK then
-                        local indices = {}
-                        for i = 0, minK - 1 do
-                            indices[#indices + 1] = i
-                        end
-                        pilot.log(string.format("[produce] foreground non-exam ProduceCardSelectorOverlay -> selecting %d/%d cards", minK, #cards))
-                        pilot.sleep(500)
-                        local selRes = pilot.act.exam_select_cards({ indices = indices })
-                        local selMsg = tostring(selRes and selRes.message or "")
-                        pilot.log("[produce] exam_select_cards -> " .. selMsg)
-                        if selMsg:find("NOT confirmed") or string.lower(selMsg):find("failed") then
-                            cardSelectRetries = cardSelectRetries + 1
-                            if cardSelectRetries >= 3 then
-                                pilot.handoff("card_select", "ProduceCardSelectorOverlay selection failed: " .. selMsg)
-                                cardSelectRetries = 0
-                            end
-                        else
-                            cardSelectRetries = 0
-                        end
-                        pilot.sleep(700)
-                        pcall(function() pilot.wait.loading_done(10000) end)
-                    else
-                        cardSelectRetries = cardSelectRetries + 1
-                        pilot.warn(string.format(
-                            "[produce] ProduceCardSelectorOverlay unreadable/insufficient cards (active=%s, cards=%d, min=%d, attempt=%d/3)",
-                            tostring(sel and sel.active), #cards, minK, cardSelectRetries
-                        ))
-                        if cardSelectRetries >= 3 then
-                            pilot.handoff("card_select", "ProduceCardSelectorOverlay could not be resolved automatically")
-                            cardSelectRetries = 0
-                        else
-                            pilot.sleep(600)
-                        end
-                    end
-                    goto continue_tick
-                end
             elseif layer:find("SimpleSheet") or layer:find("SkipConfirm")
                 or (layer:find("ConfirmSheet") and not layer:find("GiveUp") and not layer:find("Retire") and not layer:find("Suspend") and not layer:find("Interrupt") and not layer:find("Error")) then
                 if cfg.skipUnreadStory == false and (layer:find("SimpleSheet") or layer:find("SkipConfirm")) then
@@ -195,6 +221,15 @@ function M.run(ctx)
                 end
                 goto continue_tick
             end
+        end
+
+        -- A resumed run may start on the exchange result with no previous selector.
+        local onDifference, differenceError = handlers.handle_card_change(st)
+        if onDifference then
+            if differenceError then pilot.handoff("card_change_stalled", differenceError) end
+            trace:checkpoint("card_change")
+            stallCount, training = 0, nil
+            goto continue_tick
         end
 
         -- 0b. If an active produce run exists while we are on Home or ProduceTop, resume it via HomePageProduceButton
@@ -218,10 +253,10 @@ function M.run(ctx)
         end
 
         -- 1. Live Exam / Lesson screen
-        local ex = pilot.read.exam_state()
+        ex = ex or pilot.read.exam_state()
         if ex and ex.active then
             stallCount = 0
-            local exOut = exam_loop.run({ args = cfg })
+            local exOut = exam_loop.run({ args = cfg, trace = trace })
             examsPlayed = examsPlayed + 1
             pilot.log(string.format("[produce] exam #%d done (actions=%d)", examsPlayed, exOut.actionsTaken or 0))
             pilot.sleep(800)
@@ -260,6 +295,9 @@ function M.run(ctx)
         end
 
         -- 1d. Final Produce Evaluation & Result / Memory Generation sequence
+        if st.screen == "ProduceEvaluate" or st.screen == "ProduceResult" then
+            trace:settlement(st.screen)
+        end
         if st.screen == "ProduceEvaluate" then
             stallCount = 0
             pilot.log("[produce] ProduceEvaluate -> clicking OverlayButton")
@@ -302,7 +340,10 @@ function M.run(ctx)
 
         if st.screen == "ProduceResultLast" then
             stallCount = 0
-            local psFinal = pilot.read.produce_state()
+            local psFinal = pilot.read.produce_state(trace.enabled and {
+                includeDeckContext = true, includeEvaluation = true,
+            } or nil)
+            trace:settlement(st.screen, psFinal)
             if psFinal and (not psFinal.inProgress) and psFinal.status == "Finished" then
                 pilot.log(string.format("[produce] produce Finished! score=%d Vo/Da/Vi=%d/%d/%d",
                     psFinal.produceScore or 0, psFinal.vocal or 0, psFinal.dance or 0, psFinal.visual or 0))
@@ -338,22 +379,25 @@ function M.run(ctx)
             goto continue_tick
         end
 
-        -- 2. Exam / Audition result screen
+        -- 2. A reward selector can also cover an audition result. Handle it
+        -- before advancing either screen; solver errors must stop the run.
         local exRes = pilot.read.exam_result()
-        if (exRes and exRes.active) or st.screen == "AuditionBattleResult" then
-            -- First check if post-audition reward selector or RewardGetView overlay is on top!
-            local rwOnTop = pilot.read.produce_reward()
-            if rwOnTop and rwOnTop.active then
-                local psRwTop = pilot.read.produce_state()
-                local okRw, rwMsg = handlers.handle_reward(rwOnTop, cfg, psRwTop)
-                if okRw then
-                    stallCount = 0
-                else
-                    pilot.warn("[produce] reward on AuditionBattleResult not handled: " .. tostring(rwMsg or ""))
-                    record_stall(st, tick, rwMsg)
-                end
-                goto continue_tick
+        trace:exam_result(exRes)
+        local rw = pilot.read.produce_reward()
+        if rw and rw.active then
+            local psRw = handlers.read_decision_state(cfg, rw)
+            local okRw, rwMsg = handlers.handle_reward(rw, cfg, psRw, trace)
+            if okRw then
+                stallCount = 0
+            else
+                pilot.warn("[produce] reward not handled: " .. tostring(rwMsg or ""))
+                record_stall(st, tick, rwMsg)
             end
+            goto continue_tick
+        end
+
+        -- 3. Exam / Audition result screen
+        if (exRes and exRes.active) or st.screen == "AuditionBattleResult" then
             if has_active_node("RewardGetView") then
                 stallCount = 0
                 pilot.log("[produce] clearing RewardGetView overlay on AuditionBattleResult")
@@ -378,23 +422,10 @@ function M.run(ctx)
             goto continue_tick
         end
 
-        -- 3. Produce Reward selection screen
-        local rw = pilot.read.produce_reward()
-        if rw and rw.active then
-            local psRw = pilot.read.produce_state()
-            local okRw, rwMsg = handlers.handle_reward(rw, cfg, psRw)
-            if okRw then
-                stallCount = 0
-            else
-                pilot.warn("[produce] reward not handled: " .. tostring(rwMsg or ""))
-                record_stall(st, tick, rwMsg)
-            end
-            goto continue_tick
-        end
         -- 3b. Dismiss any floating RewardGetView acquisition overlay (e.g. after shop purchase)
         -- before attempting to click behind its DialogBackBlocking overlay.
         if has_active_node("RewardGetView") then
-            stallCount = 0
+            stallCount, training = 0, nil
             blockedTicks = 0
             pilot.log("[produce] clearing RewardGetView overlay")
             pilot.act.produce_advance()
@@ -405,11 +436,13 @@ function M.run(ctx)
         -- 4. Produce Event choice screen (only when UI choice buttons are actually rendered, ready, and not yet submitted)
         local ev = pilot.read.produce_event()
         if handlers.has_ready_event_choice(ev) then
-            local ps = pilot.read.produce_state()
+            local ps = pilot.read.produce_state(trace.enabled and {includeDeckContext = true} or nil)
+            trace:observe(ps, "before_event")
             local evKey = string.format("%d:%s", tonumber(ps and ps.stepNumber) or -1, tostring(ev.eventId or ""))
             if evKey ~= lastEventKey or tostring(ev.eventId or "") == "" then
                 stallCount = 0
-                local okEv = handlers.handle_event(ev, ps, cfg)
+                local okEv, _, chosen = handlers.handle_event(ev, ps, cfg)
+                if okEv then trace:checkpoint("event", { eventId = ev.eventId, index = chosen }) end
                 if okEv and tostring(ev.eventId or "") ~= "" then
                     lastEventKey = evKey
                 end
@@ -421,7 +454,7 @@ function M.run(ctx)
         local shop = pilot.read.produce_shop()
         if shop and shop.shopScreenOpen then
             stallCount = 0
-            local psNow = pilot.read.produce_state()
+            local psNow = handlers.read_decision_state(cfg)
             local stepNum = (psNow and psNow.stepNumber) or -1
             if stepNum == lastShopStep then
                 pilot.log("[produce] shop already handled for step " .. tostring(stepNum) .. " -> exiting")
@@ -432,7 +465,7 @@ function M.run(ctx)
                 pilot.sleep(1000)
             else
                 lastShopStep = stepNum
-                handlers.handle_shop(shop, cfg, psNow)
+                handlers.handle_shop(shop, cfg, psNow, trace)
             end
             goto continue_tick
         end
@@ -440,7 +473,8 @@ function M.run(ctx)
         -- 6. Produce Outing (おでかけ / 営業)
         local outing = pilot.read.produce_outing()
         if outing and outing.outingScreenOpen then
-            local ps = pilot.read.produce_state()
+            local ps = pilot.read.produce_state(trace.enabled and {includeDeckContext = true} or nil)
+            trace:observe(ps, "before_outing")
             local stepNum = (ps and ps.stepNumber) or -1
             if stepNum ~= lastOutingStep then
                 if stepNum ~= outingRetryStep then
@@ -449,6 +483,7 @@ function M.run(ctx)
                 end
                 local okOut, outMsg = handlers.handle_outing(outing, ps)
                 if okOut then
+                    trace:checkpoint("outing", { message = outMsg })
                     stallCount = 0
                     lastOutingStep = stepNum
                     outingRetries = 0
@@ -469,12 +504,10 @@ function M.run(ctx)
         -- 7. Produce Customize (特別指導)
         local cards = pilot.read.produce_cards()
         if cards and cards.customizeScreenOpen then
-            stallCount = 0
-            customizeTicks = customizeTicks + 1
-            handlers.handle_customize(cards, customizeTicks > 12)
+            customize(cards, st, tick)
             goto continue_tick
-        else
-            customizeTicks = 0
+        elseif st.screen ~= "ScheduleCustomize" then
+            training = nil
         end
 
         -- 8. Produce Schedule step selection
@@ -511,6 +544,7 @@ function M.run(ctx)
             end
             if st.screen == "home" or st.screen == "produce" then
                 pilot.log("[produce] no active produce run in progress (completed or not started)")
+                trace:flush_exam()
                 return {
                     ok = true,
                     completed = true,
@@ -534,6 +568,7 @@ function M.run(ctx)
                     ps.vocal or 0, ps.dance or 0, ps.visual or 0,
                     chosen, reason
                 ))
+                trace:checkpoint("schedule", { nextStep = chosen })
                 pilot.act.produce_step_choose({ step = chosen, planning = planning })
                 lastChosenStep = opts.pendingStepNumber
                 stepsChosen = stepsChosen + 1
@@ -566,6 +601,10 @@ function M.run(ctx)
                 pilot.act.sheet_confirm()
                 pilot.sleep(600)
             end
+        elseif msg:find("^card change:") then
+            -- May appear after the foreground check. Don't mistake a callback
+            -- (including one on an inactive prefab) for progress.
+            record_stall(st, tick, msg)
         elseif msg:find("blocked:", 1, true) then
             -- Screen is currently covered by CampusBlocking / Loading (e.g. ExamResult CompleteResultAsync).
             -- Wait passively instead of double-clicking behind the blocker (which triggers Error 1001).
@@ -604,6 +643,7 @@ function M.run(ctx)
         ::continue_tick::
     end
 
+    trace:flush_exam()
     return {
         ok = true,
         completed = false,
