@@ -378,12 +378,42 @@ namespace GakumasPilotBridge
             return InvokeButtonCallback("AutoButton");
         }
 
-        internal static ActionResult PvpChallenge(string rival)
+        internal static ActionResult PvpChallenge(string rival, string lineupGuard)
         {
-            string path = rival == "high" ? "Rivals/PvpRateRivalInfo"
-                : rival == "middle" ? "Rivals/PvpRateRivalInfo (1)"
-                : "Rivals/PvpRateRivalInfo (2)";
-            return InvokeButtonCallback(path);
+            var screen = GameReaders.TopScreen()?.TryCast<PvpRateTopScreenPresenter>();
+            var model = screen?._model;
+            var rows = model?.Rivals;
+            var views = screen?._view?.RivalInfoViews;
+            if (rows == null || views == null || GameReaders.DetectLoading() || ScreenLayerManager.Instance?.HasActive != false)
+                return Unavailable("PVP_TOP_NOT_READY");
+
+            // The presenter binds each view to an index in the current model, not a fixed hierarchy path.
+            int count = PvpBridge.Count(rows);
+            if (count != PvpBridge.Count(views)) return Blocked("contest rivals changed");
+            int index = -1;
+            for (int i = 0; i < count; i++)
+            {
+                if (rows[i]?.RivalType.ToString().ToLowerInvariant() != rival) continue;
+                if (index >= 0) return Blocked("ambiguous contest rival");
+                index = i;
+            }
+            if (index < 0 || !PvpBridge.MatchesLineup(model.CurrentUnit, rows[index], lineupGuard))
+                return Blocked("contest lineup changed or unavailable");
+            return PresenterUtil.Press(views[index]?.Button, "pvp_challenge: ", "PVP_RIVAL_UNAVAILABLE");
+        }
+
+        internal static ActionResult PvpStart(string rival, string lineupGuard)
+        {
+            var screen = GameReaders.TopScreen()?.TryCast<PvpRateBattleConfirmScreenPresenter>();
+            var model = screen?._model;
+            if (model == null || GameReaders.DetectLoading() || ScreenLayerManager.Instance?.HasActive != false)
+                return Unavailable("PVP_CONFIRM_NOT_READY");
+            var opponent = model.RivalUnit;
+            if (string.IsNullOrEmpty(lineupGuard) || screen._isBattleStarting || model.IsBlocked || opponent == null
+                || model.RivalType != opponent.RivalType || model.RivalType.ToString().ToLowerInvariant() != rival
+                || !PvpBridge.MatchesLineup(model.OwnUnit, opponent, lineupGuard))
+                return Blocked("contest confirmation changed or unavailable");
+            return PresenterUtil.Press(screen._view?.BattleStartButton, "pvp_start: ", "PVP_START_UNAVAILABLE");
         }
 
         internal static ActionResult ClubReceive()

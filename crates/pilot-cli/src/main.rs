@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -87,6 +87,8 @@ enum Commands {
         #[arg(long)]
         force: bool,
     },
+    /// Simulate, audit or optimize a saved contest with the cached pack. No game connection.
+    Contest(ContestArgs),
     /// Read live produce progress snapshot.
     ProduceState,
     /// Read live exam snapshot (hand, playability, drinks, turn targets, buffs).
@@ -113,6 +115,63 @@ enum Commands {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+}
+
+#[derive(clap::Args, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ContestArgs {
+    /// Captured pvp_state JSON, including gkpilot call output.
+    #[serde(skip)]
+    input: PathBuf,
+    #[arg(long, default_value = "simulate", value_parser = ["simulate", "play", "replay", "predict", "verify", "optimize"])]
+    mode: String,
+    /// Actual pre-match snapshot for verify, paired with --rival.
+    #[arg(long, requires = "rival", conflicts_with = "rules")]
+    #[serde(skip)]
+    preview: Option<PathBuf>,
+    /// Rules JSON or matching lineup snapshot for a historical battle.
+    #[arg(long)]
+    #[serde(skip)]
+    rules: Option<PathBuf>,
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    seed: Option<u32>,
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    samples: Option<usize>,
+    #[arg(long, value_parser = ["high", "middle", "low"])]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rival: Option<String>,
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    threads: Option<usize>,
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    budget_ms: Option<u64>,
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    candidate_limit: Option<usize>,
+}
+
+impl ContestArgs {
+    fn request(&self) -> Result<Value, PilotError> {
+        fn capture(path: &Path) -> Result<Value, PilotError> {
+            let data = std::fs::read(path)?;
+            Ok(serde_json::from_slice(data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&data))?)
+        }
+
+        // Read paths on the CLI side even when attached: the GUI may have
+        // a different working directory and never opens client-supplied paths.
+        let mut request = serde_json::to_value(self)?;
+        request["snapshot"] = capture(&self.input)?;
+        if let Some(path) = &self.rules {
+            request["rules"] = capture(path)?;
+        }
+        if let Some(path) = &self.preview {
+            request["preview"] = capture(path)?;
+        }
+        Ok(request)
+    }
 }
 
 #[derive(Subcommand, Debug)]
@@ -156,14 +215,20 @@ async fn main() -> ExitCode {
     }
 
     // 1. Auto-attach to running Tauri GUI control socket unless `--direct`.
-    if !cli.direct {
-        if let Some(req) = to_control_request(&cli.cmd) {
-            let ctrl = ControlClient::new(&cfg.control_addr);
-            if ctrl.is_gui_online().await {
-                match ctrl.send(req).await {
+    let local_only = matches!(&cli.cmd, Commands::Eval { snapshot: Some(_), .. }
+        | Commands::Manifests | Commands::Config { .. });
+    if !cli.direct && !local_only {
+        let ctrl = ControlClient::new(&cfg.control_addr);
+        if ctrl.is_gui_online().await {
+            match to_control_request(&cli.cmd) {
+                Ok(Some(req)) => match ctrl.send(req).await {
+                    Ok(resp) if resp.ok && matches!(&cli.cmd, Commands::Contest(_)) => return print_contest(resp.data),
+                    Ok(resp) if resp.ok && matches!(&cli.cmd, Commands::Run { .. }) => return print_task(resp.data),
                     Ok(resp) => return print_control_response(resp),
                     Err(e) => return print_err(&e),
-                }
+                },
+                Ok(None) => {}
+                Err(e) => return print_err(&e),
             }
         }
     }
@@ -277,7 +342,7 @@ async fn main() -> ExitCode {
                 return print_err(&e);
             }
             match runner.run_script(&script, parsed, confirm_danger).await {
-                Ok(out) => print_ok(serde_json::to_value(out).unwrap_or(Value::Null)),
+                Ok(out) => print_task(serde_json::to_value(out).unwrap_or(Value::Null)),
                 Err(e) => print_err(&e),
             }
         }
@@ -295,7 +360,7 @@ async fn main() -> ExitCode {
                     Ok(data) => data,
                     Err(e) => return print_err(&PilotError::Json(e)),
                 };
-                runner.eval_offline(&code, &snapshot)
+                runner.eval_offline(&code, &snapshot).await
             } else {
                 if let Err(e) = engine.connect().await {
                     return print_err(&e);
@@ -304,6 +369,16 @@ async fn main() -> ExitCode {
             };
             match result {
                 Ok(out) => print_ok(serde_json::to_value(out).unwrap_or(Value::Null)),
+                Err(e) => print_err(&e),
+            }
+        }
+        Commands::Contest(args) => {
+            let request = match args.request() {
+                Ok(request) => request,
+                Err(e) => return print_err(&e),
+            };
+            match engine.contest(request).await {
+                Ok(result) => print_contest(result),
                 Err(e) => print_err(&e),
             }
         }
@@ -362,8 +437,8 @@ async fn main() -> ExitCode {
     }
 }
 
-fn to_control_request(cmd: &Commands) -> Option<ControlRequest> {
-    match cmd {
+fn to_control_request(cmd: &Commands) -> Result<Option<ControlRequest>, PilotError> {
+    Ok(match cmd {
         Commands::Status => Some(ControlRequest::Status),
         Commands::State => Some(ControlRequest::GetState),
         Commands::ProduceState => Some(ControlRequest::CallBridge {
@@ -377,6 +452,8 @@ fn to_control_request(cmd: &Commands) -> Option<ControlRequest> {
             confirm_danger: false,
         }),
         Commands::ExamSession => Some(ControlRequest::ExamSessionInfo),
+        Commands::MasterSync { force } => Some(ControlRequest::MasterSync { force: *force }),
+        Commands::Contest(args) => Some(ControlRequest::Contest { request: args.request()? }),
         Commands::ExamSolve {
             mode,
             budget_ms,
@@ -395,7 +472,7 @@ fn to_control_request(cmd: &Commands) -> Option<ControlRequest> {
         } => Some(ControlRequest::CallBridge {
             method: method.clone(),
             // Invalid JSON must take the normal CLI parse-error path, not issue a default action.
-            params: serde_json::from_str(params).ok()?,
+            params: serde_json::from_str(params)?,
             confirm_danger: *confirm_danger,
         }),
         Commands::Scripts => Some(ControlRequest::ListScripts),
@@ -405,7 +482,7 @@ fn to_control_request(cmd: &Commands) -> Option<ControlRequest> {
             confirm_danger,
         } => Some(ControlRequest::RunScript {
             script: script.clone(),
-            args: serde_json::from_str(args).ok()?,
+            args: serde_json::from_str(args)?,
             confirm_danger: *confirm_danger,
         }),
         Commands::Eval { snapshot: Some(_), .. } => None,
@@ -423,8 +500,8 @@ fn to_control_request(cmd: &Commands) -> Option<ControlRequest> {
             run_id: run_id.clone(),
             out_path: out.as_ref().map(|p| p.display().to_string()),
         }),
-        Commands::MasterSync { .. } | Commands::Manifests | Commands::Config { .. } => None,
-    }
+        Commands::Manifests | Commands::Config { .. } => None,
+    })
 }
 
 #[cfg(test)]
@@ -432,12 +509,63 @@ mod tests {
     use super::*;
 
     #[test]
+    fn attached_contest_reads_bom_captures_locally_and_rejects_invalid_json() {
+        let dir = std::env::temp_dir().join(format!("gkpilot-contest-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let input = dir.join("result.json");
+        let rules = dir.join("rules.json");
+        std::fs::write(&input, b"\xef\xbb\xbf{\"battle\":{\"masterHash\":\"revision\"}}").unwrap();
+        std::fs::write(&rules, br#"{"masterHash":"revision"}"#).unwrap();
+        let cmd = Cli::try_parse_from([
+            "gkpilot", "contest", input.to_str().unwrap(), "--rules", rules.to_str().unwrap(),
+            "--mode", "predict", "--seed", "4294967295",
+        ]).unwrap().cmd;
+        let Some(ControlRequest::Contest { request }) = to_control_request(&cmd).unwrap() else {
+            panic!("contest must attach with a local snapshot");
+        };
+        assert_eq!(request, json!({
+            "mode":"predict", "seed":u32::MAX,
+            "snapshot":{"battle":{"masterHash":"revision"}}, "rules":{"masterHash":"revision"}
+        }));
+        std::fs::write(&input, b"{").unwrap();
+        assert!(matches!(to_control_request(&cmd), Err(PilotError::Json(_))));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cli_signals_an_unverified_task_or_a_failed_comparison() {
+        assert_eq!(print_task(json!({"result":{"ok":false, "requiresHandoff":true,
+            "reason":"unknown delivery", "challenged":1}})), ExitCode::FAILURE);
+        assert_eq!(print_contest(json!({"mode":"verify", "aligned":false})), ExitCode::FAILURE);
+        assert_eq!(print_contest(json!({"mode":"play", "isWin":false})), ExitCode::SUCCESS);
+    }
+
+    #[test]
     fn invalid_catalog_only_request_cannot_turn_into_a_default_shop_run() {
         let cmd = Cli::try_parse_from([
             "gkpilot", "run", "daily/shop.lua", "--args", r#"{"syncCatalog":true"#,
         ]).unwrap().cmd;
-        assert!(to_control_request(&cmd).is_none());
+        assert!(matches!(to_control_request(&cmd), Err(PilotError::Json(_))));
     }
+}
+
+fn print_task(data: Value) -> ExitCode {
+    let result = &data["result"];
+    if result["ok"] == false {
+        let code = if result["requiresHandoff"] == true { "HANDOFF_REQUIRED" } else { "TASK_FAILED" };
+        let reason = result["reason"].as_str().unwrap_or("task did not complete");
+        let mut response = ControlResponse::err(code, reason);
+        response.data = data;
+        return print_control_response(response);
+    }
+    print_ok(data)
+}
+
+fn print_contest(data: Value) -> ExitCode {
+    // A successful computation can still have failed the offline comparison.
+    let mismatch = data["aligned"] == false;
+    let code = print_ok(data);
+    if mismatch { ExitCode::FAILURE } else { code }
 }
 
 fn print_ok(data: Value) -> ExitCode {

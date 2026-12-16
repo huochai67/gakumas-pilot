@@ -34,6 +34,13 @@ pub enum ControlRequest {
     ResumeHandoff,
     ListScripts,
     ExamSessionInfo,
+    Contest {
+        request: Value,
+    },
+    MasterSync {
+        #[serde(default)]
+        force: bool,
+    },
     SolveLiveExam {
         #[serde(default)]
         mode: Option<String>,
@@ -61,6 +68,26 @@ pub struct RunStatusDto {
     pub master_loaded: bool,
     pub master_hash: Option<String>,
     pub state: GameSnapshot,
+}
+
+/// Only the comparison table crosses the desktop boundary, never the decks or action guards.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContestStateDto {
+    pub revision: String,
+    pub remaining_challenges: i32,
+    pub rank: Option<i64>,
+    pub rate: Option<i64>,
+    pub own_power: i64,
+    pub stages: Vec<i32>,
+    pub rivals: Vec<ContestRivalDto>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ContestRivalDto {
+    pub slot: String,
+    pub name: String,
+    pub power: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

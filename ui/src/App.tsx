@@ -14,6 +14,7 @@ import {
   SlidersHorizontal,
   Sparkles,
   Square,
+  Trophy,
 } from "lucide-react";
 import {
   api,
@@ -33,6 +34,8 @@ import { SettingsView } from "./views/SettingsView";
 import { ScriptConfigView } from "./views/ScriptConfigView";
 import { ProduceView } from "./views/ProduceView";
 import { ShopView } from "./views/ShopView";
+import { ContestView } from "./views/ContestView";
+import { describeChallenge, type ChallengeReport } from "./contest";
 
 type NavKey =
   | "overview"
@@ -42,6 +45,7 @@ type NavKey =
   | "inspector"
   | "settings"
   | "produce.run"
+  | "daily.contest"
   | "daily.shop";
 
 const NAV_ITEMS: {
@@ -52,6 +56,7 @@ const NAV_ITEMS: {
 }[] = [
   { id: "overview", label: "总览 & 任务", sub: "日常与限时活动", icon: LayoutDashboard },
   { id: "produce.run", label: "培育 & 考试", sub: "开局设置、规划与实况", icon: Sparkles },
+  { id: "daily.contest", label: "竞技场", sub: "胜率估算与自动挑战", icon: Trophy },
   { id: "daily.shop", label: "商店策略", sub: "每日兑换与免费礼包", icon: ShoppingBag },
   { id: "configs", label: "脚本配置", sub: "声明式策略与 JSON", icon: SlidersHorizontal },
   { id: "runs", label: "运行记录", sub: "任务轨迹与排障导出", icon: Clock },
@@ -76,6 +81,8 @@ export default function App() {
   const [config, setConfig] = useState<PilotConfig | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [busy, setBusy] = useState<boolean>(false);
+  const [challenge, setChallenge] = useState<ChallengeReport | "running">();
+  const contest = manifests.find((m) => m.id === "daily.contest");
 
   const toastSeq = useRef(1);
 
@@ -202,12 +209,14 @@ export default function App() {
     }
   };
 
-  const handleOpenConfig = (relPath: string) => {
+  const handleOpenConfig = useCallback((relPath: string) => {
     setConfigInitialScript(relPath);
     setNav("configs");
-  };
+  }, []);
 
   const handleRunScript = async (relPath: string, args?: unknown) => {
+    const isChallenge = relPath === contest?.relPath;
+    if (isChallenge) setChallenge("running");
     setBusy(true);
     setLuaError(null);
     notify(`开始执行: ${relPath}`, "info");
@@ -215,6 +224,16 @@ export default function App() {
       const out = await api.runScript(relPath, args ?? {});
       setLuaOutput(out);
       const result = out.result as { status?: string; ok?: boolean } | null;
+      if (isChallenge) {
+        const report = describeChallenge(out.result);
+        setChallenge(report);
+        notify(report.message, report.level);
+        return;
+      }
+      if (relPath === "daily/run_all.lua" && contest) {
+        const step = (out.result as Record<string, { result?: unknown }> | null)?.[contest.id];
+        if (step) setChallenge(describeChallenge(step.result));
+      }
       if (result?.status === "disabled") {
         notify("任务未启用，请先填写活动配置。", "info");
       } else if (result?.ok === false || (relPath === "daily/run_all.lua" &&
@@ -226,10 +245,21 @@ export default function App() {
     } catch (e) {
       setLuaOutput(null);
       setLuaError(String(e));
-      notify(`执行失败: ${e}`, "error");
+      const message = isChallenge ? `自动挑战已停止，请核对游戏现场：${e}` : `执行失败: ${e}`;
+      if (isChallenge) setChallenge({ level: "error", message });
+      notify(message, "error");
     } finally {
       setBusy(false);
       refreshStatus();
+    }
+  };
+
+  const handleStop = async () => {
+    try {
+      await api.stopTask();
+      notify("已发送停止信号", "info");
+    } catch (e) {
+      notify(`停止失败：${e}`, "error");
     }
   };
 
@@ -396,10 +426,7 @@ export default function App() {
             </button>
 
             <button
-              onClick={async () => {
-                await api.stopTask();
-                notify("已发送紧急停止信号", "info");
-              }}
+              onClick={handleStop}
               className="inline-flex items-center gap-1.5 rounded-xl border border-amber-500/35 bg-amber-500/12 px-3 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-500/20"
             >
               <Square className="h-3 w-3 fill-current" /> 停止
@@ -446,7 +473,7 @@ export default function App() {
               }}
               onRunScript={handleRunScript}
               onOpenLua={devMode ? (p) => handleOpenScript(p, true) : undefined}
-              onOpenConfig={(m) => m.id === "daily.shop" ? setNav("daily.shop") : handleOpenConfig(m.relPath)}
+              onOpenConfig={(m) => m.id === "daily.shop" || m.id === "daily.contest" ? setNav(m.id) : handleOpenConfig(m.relPath)}
               notify={notify}
             />
           )}
@@ -479,6 +506,18 @@ export default function App() {
               notify={notify}
             />
           )}
+
+          <ContestView
+            active={nav === "daily.contest"}
+            game={status?.connected ? status.state : undefined}
+            manifest={contest}
+            challenge={challenge}
+            busy={taskBusy}
+            onRunScript={handleRunScript}
+            onStop={handleStop}
+            onRefreshStatus={refreshStatus}
+            notify={notify}
+          />
 
           {nav === "runs" && <RunsView notify={notify} />}
 

@@ -1,5 +1,6 @@
 pub mod backend;
 pub mod config;
+mod contest;
 pub mod control;
 mod deck;
 pub mod engine;

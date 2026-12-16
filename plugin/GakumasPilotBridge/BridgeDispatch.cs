@@ -85,7 +85,7 @@ namespace GakumasPilotBridge
                 case "mission_list": return GameReaders.ReadMissionList(Str(p, "category"));
                 case "shop_list": return ShopBridge.ReadShopList();
                 case "exchange_items": return ShopBridge.ReadExchangeItems();
-                case "pvp_state": return GameReaders.ReadPvpState();
+                case "pvp_state": return PvpBridge.ReadState(Bool(p, "includeLineups"), Bool(p, "includeResult"), Bool(p, "includeMemories"));
                 case "club_state": return GameReaders.ReadClubState();
                 case "capsule_state": return GameReaders.ReadCapsuleState();
                 case "support_list": return GameReaders.ReadSupportList();
@@ -148,7 +148,18 @@ namespace GakumasPilotBridge
                 case "exchange_buy": return ShopBridge.ExchangeBuy(p);
                 case "pvp_enter": return GameActions.ScreenGoto("pvp");
                 case "pvp_auto_set": return GameActions.PvpAutoSet();
-                case "pvp_challenge": return GameActions.PvpChallenge(Str(p, "rival", "low"));
+                case "pvp_challenge":
+                case "pvp_start":
+                {
+                    bool start = method == "pvp_start";
+                    bool guarded = start || (p.ValueKind == JsonValueKind.Object && p.TryGetProperty("lineupGuard", out _));
+                    string guard = guarded ? Str(p, "lineupGuard") : null;
+                    if (guarded && guard.Length != 64) return ActionResult.Blocked("invalid lineupGuard");
+                    bool hasRival = p.ValueKind == JsonValueKind.Object && p.TryGetProperty("rival", out _);
+                    string rival = Str(p, "rival", guarded || hasRival ? "" : "low");
+                    if (rival is not ("high" or "middle" or "low")) return ActionResult.Blocked("invalid rival");
+                    return start ? GameActions.PvpStart(rival, guard) : GameActions.PvpChallenge(rival, guard);
+                }
                 case "club_enter": return GameActions.ScreenGoto("guild");
                 case "club_receive": return GameActions.ClubReceive();
                 case "club_request": return GameActions.ClubRequest();

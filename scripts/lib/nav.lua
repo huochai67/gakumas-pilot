@@ -19,13 +19,30 @@ local function clear_rewards(st)
   return st
 end
 
-function M.ensure_ready()
+-- Startup never owns an existing confirmation or battle. In particular, only
+-- the submitter can verify and close a total result against its saved preview.
+local function unowned_contest(st)
+  local screen = st.screenState or st.screen
+  if screen == "PvpRateBattleConfirm" or screen == "ContestPreparation"
+      or screen == "ContestMatchResult" or screen == "ContestTotalResult" then
+    return {
+      ok = false, status = "unowned_contest", requiresHandoff = true, challenged = 0,
+      reason = "已有竞技场操作（" .. screen .. "），缺少本次入场凭证，请手动处理",
+    }
+  end
+end
+
+function M.prepare_daily()
   local st = pilot.state()
+  local pending = unowned_contest(st)
+  if pending then return nil, pending end
   if st.errorSheetActive then
     pilot.recover()
     st = pilot.state()
   end
   if st.loading then st = assert(ui.wait_until(ready, 15000), "Game is still loading") end
+  pending = unowned_contest(st)
+  if pending then return nil, pending end
   assert(not st.errorSheetActive, "Error sheet still active after recovery")
   if not st.screen or st.screen == "" then
     if ui.exists("StartButton") then
@@ -37,14 +54,20 @@ function M.ensure_ready()
       local current = ready()
       if current and current.screen and current.screen ~= "" then return current end
     end, 15000), "No active screen")
+    pending = unowned_contest(st)
+    if pending then return nil, pending end
   end
-  st = clear_rewards(st)
-  if st.screen == "ContestTotalResult" then
-    local res = pilot.act.invoke_callback({ path = "ScreenHeaderFooterCanvas/ContentArea/MainButton" })
-    assert(ui.requested(res), res.message)
-    assert(dialog.wait_result(function(s) return s.screen == "pvp" end, 15000), "Contest result did not close")
-    st = pilot.state()
+  if st.layersActive then
+    st = clear_rewards(st)
+    pending = unowned_contest(st)
+    if pending then return nil, pending end
   end
+  return st
+end
+
+function M.ensure_ready()
+  local st, pending = M.prepare_daily()
+  if pending then error(pending.reason) end
   return st
 end
 
@@ -63,6 +86,8 @@ end
 function M.goto_screen(target)
   assert(type(target) == "string" and target ~= "", "Expected a screen name")
   local function arrived(st)
+    -- HomeTop's PvP tab also reports the "pvp" alias.
+    if target == "PvpRateTop" then return st.screenState == target end
     return st.screen == target or st.screenState == target
   end
   local st = M.ensure_ready()

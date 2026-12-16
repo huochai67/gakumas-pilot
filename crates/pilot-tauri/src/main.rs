@@ -15,7 +15,7 @@ use pilot_lua::{
     LuaRunOutput, LuaRunner, ScriptEntry, ScriptManifest, ScriptWatcher,
 };
 use pilot_protocol::{
-    ControlRequest, ControlResponse, ExamSessionSummary, GameSnapshot, RunStatusDto,
+    ContestStateDto, ControlRequest, ControlResponse, ExamSessionSummary, GameSnapshot, RunStatusDto,
 };
 use serde_json::{json, Value};
 use tauri::menu::{Menu, MenuItem};
@@ -121,7 +121,7 @@ async fn eval_offline(
     code: String,
     snapshot: Value,
 ) -> Result<LuaRunOutput, String> {
-    state.runner.eval_offline(&code, &snapshot).map_err(|e| e.to_string())
+    state.runner.eval_offline(&code, &snapshot).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -172,10 +172,29 @@ async fn eval_lua(
     confirm_danger: Option<bool>,
 ) -> Result<LuaRunOutput, String> {
     let _guard = state.task_lock.try_lock().map_err(|_| "another task is already running")?;
-    state.engine.set_running_task(Some("eval".into())).await;
-    let result = state.runner.eval_snippet(&code, confirm_danger.unwrap_or(false)).await;
-    state.engine.set_running_task(None).await;
-    result.map_err(|e| e.to_string())
+    state.runner.eval_task(&code, confirm_danger.unwrap_or(false)).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn contest_state(state: State<'_, AppState>) -> Result<ContestStateDto, String> {
+    state.engine.contest_state().await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn contest(
+    state: State<'_, AppState>,
+    request_id: String,
+    revision: String,
+    samples: u32,
+) -> Result<Value, String> {
+    let _guard = state.task_lock.try_lock().map_err(|_| "another task is already running")?;
+    let _task = state.engine.begin_contest_task(request_id).map_err(|e| e.to_string())?;
+    state.engine.estimate_contest_in_task(&revision, samples).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn cancel_contest(state: State<'_, AppState>, request_id: String) -> bool {
+    state.engine.cancel_contest(&request_id)
 }
 
 #[tauri::command]
@@ -501,11 +520,28 @@ fn build_control_handler(
                     let Ok(_guard) = task_lock.try_lock() else {
                         return ControlResponse::err("BUSY", "another task is already running");
                     };
-                    engine.set_running_task(Some("eval".into())).await;
-                    let result = runner.eval_snippet(&code, confirm_danger).await;
-                    engine.set_running_task(None).await;
-                    match result {
+                    match runner.eval_task(&code, confirm_danger).await {
                         Ok(out) => ControlResponse::ok(serde_json::to_value(out).unwrap_or(Value::Null)),
+                        Err(e) => ControlResponse::err(e.code(), e.to_string()),
+                    }
+                }
+                ControlRequest::Contest { request } => {
+                    let Ok(_guard) = task_lock.try_lock() else {
+                        return ControlResponse::err("BUSY", "another task is already running");
+                    };
+                    match engine.contest(request).await {
+                        Ok(result) => ControlResponse::ok(result),
+                        Err(e) => ControlResponse::err(e.code(), e.to_string()),
+                    }
+                }
+                ControlRequest::MasterSync { force } => {
+                    if !engine.backend().is_connected() {
+                        if let Err(e) = engine.connect().await {
+                            return ControlResponse::err(e.code(), e.to_string());
+                        }
+                    }
+                    match engine.sync_master_pack(force).await {
+                        Ok(meta) => ControlResponse::ok(json!(meta)),
                         Err(e) => ControlResponse::err(e.code(), e.to_string()),
                     }
                 }
@@ -760,6 +796,9 @@ fn main() {
             save_script,
             run_script,
             eval_lua,
+            contest_state,
+            contest,
+            cancel_contest,
             stop_task,
             resume_handoff,
             call_bridge,

@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import type { ContestResult, ContestState } from "./contest";
 
 export interface GameSnapshot {
   source: string;
@@ -209,6 +210,10 @@ export const api = {
   getExamSession: () => invoke<ExamSessionSummary>("get_exam_session"),
   solveLiveExam: (mode?: string, budgetMs?: number) =>
     invoke<ExamSolveResult>("solve_live_exam", { mode, budgetMs }),
+  contestState: () => invoke<ContestState>("contest_state"),
+  contest: (requestId: string, revision: string, samples: number) =>
+    invoke<ContestResult>("contest", { requestId, revision, samples }),
+  cancelContest: (requestId: string) => invoke<boolean>("cancel_contest", { requestId }),
   listRuns: (limit?: number) => invoke<RunEntryDto[]>("list_runs", { limit }),
   readRunSteps: (runId: string, tail?: number) =>
     invoke<RunStepEntry[]>("read_run_steps", { runId, tail }),

@@ -138,11 +138,13 @@ pub struct ShopItem {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PvpRival {
-    pub slot: String,
+    #[serde(flatten)]
+    pub opponent: engine_contest_model::PvpRival,
     pub user_id: String,
-    pub name: String,
-    pub power: i64,
     pub rank: Option<i64>,
+    /// Opaque challenge precondition for this opponent and the observed active teams.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lineup_guard: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -153,7 +155,32 @@ pub struct PvpSnapshot {
     pub rank: Option<i64>,
     pub rate: Option<i64>,
     pub unit_configured: Option<bool>,
-    pub rivals: Vec<PvpRival>,
+    #[serde(flatten)]
+    pub contest: engine_contest_model::PvpSnapshot<PvpRival>,
+}
+
+#[cfg(test)]
+mod contest_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn guarded_preview_keeps_physical_slots_but_offline_model_drops_dispatch_fields() {
+        let wire = json!({
+            "remainingChallenges":4, "rivals":[{
+                "slot":"high", "name":"a", "userId":"", "lineupGuard":"bound", "power":120,
+                "teams":[{"stage":1,"slots":[null,null]}]
+            }]
+        });
+        let live: PvpSnapshot = serde_json::from_value(wire).unwrap();
+        assert_eq!(live.contest.rivals[0].lineup_guard.as_deref(), Some("bound"));
+        let saved = serde_json::to_value(live).unwrap();
+        let offline: engine_contest_model::PvpSnapshot = serde_json::from_value(saved).unwrap();
+        let exported = serde_json::to_value(offline).unwrap();
+        assert_eq!(exported["rivals"][0]["teams"][0]["slots"], json!([null, null]));
+        assert!(exported["rivals"][0].get("lineupGuard").is_none());
+        assert!(exported.get("remainingChallenges").is_none());
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

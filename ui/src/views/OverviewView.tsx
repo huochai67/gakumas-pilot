@@ -78,7 +78,7 @@ const DAILY_META: Record<
   },
   "daily/contest.lua": {
     title: "竞技场 PvP",
-    desc: "自动编队挑战对手并跳过战斗",
+    desc: "按已保存的策略自动挑战并核对结果",
     icon: <Swords className="h-4 w-4" />,
     accent: "text-violet-300 bg-violet-500/15 border-violet-500/25",
   },

@@ -21,7 +21,8 @@ local reward_sheets = {
 local background = "Canvas/FullScreen/BackgroundRoot/BackgroundTap"
 local overlay_paths = {
   MissionReceiveRewardOverlayPresenter = { "Canvas/UIContentArea/CloseButton", "CloseButton", background },
-  ContestMatchResultAllSkipOverlayPresenter = { "FrontButton", background },
+  -- FrontButton belongs to the entrance animation. The settled receipt owns BackgroundTap.
+  ContestMatchResultAllSkipOverlayPresenter = { background },
   WorkResultOverlayPresenter = {
     "BackgroundButton", "CloseButton", "NextButton", "MainButton", "OkButton", "BackgroundTap", "TapArea", "ExecuteButton",
   },
@@ -59,12 +60,11 @@ local function close_reward(layer)
   end
   local paths = overlay_paths[layer]
   if not paths then return false end
-  for _, path in ipairs(paths) do
+  for i, path in ipairs(paths) do
     local ok, result = ui.click(path, layer)
     if ok then return true end
-    if result.status ~= "unavailable" then break end
+    if result.status ~= "unavailable" or i == #paths then return false, result end
   end
-  return false
 end
 
 --- Wait for a verified model transition and drain chained result popups.
@@ -100,10 +100,14 @@ function M.wait_result(predicate, timeout_ms, confirm_layer, guards)
           reason = layer .. ": " .. (result and (result.message or result.status) or "确认窗已变化或未就绪")
           return "blocked"
         end
-      elseif not close_reward(layer) then
-        reason = "无法关闭前景弹窗：" .. layer
-        pilot.warn(reason)
-        return "blocked"
+      else
+        local sent, result = close_reward(layer)
+        if not sent then
+          reason = "无法关闭前景弹窗：" .. layer .. (result and result.message and "：" .. result.message or "")
+          if overlay_paths[layer] and result and ui.path_not_ready(result) then return nil end
+          pilot.warn(reason)
+          return "blocked"
+        end
       end
       can_confirm = false
       closing = layer
@@ -125,7 +129,8 @@ function M.wait_result(predicate, timeout_ms, confirm_layer, guards)
 end
 
 function M.dismiss_rewards()
-  return M.wait_result(function() return true end, 12000) == true
+  local dismissed, reason = M.wait_result(function() return true end, 12000)
+  return dismissed == true, reason
 end
 
 return M

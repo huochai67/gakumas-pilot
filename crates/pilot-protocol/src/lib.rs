@@ -7,7 +7,7 @@ pub mod control;
 pub mod snapshot;
 pub mod wire;
 
-pub use control::{ControlRequest, ControlResponse, RunStatusDto};
+pub use control::{ContestRivalDto, ContestStateDto, ControlRequest, ControlResponse, RunStatusDto};
 pub use snapshot::{
     AccountSnapshot, ActionOutcome, CapsuleEntry, CapsuleSnapshot, ClubSnapshot, DailySnapshot,
     ExamSessionSummary, ExamSnapshot, FindMatch, GameSnapshot, GiftItem, LayoutNode, MissionItem,

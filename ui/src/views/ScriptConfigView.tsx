@@ -18,7 +18,7 @@ interface ScriptConfigViewProps {
   initialScript?: string | null;
   onReloadManifests: () => Promise<void>;
   onOpenLua?: (relPath: string) => void;
-  onOpenTask: (id: "daily.shop" | "produce.run") => void;
+  onOpenTask: (id: "daily.shop" | "daily.contest" | "produce.run") => void;
   notify: (msg: string, level?: "info" | "success" | "error") => void;
 }
 
@@ -97,7 +97,7 @@ export function ScriptConfigView({
     [notify],
   );
 
-  const page = activeManifest?.id === "daily.shop" || activeManifest?.id === "produce.run"
+  const page = activeManifest?.id === "daily.shop" || activeManifest?.id === "daily.contest" || activeManifest?.id === "produce.run"
     ? activeManifest.id : null;
 
   useEffect(() => {

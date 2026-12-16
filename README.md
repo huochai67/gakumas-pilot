@@ -58,6 +58,52 @@ cargo build --release --workspace
 .\target\release\gkpilot.exe export-bundle
 ```
 
+## 竞技场
+
+「竞技场」页面提供胜率估算和自动挑战。连接游戏，打开游戏中的竞技场对手列表并关闭弹窗，页面会自动同步双方阵容、排名、积分和剩余挑战次数。点击「估算胜率」只在本机比较各舞台及整场胜率，不发起挑战或修改编队。断开连接或离开对手列表后暂停同步，阵容、对手或规则变化后原胜率失效。
+
+「自动挑战」使用日常竞技场脚本，确认开始后会消耗游戏内挑战次数。每场重新读取阵容和次数，按所选策略决定对手，不直接使用上次估算结果。场次上限为 0 表示使用全部剩余次数。面板启动的任务正常结束后停留在对手列表，显示已核实的胜负和剩余次数。若提示需要人工核对，请先检查游戏现场，不要重复提交。
+
+面板修改只用于本次运行，点击「保存为日常策略」才会更新总览和一键日常使用的配置。实验性预测与手动估算共用页面上的模拟场次，按预测挑战至少需要 2 场并单独开启授权。
+
+页面估算和日常任务的实验性预测每次都会重新随机抽样，同一轮的对手共用一组样本。重复估算时结果可能略有波动，增加模拟场次可以减小波动。估算不能预知下一场胜负。
+
+升级后请更新游戏桥、重启游戏并运行 `gkpilot master-sync --force`。旧缓存无法证明资源条件评分表已读取，不能用于新版竞技场估算；若发现不支持的规则，估算会停止。
+
+### 离线 CLI
+
+离线 CLI 可用 `--seed` 指定种子，在阵容和场次相同时复现估算结果。编队搜索仅比较有限候选，不保证全局最优。回放使用实录动作；独立预测只使用初始信息与种子，模拟结束后再比较实录。旧战报缺少规则时通过 `--rules` 指定同版本的赛前阵容。
+
+```powershell
+gkpilot contest preview.json --mode simulate --seed 42 --samples 128
+gkpilot contest preview.json --mode play --seed 42 --rival middle
+gkpilot contest inventory.json --mode optimize --rival high --samples 32 --candidate-limit 64
+gkpilot contest battle.json --mode replay
+gkpilot contest battle.json --mode predict --rules preview.json
+```
+
+`verify` 用于核对一次实际对战的完整链路：先保存赛前阵容，对战后保存对应战报，指定当时对手所在的位置，例如 `gkpilot contest battle.json --mode verify --preview preview.json --rival high`。它从预览还原双方各位置的入场数据，只取战报中的角色种子进行盲算，再核对指令、三属性、结算和整场胜负。`inputExact` 是入场数据吻合的角色数，`aligned` 表示全部吻合；校验有差异时 CLI 返回非零退出码并保留报告。
+
+编队搜索只考虑能确认出牌策略的组合。先按独立种子初筛，最多选 3 支候选队与原队用请求指定的种子和场次重新比较。`winRate` 与 `baselineWinRate` 都是复评值，`unknownStrategyPairs` 列出因缺少组合策略而未评估的配对数。
+
+Lua 使用 `pilot.solver.contest_simulate({mode="simulate", snapshot=snapshot, seed=42, samples=128})`。日常任务默认仍按最低战力选择；可选最高胜率、最高期望胜奖或满足最低胜率后积分最高。模拟失败、未达到阈值或阵容变化时不改选其他人挑战。若发现上次未处理的对局，或无法核实本场结果和扣次，日常任务停止并保留当前界面，请手动核对后再运行。
+
+### 采集快照
+
+离线 CLI 使用的快照包含玩家名和记忆标识，分享前请脱敏。更新游戏桥并停留在竞技场对手列表，关闭弹窗后执行：
+
+```powershell
+.\target\release\gkpilot.exe eval 'return pilot.read.pvp_state({includeLineups=true})'
+```
+
+只读取当前编队，不发起挑战。`rules` 包含赛季舞台、倍率表、公共牌和自动出牌搜索参数，`own.teams` 与 `rivals[].teams` 按 `stage` 对应舞台，保留各位置的主副记忆、技能卡改造、P 道具和能力倍率。我方启用的卡牌转换在 `own.conversions`，对手的转换在各位置的 `conversions`。缺少 `rules` 时不要用综合力代替阵容。无参数的 `pvp_state()` 仍只读摘要。快照不包含下一场的实际随机种子或预测胜率。
+
+`memoryCards` 和 `memoryItemIds` 是每个位置的记忆合并结果，不含公共牌和舞台道具。不要直接拼接主副记忆。赛前的三属性倍率是预览值，入场时还会取整。
+
+编队搜索用 `pilot.read.pvp_state({includeLineups=true,includeMemories=true})`，普通胜率模拟不需要读取记忆库。
+
+在「対戦履歴 → 対戦詳細」的比赛结果页执行 `return pilot.read.pvp_state({includeResult=true})`，可读取 `battle`，核对已完成比赛的入场牌组、倍率、各位置种子、出牌下标和分数。不能同时请求赛前和赛后数据。
+
 ## 每日商店
 
 「商店策略 → 按最大数量购买」默认开启。每种符合筛选规则的限购商品按剩余限额、当前单价和金币余额一次购买，关闭后每种只买 1 份。不限次商品每次运行最多买 1 份。活动兑换所单独配置，免费礼包领取规则不变。首次使用批量购买前请更新游戏桥并重启游戏。

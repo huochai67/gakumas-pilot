@@ -8,6 +8,7 @@ publish.workspace = true
 [dependencies]
 pilot-protocol.workspace = true
 engine-core.workspace = true
+engine-contest.workspace = true
 engine-bench.workspace = true
 engine-deck.workspace = true
 serde.workspace = true
@@ -19,5 +20,6 @@ anyhow.workspace = true
 tracing.workspace = true
 chrono.workspace = true
 uuid.workspace = true
+fastrand.workspace = true
 dirs.workspace = true
 toml.workspace = true

@@ -8,7 +8,14 @@ using System.Text.Json;
 using BepInEx;
 using UnityEngine;
 using AuditionSort = Campus.Common.Master.ProduceStepAuditionDifficultySortType;
+using AutoSort = Campus.Common.Master.ProduceExamAutoEvaluationSortType;
+using CardSelectSort = Campus.Common.Master.ProduceExamAutoCardSelectEvaluationSortType;
+using GrowSort = Campus.Common.Master.ProduceExamAutoGrowEffectEvaluationSortType;
 using MasterManager = Campus.Common.Master.MasterManager;
+using PlayCardSort = Campus.Common.Master.ProduceExamAutoPlayCardEvaluationSortType;
+using PlayProduceCardSort = Campus.Common.Master.ProduceExamAutoPlayProduceCardEvaluationSortType;
+using ResourceSort = Campus.Common.Master.ProduceExamAutoResourceEvaluationSortType;
+using TriggerSort = Campus.Common.Master.ProduceExamAutoTriggerEvaluationSortType;
 
 namespace GakumasPilotBridge
 {
@@ -366,46 +373,6 @@ namespace GakumasPilotBridge
             return new { count = items.Count, items, activeCategory };
         }
 
-        internal static object ReadPvpState()
-        {
-            int remaining = 0;
-            long rank = 0, rate = 0;
-            var rivals = new List<object>();
-            try
-            {
-                var season = Campus.Common.User.UserDataManager.PvpRateSeasonTop;
-                if (season != null)
-                {
-                    remaining = season.RemainingDailyPlayCount;
-                    rank = season.Rank;
-                    rate = season.Rate;
-                }
-                var presenters = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.PvpRateTopScreenPresenter>();
-                if (presenters != null && presenters.Length > 0)
-                {
-                    var model = PresenterUtil.ReadModel(presenters[0]);
-                    var rList = PresenterUtil.Member(model, "Rivals") ?? PresenterUtil.Member(model, "PvpRateRivals");
-                    if (rList != null)
-                    {
-                        string[] slots = { "high", "middle", "low" };
-                        var indexer = rList.GetType().GetProperty("Item");
-                        for (int i = 0; i < 3; i++)
-                        {
-                            try
-                            {
-                                var rv = indexer?.GetValue(rList, new object[] { i }) as Campus.Common.Proto.Client.Api.PvpRateRival;
-                                if (rv == null) break;
-                                rivals.Add(new { slot = slots[i], userId = "", name = rv.Profile?.Name ?? "", power = rv.TotalPower });
-                            }
-                            catch { break; }
-                        }
-                    }
-                }
-            }
-            catch { }
-            return new { remainingChallenges = remaining, rank, rate, rivals };
-        }
-
         internal static object ReadClubState()
         {
             bool inClub = false, reqReceivable = false, reqActive = false;
@@ -668,6 +635,8 @@ namespace GakumasPilotBridge
 
         internal static object DumpMasterTables(string tablesRaw, string outDir, int limit)
         {
+            string masterHash = MasterManager.MasterVersion;
+            if (string.IsNullOrEmpty(masterHash)) throw new InvalidOperationException("master not loaded");
             string dir = string.IsNullOrWhiteSpace(outDir)
                 ? Path.Combine(Paths.BepInExRootPath, "gakumas-master")
                 : Path.GetFullPath(outDir);
@@ -680,6 +649,7 @@ namespace GakumasPilotBridge
                     "ProduceCardCustomize", "ProduceCardSearch", "ProduceCardPool",
                     "ProduceItem", "ProduceItemEffect", "ProduceCustomizeItem", "ProduceDrink", "ProduceDrinkEffect",
                     "ProduceExamGimmickEffectGroup", "EffectGroup", "ProduceEffect",
+                    "ProduceExamAutoEvaluation", "ProduceExamAutoGrowEffectEvaluation", "ProduceExamAutoResourceEvaluation",
                     "ProduceExamAutoCardSelectEvaluation", "ProduceExamAutoTriggerEvaluation",
                     "ProduceExamAutoPlayProduceCardEvaluation", "Produce", "IdolCard", "SupportCard",
                     "ProduceStepAuditionDifficulty", "ProduceExamBattleConfig", "ProduceGrade", "ProduceSetting"
@@ -696,13 +666,14 @@ namespace GakumasPilotBridge
                     var itemProp = list.GetType().GetProperty("Item", new[] { typeof(int) });
                     if (countProp == null || itemProp == null) throw new InvalidDataException("invalid master list");
                     int n = Convert.ToInt32(countProp.GetValue(list));
-                    if (n == 0) throw new InvalidDataException("empty master table");
+                    // An observed empty resource table proves that no conditional AI rules apply.
+                    if (n == 0 && table != "ProduceExamAutoResourceEvaluation")
+                        throw new InvalidDataException("empty master table");
                     if (limit > 0) n = Math.Min(n, limit);
                     var rows = new List<object>(n);
                     // Dump the actual protobuf columns, not computed links to entire NPC
                     // groups or derived item effects. Required IDs must never be skipped.
-                    PropertyInfo[] columns = table is "ProduceStepAuditionDifficulty" or "ProduceCustomizeItem"
-                        ? MasterColumns(table, itemProp.PropertyType) : null;
+                    PropertyInfo[] columns = MasterColumns(table, itemProp.PropertyType);
                     for (int i = 0; i < n; i++)
                     {
                         var r = itemProp.GetValue(list, new object[] { i })
@@ -718,7 +689,9 @@ namespace GakumasPilotBridge
                     written.Add(new { table, error = e.GetBaseException().Message });
                 }
             }
-            return new { outDir = dir, masterHash = MainThreadPump.CachedMasterHash ?? "", files = written };
+            if (MasterManager.MasterVersion != masterHash)
+                throw new InvalidOperationException("master changed during dump; discard these files");
+            return new { outDir = dir, masterHash, files = written };
         }
 
         private static object MasterRows(string table)
@@ -731,6 +704,34 @@ namespace GakumasPilotBridge
             if (table == "ProduceCustomizeItem")
                 return MasterManager.ProduceCustomizeItemMaster?.GetAllWithSortByKey(
                     Campus.Common.Master.ProduceCustomizeItemSortType.Id_Asc);
+
+            // The one-key overload is not deterministic within an exam type.
+            // Preserve the complete key order used by each native index.
+            switch (table)
+            {
+                case "ProduceExamAutoEvaluation":
+                    return MasterManager.ProduceExamAutoEvaluationMaster?.GetAllWithSortByKey(
+                        AutoSort.Type_Asc, AutoSort.ExamEffectType_Asc, AutoSort.RemainingTerm_Asc, AutoSort.EvaluationType_Asc);
+                case "ProduceExamAutoGrowEffectEvaluation":
+                    return MasterManager.ProduceExamAutoGrowEffectEvaluationMaster?.GetAllWithSortByKey(
+                        GrowSort.Type_Asc, GrowSort.ExamEffectType_Asc, GrowSort.RemainingTerm_Asc, GrowSort.GrowEffectType_Asc);
+                case "ProduceExamAutoCardSelectEvaluation":
+                    return MasterManager.ProduceExamAutoCardSelectEvaluationMaster?.GetAllWithSortByKey(
+                        CardSelectSort.Type_Asc, CardSelectSort.ExamEffectType_Asc, CardSelectSort.RemainingTerm_Asc, CardSelectSort.EvaluationType_Asc);
+                case "ProduceExamAutoTriggerEvaluation":
+                    return MasterManager.ProduceExamAutoTriggerEvaluationMaster?.GetAllWithSortByKey(
+                        TriggerSort.Type_Asc, TriggerSort.ExamStatusEnchantProduceExamTriggerId_Asc);
+                case "ProduceExamAutoPlayProduceCardEvaluation":
+                    return MasterManager.ProduceExamAutoPlayProduceCardEvaluationMaster?.GetAllWithSortByKey(
+                        PlayProduceCardSort.Type_Asc, PlayProduceCardSort.ProduceCardId_Asc, PlayProduceCardSort.RemainingTerm_Asc);
+                case "ProduceExamAutoResourceEvaluation":
+                    return MasterManager.ProduceExamAutoResourceEvaluationMaster?.GetAllWithSortByKey(
+                        ResourceSort.Type_Asc, ResourceSort.ResourceType_Asc, ResourceSort.ResourceId_Asc,
+                        ResourceSort.RemainingTerm_Asc, ResourceSort.EvaluationType_Asc);
+                case "ProduceExamAutoPlayCardEvaluation":
+                    return MasterManager.ProduceExamAutoPlayCardEvaluationMaster?.GetAllWithSortByKey(
+                        PlayCardSort.ProduceCardId_Asc, PlayCardSort.RemainingTerm_Asc);
+            }
 
             var prop = typeof(MasterManager).GetProperty(table + "Master", BindingFlags.Public | BindingFlags.Static);
             var master = prop?.GetValue(null) ?? throw new InvalidDataException("master unavailable");
@@ -746,12 +747,23 @@ namespace GakumasPilotBridge
 
         private static PropertyInfo[] MasterColumns(string table, Type type)
         {
+            string[] required = table switch
+            {
+                "ProduceCustomizeItem" => new[] { "Id", "ProduceEffectIds" },
+                "ProduceStepAuditionDifficulty" => new[] { "Id", "ProduceId", "StepType", "Number", "ProduceExamBattleConfigId", "ProduceExamGimmickEffectGroupId" },
+                "ProduceExamAutoEvaluation" => new[] { "Type", "ExamEffectType", "RemainingTerm", "EvaluationType", "Evaluation", "ExamStatusEnchantCoefficientPermil" },
+                "ProduceExamAutoGrowEffectEvaluation" => new[] { "Type", "ExamEffectType", "RemainingTerm", "GrowEffectType", "Evaluation", "ExamStatusEnchantCoefficientPermil" },
+                "ProduceExamAutoCardSelectEvaluation" => new[] { "Type", "ExamEffectType", "RemainingTerm", "EvaluationType", "Evaluation" },
+                "ProduceExamAutoTriggerEvaluation" => new[] { "Type", "ExamStatusEnchantProduceExamTriggerId", "CoefficientPermil", "Count" },
+                "ProduceExamAutoPlayProduceCardEvaluation" => new[] { "Type", "ProduceCardId", "RemainingTerm", "Evaluation" },
+                "ProduceExamAutoResourceEvaluation" => new[] { "Type", "ResourceType", "ResourceId", "RemainingTerm", "EvaluationType", "Addition", "Multiplication" },
+                "ProduceExamAutoPlayCardEvaluation" => new[] { "ProduceCardId", "RemainingTerm", "Evaluation" },
+                _ => null
+            };
+            if (required == null) return null;
             var columns = type.GetProperties(BindingFlags.Public | BindingFlags.Instance)
                 .Where(p => type.GetProperty(p.Name + "FieldNumber", BindingFlags.Public | BindingFlags.Static) != null)
                 .ToArray();
-            string[] required = table == "ProduceCustomizeItem"
-                ? new[] { "Id", "ProduceEffectIds" }
-                : new[] { "Id", "ProduceId", "StepType", "Number", "ProduceExamBattleConfigId", "ProduceExamGimmickEffectGroupId" };
             foreach (string name in required)
             {
                 var field = columns.FirstOrDefault(p => p.Name == name);
@@ -845,12 +857,10 @@ namespace GakumasPilotBridge
             var countProp = t.GetProperty("Count") ?? t.GetProperty("Length");
             if (itemProp != null && countProp != null)
             {
-                int n = Math.Min(Convert.ToInt32(countProp.GetValue(v)), 256);
+                int n = Convert.ToInt32(countProp.GetValue(v));
                 var list = new List<object>(n);
                 for (int i = 0; i < n; i++)
-                {
-                    try { list.Add(ProjectVal(itemProp.GetValue(v, new object[] { i }), depth + 1)); } catch { }
-                }
+                    list.Add(ProjectVal(itemProp.GetValue(v, new object[] { i }), depth + 1));
                 return list;
             }
             var id = PresenterUtil.Member(v, "Id") as string;

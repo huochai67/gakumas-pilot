@@ -65,6 +65,258 @@
 ---@field currencyId string
 ---@field reserve integer
 
+---@class PvpMemoryCard
+---@field id string
+---@field upgradeCount integer
+---@field customizeCount integer
+---@field customizeGrowEffectIds string[]
+
+---@class PvpCard: PvpMemoryCard
+---@field customizes {id: string, customizeCount: integer}[]
+---@field freeCustomizes {id: string, customizeCount: integer}[]
+
+---@class PvpMemory
+---@field memoryId? string Opaque owned memory identifier; empty for opponents.
+---@field examEffectType? string
+---@field characterId string
+---@field idolCardId string
+---@field planType string
+---@field power integer
+---@field idolCardLevelLimitRank integer
+---@field idolCardPotentialRank integer
+---@field isPrimaStella boolean
+---@field vocal integer
+---@field dance integer
+---@field visual integer
+---@field stamina integer
+---@field cards PvpCard[]
+---@field itemIds string[]
+
+---@class PvpSlot
+---@field main PvpMemory
+---@field sub? PvpMemory
+---@field memoryCards PvpMemoryCard[] Native memory merge, before stage and common resources.
+---@field memoryItemIds string[]
+---@field power integer
+---@field supportBonusPermyriad integer
+---@field isDefault? boolean
+---@field conversions? {beforeProduceCardId: string, afterProduceCardId: string}[] Rival overrides only.
+---@field examEffectType string
+---@field vocal integer
+---@field dance integer
+---@field visual integer
+---@field stamina integer
+---@field vocalBonusPermil integer Preview before final rounding.
+---@field danceBonusPermil integer Preview before final rounding.
+---@field visualBonusPermil integer Preview before final rounding.
+
+---@class PvpTeam
+---@field stage integer One-based stage ID, not the array position.
+---@field slots (PvpSlot|nil)[]
+
+---@class PvpStage
+---@field stage integer
+---@field unlockedSlots integer
+---@field planType string
+---@field turn integer
+---@field vocal integer
+---@field dance integer
+---@field visual integer
+---@field itemIds string[]
+---@field gimmickId string
+---@field scoreConfigId string
+---@field scoreTable {parameter: integer, vocalPermil: integer, dancePermil: integer, visualPermil: integer}[]
+---@field penaltyMinPermil? integer
+---@field penaltyMaxPermil? integer
+
+---@class PvpRules
+---@field appVersion string
+---@field masterHash string
+---@field configId string
+---@field examSettingId string
+---@field examBattleFirstRankBonusPermil integer
+---@field searchVersion string
+---@field commonDecks {planType: string, cards: PvpCard[], searchTurns: integer, searchCommands: integer}[]
+---@field stages PvpStage[]
+
+---@class PvpPlayer
+---@field characterId string
+---@field idolCardId string
+---@field planType string
+---@field examEffectType string
+---@field seed integer
+---@field power integer
+---@field vocal integer
+---@field dance integer
+---@field visual integer
+---@field maxStamina integer
+---@field vocalBonusPermil integer
+---@field danceBonusPermil integer
+---@field visualBonusPermil integer
+---@field cards PvpCard[]
+---@field itemIds string[]
+---@field customizeItemIds string[]
+---@field selections? integer[]
+---@field rank integer
+---@field score integer
+---@field vocalScore integer
+---@field danceScore integer
+---@field visualScore integer
+
+---@class PvpBattleStage
+---@field stage integer
+---@field limitTurn integer
+---@field vocal integer
+---@field dance integer
+---@field visual integer
+---@field gimmickId string
+---@field own (PvpPlayer|nil)[]
+---@field rival (PvpPlayer|nil)[]
+---@field userBattleScore integer
+---@field rivalBattleScore integer
+---@field userWinBonus integer
+---@field rivalWinBonus integer
+---@field userTotalScore integer
+---@field rivalTotalScore integer
+---@field isWin boolean
+
+---@class PvpBattle
+---@field appVersion string
+---@field masterVersion string
+---@field masterHash string
+---@field examSettingId string
+---@field vocal integer
+---@field dance integer
+---@field visual integer
+---@field isValidVersion boolean
+---@field isHistory boolean
+---@field isRehearsal boolean
+---@field isWin boolean
+---@field stages PvpBattleStage[]
+
+---@alias PvpRivalSlot "high"|"middle"|"low"
+
+---@class PvpRival
+---@field slot PvpRivalSlot
+---@field name string
+---@field userId string
+---@field power integer
+---@field earnedRate? integer
+---@field isNpc? boolean
+---@field teams? PvpTeam[]
+---@field lineupGuard? string Opaque preview binding; use unchanged for both challenge and start.
+
+---@class PvpUnit
+---@field power integer
+---@field conversions {beforeProduceCardId: string, afterProduceCardId: string}[]
+---@field teams PvpTeam[]
+---@field memories? PvpMemory[] Only when requesting includeMemories with includeLineups.
+---@field allowSameCharacter? boolean
+---@field supportBonusPermyriad? integer
+
+---@class PvpSnapshot
+---@field remainingChallenges? integer Live reads only.
+---@field rank? integer
+---@field rate? integer
+---@field grade? integer
+---@field rivals PvpRival[]
+---@field rules? PvpRules Current rules, including when viewing a historical result.
+---@field battle? PvpBattle Only available with includeResult on a completed contest result.
+---@field own? PvpUnit
+
+---@class ContestRequest
+---@field mode "simulate"|"play"|"predict"|"replay"|"verify"|"optimize"
+---@field snapshot PvpSnapshot
+---@field preview? PvpSnapshot Required with rival for verify. snapshot is the completed battle.
+---@field rules? PvpRules Matching rules for imported results.
+---@field rival? PvpRivalSlot Omit to simulate all rivals; play and optimize default to high.
+---@field seed? integer Unsigned 32-bit simulation seed.
+---@field samples? integer
+---@field threads? integer
+---@field budgetMs? integer
+---@field candidateLimit? integer
+
+---@class ContestDistribution
+---@field mean number
+---@field p10 number
+---@field p50 number
+---@field p90 number
+
+---@class ContestForecast
+---@field slot PvpRivalSlot
+---@field name string
+---@field power integer
+---@field earnedRate integer
+---@field winRate number Fraction between 0 and 1.
+---@field expectedPoints number Win probability times awarded points; excludes loss penalties.
+---@field wins integer
+---@field stages {stage: integer, winRate: number, own: ContestDistribution, rival: ContestDistribution}[]
+
+---@class ContestActor
+---@field characterId string
+---@field idolCardId string
+---@field seed integer
+---@field score integer
+---@field vocalScore integer
+---@field danceScore integer
+---@field visualScore integer
+---@field turns {turn: integer, action: integer, cardId: string, score: integer, hand: string[], evaluation?: number, searchedNodes: integer}[]
+---@field position? integer One-based physical position in an audited team.
+---@field inputExact? boolean Verify: reconstructed pre-deal actor matches the battle.
+---@field simulationDifference? string Verify: first action or scoring difference.
+---@field exact? boolean Audit only.
+---@field expectedScore? integer
+---@field expectedActions? integer[]
+---@field firstDifference? string
+
+---@class ContestStageResult
+---@field stage integer
+---@field isWin? boolean Missing when the audit cannot settle this stage.
+---@field expectedWin? boolean
+---@field own ContestActor[]
+---@field rival ContestActor[]
+---@field userBattleScore? integer
+---@field rivalBattleScore? integer
+---@field userWinBonus? integer
+---@field rivalWinBonus? integer
+---@field userTotalScore? integer
+---@field rivalTotalScore? integer
+
+---@class ContestMemoryRef
+---@field characterId string
+---@field idolCardId string
+---@field memoryId string
+
+---@class ContestResult
+---@field mode "simulate"|"play"|"predict"|"replay"|"verify"|"optimize"
+---@field aligned? boolean All actors, stage settlements and match result agree.
+---@field inputExact? integer Verify: number of matching pre-deal actors.
+---@field elapsedMs number
+---@field seed? integer
+---@field samples? integer
+---@field rivals? ContestForecast[] Simulate.
+---@field slot? PvpRivalSlot Play, verify or optimize.
+---@field isWin? boolean Play or complete audit.
+---@field stages? ContestStageResult[] Play or audit.
+---@field exact? integer Audit: number of exact actors.
+---@field total? integer
+---@field stageExact? integer
+---@field expectedWin? boolean
+---@field baselineWinRate? number Optimize.
+---@field winRate? number
+---@field evaluated? integer Search proposals excluding the baseline.
+---@field searchSeed? integer
+---@field searchSamples? integer
+---@field reevaluationSeed? integer
+---@field reevaluationSamples? integer
+---@field reevaluated? integer Finalists including the baseline.
+---@field baselineWins? integer
+---@field wins? integer
+---@field unknownStrategyPairs? integer
+---@field excluded? integer
+---@field provenOptimal? boolean
+---@field teams? {stage: integer, slots: {main: ContestMemoryRef, sub?: ContestMemoryRef, mean: number}[]}[]
+
 ---@class PilotNav
 ---@field goto_screen fun(screen: string): ActionResult
 ---@field go_home fun(): ActionResult
@@ -85,7 +337,7 @@
 ---@field exchange_items fun(): ExchangeSnapshot
 ---@field mission_list fun(params?: { category?: string }): { items: table[], activeCategory?: string, count: integer }
 ---@field gift_list fun(): table
----@field pvp_state fun(): table
+---@field pvp_state fun(params?: {includeLineups?: boolean, includeMemories?: boolean, includeResult?: boolean}): PvpSnapshot
 ---@field club_state fun(): table
 ---@field capsule_state fun(): {machines: {kind: string, unlocked: boolean, coinBalance: integer, drawCost: integer, maxDrawCount: integer}[]}
 ---@field support_list fun(): table
@@ -126,7 +378,8 @@
 ---@field exchange_buy fun(params: ExchangeQuote): ActionResult
 ---@field pvp_enter fun(): ActionResult
 ---@field pvp_auto_set fun(): ActionResult
----@field pvp_challenge fun(params: { rival: string }): ActionResult
+---@field pvp_challenge fun(params: { rival: PvpRivalSlot, lineupGuard?: string }): ActionResult
+---@field pvp_start fun(params: { rival: PvpRivalSlot, lineupGuard: string }): ActionResult
 ---@field club_enter fun(): ActionResult
 ---@field club_receive fun(): ActionResult
 ---@field club_request fun(): ActionResult
@@ -164,6 +417,7 @@
 ---@field scores {index: integer, mean: number}[]
 
 ---@class PilotSolver
+---@field contest_simulate fun(req: ContestRequest): ContestResult
 ---@field choose_card fun(req: { state: table, offer: table }): PilotCardChoice
 ---@field solve_exam fun(req: { mode?: string, budgetMs?: integer, threads?: integer, openingJson?: table, obs?: table, loadout?: table }): table
 ---@field exam_session_reset fun()

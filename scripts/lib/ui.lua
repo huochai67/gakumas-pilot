@@ -28,6 +28,19 @@ function M.requested(result)
   return result.status == "requested" or result.status == "completed"
 end
 
+-- PathInput checks the active hierarchy and overlay before dispatching input.
+-- Only for non-spending transitions, after rechecking the foreground each time.
+function M.path_not_ready(result)
+  local message = result.message or ""
+  if result.status == "blocked" then
+    return message:find("^blocked: CanvasGroup%(") ~= nil or message:find("^blocked: CampusBlocking%(") ~= nil
+      or message:find("^blocked: GraphicRaycaster%(") ~= nil or message == "blocked: LoadingManager"
+      or message:find("^blocked: disabled ") ~= nil
+  end
+  return result.status == "unavailable"
+    and (message:find("^not found: ") ~= nil or message:find("^inactive: ") ~= nil)
+end
+
 ---@param path string
 ---@param expected_layer? string
 ---@return boolean, ActionResult

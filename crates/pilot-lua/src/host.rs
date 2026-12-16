@@ -127,19 +127,24 @@ impl LuaRunner {
             .to_string_lossy()
             .replace('\\', "/");
 
-        self.engine.set_running_task(Some(label.clone())).await;
-        let run_res = self
-            .exec_lua_chunk(&label, &source, args, confirm_danger, true)
-            .await;
-        self.engine.set_running_task(None).await;
-        run_res
+        let _task = self.engine.begin_task(label.clone())?;
+        self.exec_lua_chunk(&label, &source, args, confirm_danger, true).await
     }
 
+    /// A standalone snippet belongs to the caller's existing trace.
     pub async fn eval_snippet(
         &self,
         code: &str,
         confirm_danger: bool,
     ) -> PilotResult<LuaRunOutput> {
+        let _task = self.engine.begin_local_task("eval")?;
+        self.exec_lua_chunk("<snippet>", code, json!({}), confirm_danger, false)
+            .await
+    }
+
+    /// Each live evaluation on the shared desktop engine gets its own trace.
+    pub async fn eval_task(&self, code: &str, confirm_danger: bool) -> PilotResult<LuaRunOutput> {
+        let _task = self.engine.begin_task("eval".into())?;
         self.exec_lua_chunk("<snippet>", code, json!({}), confirm_danger, false)
             .await
     }
@@ -217,13 +222,20 @@ impl LuaRunner {
     }
 
     /// Evaluate a strategy against captured data, never against the running game.
-    pub fn eval_offline(&self, code: &str, snapshot: &Value) -> PilotResult<LuaRunOutput> {
+    pub async fn eval_offline(&self, code: &str, snapshot: &Value) -> PilotResult<LuaRunOutput> {
         let logs = Arc::new(Mutex::new(Vec::new()));
         let lua = self.local_vm(Arc::clone(&logs))?;
+        let pilot: Table = lua.globals().get("pilot").map_err(map_lua_err)?;
+        pilot.set("solver", contest_solver(&lua, &self.engine, true).map_err(map_lua_err)?)
+            .map_err(map_lua_err)?;
         lua.globals().set("snapshot", lua.to_value(snapshot).map_err(map_lua_err)?)
             .map_err(map_lua_err)?;
-        let value: LuaValue = lua.load(code).set_name("<offline>").eval().map_err(map_lua_err)?;
-        Ok(output("<offline>", &logs, &value))
+        let value = lua.load(code).set_name("<offline>").eval_async::<LuaValue>().await;
+        // Even a policy which caught the final solver error must not report success.
+        if lua.app_data_ref::<pilot_core::engine::RunningTask>().is_some() && self.engine.is_cancelled() {
+            return Err(PilotError::Cancelled);
+        }
+        Ok(output("<offline>", &logs, &value.map_err(map_lua_err)?))
     }
 
     fn local_vm(&self, logs: Arc<Mutex<Vec<String>>>) -> PilotResult<Lua> {
@@ -347,6 +359,31 @@ fn configure_package_path(lua: &Lua, scripts_dir: &Path) -> LuaResult<()> {
     let custom = format!("{dir}/?.lua;{dir}/?/init.lua;{existing}");
     pkg.set("path", custom)?;
     Ok(())
+}
+
+// The only solver exposed in the offline VM. No read/action callbacks, live
+// session state or bridge lookup is needed to simulate a captured snapshot.
+fn contest_solver(lua: &Lua, engine: &Arc<PilotEngine>, offline: bool) -> LuaResult<Table> {
+    let solver = lua.create_table()?;
+    let engine = Arc::clone(engine);
+    solver.set("contest_simulate", lua.create_async_function(move |lua, req: Table| {
+        let engine = Arc::clone(&engine);
+        async move {
+            // Pure previews never claim the engine. Once this VM simulates,
+            // its guard survives pcall, solver replacement and Lua collection.
+            if offline && lua.app_data_ref::<pilot_core::engine::RunningTask>().is_none() {
+                let task = engine.begin_local_task("offline").map_err(mlua::Error::external)?;
+                lua.set_app_data(task);
+            }
+            if engine.is_cancelled() {
+                return Err(mlua::Error::external(PilotError::Cancelled));
+            }
+            let request = serde_json::to_value(&req).map_err(mlua::Error::external)?;
+            let result = engine.contest_in_task(request).await.map_err(mlua::Error::external)?;
+            lua.to_value(&result)
+        }
+    })?)?;
+    Ok(solver)
 }
 
 fn build_pilot_module(
@@ -633,6 +670,7 @@ fn build_pilot_module(
         "pvp_enter",
         "pvp_auto_set",
         "pvp_challenge",
+        "pvp_start",
         "club_enter",
         "club_receive",
         "club_request",
@@ -663,8 +701,8 @@ fn build_pilot_module(
     ];
     m.set("act", bridge_methods(lua, &engine, actions, 12_000, default_confirm)?)?;
 
-    // pilot.solver (direct gakumas-engine seedlock-fast / open-gnrpa + stateful ExamSession)
-    let solver_tbl = lua.create_table()?;
+    // Only the live module exposes the stateful exam and deck helpers.
+    let solver_tbl = contest_solver(lua, &engine, false)?;
     {
         let eng = Arc::clone(&engine);
         solver_tbl.set(
@@ -1112,6 +1150,8 @@ fn map_lua_err(err: mlua::Error) -> PilotError {
                     reason: reason.clone(),
                 },
                 PilotError::Cancelled => PilotError::Cancelled,
+                PilotError::Master(message) => PilotError::Master(message.clone()),
+                PilotError::Solver(message) => PilotError::Solver(message.clone()),
                 other => PilotError::Other(other.to_string()),
             };
         }
@@ -1552,8 +1592,52 @@ return M
         let _ = fs::remove_dir_all(&tmp);
     }
 
-    #[test]
-    fn offline_preview_uses_only_supplied_data_and_read_only_config() {
+    #[tokio::test]
+    async fn offline_pcall_cannot_restart_a_cancelled_simulation() {
+        let tmp = std::env::temp_dir().join(format!("pilot_offline_cancel_{}", std::process::id()));
+        let cfg = PilotConfig {
+            runs_dir: tmp.join("runs"),
+            master_pack_path: tmp.join("missing.gkmp"),
+            ..PilotConfig::default()
+        };
+        let engine = PilotEngine::new(cfg, Arc::new(MockBackend::new()), HandoffMode::CliFailFast).unwrap();
+        let runner = LuaRunner::new(Arc::clone(&engine), &tmp);
+        let run_id = engine.tracer().current_run_id();
+        {
+            let lua = runner.local_vm(Arc::new(Mutex::new(Vec::new()))).unwrap();
+            let solver = contest_solver(&lua, &engine, true).unwrap();
+            lua.globals().set("solver", solver).unwrap();
+            let stop = Arc::clone(&engine);
+            lua.globals().set("stop", lua.create_function(move |_, ()| {
+                stop.request_cancel();
+                Ok(())
+            }).unwrap()).unwrap();
+
+            let result = lua.load(r#"
+                local req = {snapshot = {rules = {masterHash = 'offline'}}}
+                assert(not pcall(solver.contest_simulate, req))
+                stop()
+                local ok, err = pcall(solver.contest_simulate, req)
+                assert(not ok and tostring(err):find("operation cancelled", 1, true))
+                return solver.contest_simulate(req)
+            "#).eval_async::<LuaValue>().await.map_err(map_lua_err);
+            assert!(matches!(result, Err(PilotError::Cancelled)));
+            assert!(engine.is_cancelled());
+
+            let preview = runner.eval_offline("return snapshot.n * 2", &json!({"n": 3})).await.unwrap();
+            assert_eq!(preview.result, 6);
+            assert_eq!(engine.tracer().current_run_id(), run_id);
+            assert!(engine.is_cancelled());
+        }
+        assert!(!engine.is_cancelled());
+        assert!(engine.status().await.running_task.is_none());
+        let next = runner.eval_offline("return snapshot.n * 2", &json!({"n": 5})).await.unwrap();
+        assert_eq!(next.result, 10);
+        assert_eq!(engine.tracer().current_run_id(), run_id);
+    }
+
+    #[tokio::test]
+    async fn offline_preview_uses_only_supplied_data_and_read_only_config() {
         let tmp = std::env::temp_dir().join(format!("pilot_real_shop_{}", std::process::id()));
         let scripts_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()
@@ -1570,18 +1654,24 @@ return M
         cfg.master_pack_path = tmp.join("data/missing.gkmp");
 
         let mock = Arc::new(MockBackend::new());
-        let eng = PilotEngine::new(cfg, mock, HandoffMode::CliFailFast).unwrap();
+        let eng = PilotEngine::new(cfg, mock.clone(), HandoffMode::CliFailFast).unwrap();
         let runner = LuaRunner::new(eng, &scripts_dir);
 
         let preview = runner.eval_offline(r#"
             local cfg = pilot.config.load("daily.shop", {limit = 4})
             pilot.log("budget", snapshot.balance)
             return {count = math.min(cfg.limit, snapshot.balance // snapshot.price)}
-        "#, &json!({"balance": 35, "price": 10})).unwrap();
+        "#, &json!({"balance": 35, "price": 10})).await.unwrap();
         assert_eq!(preview.result["count"], 3);
         assert_eq!(preview.logs, ["budget 35"]);
-        assert!(runner.eval_offline("pilot.act.sheet_confirm()", &json!({})).is_err());
-        assert!(runner.eval_offline("pilot.config.save('daily.shop', {})", &json!({})).is_err());
+        assert!(runner.eval_offline("pilot.act.sheet_confirm()", &json!({})).await.is_err());
+        assert!(runner.eval_offline("pilot.config.save('daily.shop', {})", &json!({})).await.is_err());
+        let result = runner.eval_offline(r#"
+            assert(not pilot.call and not pilot.read and not pilot.solver.solve_live_exam)
+            return pilot.solver.contest_simulate({snapshot = snapshot})
+        "#, &json!({"rules":{"masterHash":"offline"}})).await;
+        assert!(matches!(result, Err(PilotError::Master(_))));
+        assert!(mock.recorded_calls().await.is_empty());
         assert!(!runner.config_store().exists("daily.shop").unwrap());
 
         let manifests = runner.discover_manifests().unwrap();
@@ -1606,7 +1696,7 @@ return M
             .any(|f| matches!(f.key.as_str(), "scenario" | "solverMode")));
         let shop = manifests.iter().find(|m| m.id == "daily.shop").unwrap();
         assert_eq!(shop.config_defaults["whitelist"], json!([]));
-        let preview = runner.eval_offline("return require('produce.preview')(snapshot)", &json!({})).unwrap();
+        let preview = runner.eval_offline("return require('produce.preview')(snapshot)", &json!({})).await.unwrap();
         assert_eq!(preview.result["live"], false);
         assert!(preview.result["dp"]["plan"].as_array().unwrap().len() >= 2);
         assert!(preview.result["dp"]["candidates"].as_array().unwrap().len() >= 2);
@@ -2428,7 +2518,7 @@ return M
                 ]
             }
         });
-        let preview = runner.eval_offline("return require('produce.preview')(snapshot)", &snapshot).unwrap();
+        let preview = runner.eval_offline("return require('produce.preview')(snapshot)", &snapshot).await.unwrap();
         assert_eq!(preview.result["live"], true);
         assert_eq!(preview.result["dp"]["currentStamina"], 33);
         assert_eq!(preview.result["dp"]["maxStamina"], 33);

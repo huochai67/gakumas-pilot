@@ -236,6 +236,64 @@ async fn failed_back_navigation_prevents_home_jump() {
 }
 
 #[tokio::test]
+async fn daily_startup_does_not_close_or_recover_an_unowned_contest_result() {
+    scenario("unowned_contest", r#"
+        local run = require('daily.run_all').run
+        local actions = 0
+        local function act() actions=actions+1; return requested end
+        pilot.nav.goto_screen, pilot.recover, pilot.act.invoke_callback = act, act, act
+        require('daily.activity_fee').run = act
+        pilot.state = function()
+            if now==0 then return {screen='pvp',screenState='HomeTop',loading=true} end
+            return {screen='ContestTotalResult',screenState='ContestTotalResult',layersActive=true,
+                topLayer='ContestResultRateRewardSheetPresenter'}
+        end
+        pilot.act.sheet_close = act
+        local result = run({args={enabledSteps={'daily.activity_fee','daily.contest'}}})
+        assert(result.ok==false and result.requiresHandoff and result.status=='unowned_contest')
+        assert(result['daily.contest'].ok==false and not result['daily.activity_fee'] and actions==0)
+        assert(not pcall(require('lib.nav').goto_screen, 'home') and actions==0)
+    "#).await;
+}
+
+#[tokio::test]
+async fn daily_chain_distinguishes_recoverable_errors_from_business_and_contest_failures() {
+    scenario("chain", r#"
+        local run = require('daily.run_all').run
+        local activity = require('daily.activity_fee')
+        local contest = require('daily.contest')
+        local club = require('daily.club')
+        local recoveries, later, jumps = 0, 0, 0
+        local screen = 'guild'
+        pilot.state = function() return {screen=screen} end
+        pilot.recover = function() recoveries = recoveries+1 end
+        pilot.nav.goto_screen = function(target)
+            jumps, screen = jumps+1, target
+            return requested
+        end
+        club.run = function() later=later+1; return {donated=1} end
+        activity.run = function() error('ordinary failure') end
+        contest.run = function() return {ok=true,skipped=true} end
+        local args = {enabledSteps={'daily.activity_fee','daily.contest','daily.club'}}
+        local summary = run({args=args})
+        assert(not summary['daily.activity_fee'].ok and summary['daily.contest'].ok)
+        assert(summary['daily.club'].result.donated==1 and later==1 and recoveries==1 and jumps==1)
+
+        screen = 'guild'
+        activity.run = function() return {ok=false,status='failed',reason='business failure'} end
+        summary = run({args=args})
+        assert(summary.ok==false and summary['daily.activity_fee'].error=='business failure')
+        assert(not summary['daily.contest'] and not summary['daily.club'])
+        activity.run = function() return {collected=true} end
+        contest.run = function() error('unknown delivery') end
+        summary = run({args=args})
+        assert(summary.ok==false and summary.requiresHandoff and summary['daily.activity_fee'].ok)
+        assert(not summary['daily.contest'].ok and summary.reason:find('unknown delivery',1,true))
+        assert(not summary['daily.club'] and later==1 and recoveries==1 and jumps==1)
+    "#).await;
+}
+
+#[tokio::test]
 async fn delayed_collection_never_resubmits_or_confirms_an_unknown_sheet() {
     scenario("fee", r#"
         local fee = require('daily.activity_fee')

@@ -27,7 +27,7 @@ local DEFAULT_STEPS = {
 local M = {
   id = "daily.run_all",
   name = "全套 0-LLM 日常闭环",
-  description = "按顺序编排执行各项日常自动化模块，单个步骤异常会自动恢复并继续",
+  description = "按顺序执行日常模块；普通异常会尝试恢复，竞技场未核实或需人工处理时停止",
   configSchema = {
     {
       key = "enabledSteps",
@@ -63,9 +63,21 @@ local function list_has(list, target)
   return false
 end
 
+local function stop(summary, name, result)
+  local reason = result.reason or result.error or result.message or "步骤未完成"
+  summary[name] = { ok = false, error = reason, result = result }
+  summary.ok = false
+  summary.status = result.status or "failed"
+  summary.requiresHandoff = result.requiresHandoff == true
+  summary.reason = reason
+  pilot.warn("停止日常：" .. name .. ": " .. reason)
+  return summary
+end
+
 M.run = function(ctx)
   local cfg = pilot.config.from_schema(M.id, M.configSchema, ctx and ctx.args)
-  nav.ensure_ready()
+  local _, pending = nav.prepare_daily()
+  if pending then return stop({}, "daily.contest", pending) end
 
   local enabled = cfg.enabledSteps or DEFAULT_STEPS
   local steps = {}
@@ -85,9 +97,18 @@ M.run = function(ctx)
     pilot.log("=== Running " .. (mod.name or mod_name) .. " ===")
     local ok, res = pcall(mod.run, { args = {}, script = mod_name })
     if ok then
+      if type(res) == "table" and (res.ok == false or res.requiresHandoff == true) then
+        return stop(summary, mod_name, res)
+      end
       summary[mod_name] = { ok = true, result = res }
     else
       pilot.wait.change(0) -- Propagate cancellation before starting recovery.
+      if mod_name == "daily.contest" then
+        -- Never send an escaped contest exception through communication retry.
+        return stop(summary, mod_name, {
+          ok = false, status = "interrupted", requiresHandoff = true, reason = tostring(res),
+        })
+      end
       pilot.warn("Step " .. mod_name .. " failed: " .. tostring(res))
       summary[mod_name] = { ok = false, error = tostring(res) }
       local recovered, err = pcall(pilot.recover)

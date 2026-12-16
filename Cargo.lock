@@ -956,7 +956,7 @@ checksum = "4ef6b89e5b37196644d8796de5268852ff179b44e96276cf4290264843743bb7"
 [[package]]
 name = "engine-bench"
 version = "0.6.0"
-source = "git+https://github.com/huochai67/gakumas-engine.git?branch=main#d44b8b5d9ca239e3bea3b04e84e92cbca42b770b"
+source = "git+https://github.com/huochai67/gakumas-engine.git?branch=main#79d453362c8da733af46e362c23b52c245943669"
 dependencies = [
  "engine-core",
  "engine-corpus",
@@ -968,9 +968,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "engine-contest"
+version = "0.6.0"
+source = "git+https://github.com/huochai67/gakumas-engine.git?branch=main#79d453362c8da733af46e362c23b52c245943669"
+dependencies = [
+ "engine-contest-model",
+ "engine-core",
+ "rayon",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "engine-contest-model"
+version = "0.6.0"
+source = "git+https://github.com/huochai67/gakumas-engine.git?branch=main#79d453362c8da733af46e362c23b52c245943669"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "engine-core"
 version = "0.6.0"
-source = "git+https://github.com/huochai67/gakumas-engine.git?branch=main#d44b8b5d9ca239e3bea3b04e84e92cbca42b770b"
+source = "git+https://github.com/huochai67/gakumas-engine.git?branch=main#79d453362c8da733af46e362c23b52c245943669"
 dependencies = [
  "serde",
  "serde_json",
@@ -982,7 +1002,7 @@ dependencies = [
 [[package]]
 name = "engine-corpus"
 version = "0.6.0"
-source = "git+https://github.com/huochai67/gakumas-engine.git?branch=main#d44b8b5d9ca239e3bea3b04e84e92cbca42b770b"
+source = "git+https://github.com/huochai67/gakumas-engine.git?branch=main#79d453362c8da733af46e362c23b52c245943669"
 dependencies = [
  "cap-std",
  "crossbeam-channel",
@@ -997,7 +1017,7 @@ dependencies = [
 [[package]]
 name = "engine-deck"
 version = "0.6.0"
-source = "git+https://github.com/huochai67/gakumas-engine.git?branch=main#d44b8b5d9ca239e3bea3b04e84e92cbca42b770b"
+source = "git+https://github.com/huochai67/gakumas-engine.git?branch=main#79d453362c8da733af46e362c23b52c245943669"
 dependencies = [
  "engine-core",
  "rayon",
@@ -2854,8 +2874,10 @@ dependencies = [
  "chrono",
  "dirs 5.0.1",
  "engine-bench",
+ "engine-contest",
  "engine-core",
  "engine-deck",
+ "fastrand",
  "pilot-protocol",
  "serde",
  "serde_json",
@@ -2885,6 +2907,7 @@ dependencies = [
 name = "pilot-protocol"
 version = "0.1.0"
 dependencies = [
+ "engine-contest-model",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

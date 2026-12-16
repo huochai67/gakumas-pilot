@@ -13,10 +13,10 @@ use tracing::{info, warn};
 
 use crate::backend::GameBackend;
 use crate::config::PilotConfig;
-use crate::deck;
+use crate::{contest, deck};
 use crate::error::{PilotError, PilotResult};
 use crate::guard::{ActionRequest, SafetyGuard};
-use crate::master::{MasterManager, MasterMeta};
+use crate::master::{MasterDump, MasterManager, MasterMeta};
 use crate::solver::{
     validate_live_exam_step_options, ExamSolveRequest, ExamSolveResult, LiveExamStepOptions,
     SolverService,
@@ -85,14 +85,31 @@ pub struct PilotEngine {
     tracer: Arc<TraceRecorder>,
     handoff_mode: HandoffMode,
 
-    running_task: RwLock<Option<String>>,
+    running_task: Arc<std::sync::Mutex<Option<ActiveTask>>>,
     paused_handoff: RwLock<Option<String>>,
-    cancel_flag: AtomicBool,
     event_pump_started: AtomicBool,
     resume_notify: Notify,
     handoff_tx: broadcast::Sender<HandoffEvent>,
     ui_events_tx: broadcast::Sender<BridgeEvent>,
     recovery_lock: Mutex<()>,
+}
+
+struct ActiveTask {
+    name: String,
+    contest_id: Option<String>,
+    cancelled: Arc<AtomicBool>,
+}
+
+/// Owned so an offline Lua VM can retain its task across solver calls.
+#[must_use]
+pub struct RunningTask(Arc<std::sync::Mutex<Option<ActiveTask>>>);
+
+impl Drop for RunningTask {
+    fn drop(&mut self) {
+        // A detached blocking worker must never observe a subsequent task's flag.
+        let task = self.0.lock().unwrap().take().unwrap();
+        task.cancelled.store(true, Ordering::Relaxed);
+    }
 }
 
 impl PilotEngine {
@@ -117,9 +134,8 @@ impl PilotEngine {
             solver,
             tracer,
             handoff_mode,
-            running_task: RwLock::new(None),
+            running_task: Arc::new(std::sync::Mutex::new(None)),
             paused_handoff: RwLock::new(None),
-            cancel_flag: AtomicBool::new(false),
             event_pump_started: AtomicBool::new(false),
             resume_notify: Notify::new(),
             handoff_tx,
@@ -219,10 +235,11 @@ impl PilotEngine {
 
     pub async fn status(&self) -> RunStatusDto {
         let meta = self.master.meta();
+        let running_task = self.running_task.lock().unwrap().as_ref().map(|task| task.name.clone());
         RunStatusDto {
             connected: self.backend.is_connected(),
             bridge_addr: self.backend.addr(),
-            running_task: self.running_task.read().await.clone(),
+            running_task,
             current_run_id: Some(self.tracer.current_run_id()),
             paused_handoff: self.paused_handoff.read().await.clone(),
             master_loaded: self.master.is_loaded(),
@@ -231,21 +248,52 @@ impl PilotEngine {
         }
     }
 
-    pub async fn set_running_task(&self, task: Option<String>) {
-        self.cancel_flag.store(false, Ordering::SeqCst);
-        if let Some(ref name) = task {
-            let _ = self.tracer.start_new_run(name);
+    fn start_task(&self, name: String, contest_id: Option<String>, new_trace: bool) -> PilotResult<RunningTask> {
+        let mut active = self.running_task.lock().unwrap();
+        if active.is_some() {
+            return Err(PilotError::Other("another task is already running".into()));
         }
-        *self.running_task.write().await = task;
+        if new_trace {
+            self.tracer.start_new_run(&name)?;
+        }
+        *active = Some(ActiveTask { name, contest_id, cancelled: Arc::new(AtomicBool::new(false)) });
+        Ok(RunningTask(Arc::clone(&self.running_task)))
+    }
+
+    pub fn begin_task(&self, name: String) -> PilotResult<impl Drop + '_> {
+        self.start_task(name, None, true)
+    }
+
+    /// Register a local evaluation without rotating the current trace.
+    pub fn begin_local_task(&self, name: &str) -> PilotResult<RunningTask> {
+        self.start_task(name.into(), None, false)
+    }
+
+    pub fn begin_contest_task(&self, request_id: String) -> PilotResult<impl Drop + '_> {
+        self.start_task("contest".into(), Some(request_id), true)
+    }
+
+    /// Only desktop estimates carry a request ID. A late cancel is a no-op,
+    /// including when the current task is another contest or a nested solver.
+    pub fn cancel_contest(&self, request_id: &str) -> bool {
+        let active = self.running_task.lock().unwrap();
+        let Some(task) = active.as_ref().filter(|t| t.contest_id.as_deref() == Some(request_id)) else {
+            return false;
+        };
+        task.cancelled.store(true, Ordering::Relaxed);
+        true
     }
 
     pub fn request_cancel(&self) {
-        self.cancel_flag.store(true, Ordering::SeqCst);
-        self.resume_notify.notify_waiters();
+        if let Some(task) = self.running_task.lock().unwrap().as_ref() {
+            task.cancelled.store(true, Ordering::Relaxed);
+            self.resume_notify.notify_waiters();
+        }
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.cancel_flag.load(Ordering::SeqCst)
+        self.running_task.lock().unwrap().as_ref()
+            .is_some_and(|task| task.cancelled.load(Ordering::Relaxed))
     }
 
     pub async fn resume_handoff(&self) {
@@ -611,34 +659,40 @@ impl PilotEngine {
                     reason: reason.to_string(),
                     incident_path,
                 });
-                while self.paused_handoff.read().await.is_some() {
+                loop {
+                    let wake = self.resume_notify.notified();
                     if self.is_cancelled() {
                         *self.paused_handoff.write().await = None;
                         return Err(PilotError::Cancelled);
                     }
-                    self.resume_notify.notified().await;
+                    if self.paused_handoff.read().await.is_none() {
+                        return Ok(());
+                    }
+                    wake.await;
                 }
-                Ok(())
             }
         }
     }
 
     /// Trigger in-game `master_dump` via bridge and compile/reload `.gkmp` automatically.
     pub async fn sync_master_pack(&self, force: bool) -> PilotResult<MasterMeta> {
-        let st = self.refresh_state().await?;
-        let live_hash = st.master_hash.clone().unwrap_or_default();
+        // refresh_state merges unobserved fields with older snapshots. A sync
+        // must instead use the hash returned by this particular live read.
+        let mut state = self.call("state", json!({}), 5000, false, "master_sync").await?;
+        let live_hash = match state.get_mut("masterHash").map(Value::take) {
+            Some(Value::String(hash)) if !hash.trim().is_empty() => hash,
+            _ => return Err(PilotError::Master("live state omitted masterHash".into())),
+        };
         if !force && !self.master.needs_rebuild(&live_hash) {
-            if !self.master.is_loaded() && self.master.pack_path().exists() {
-                return self.master.load_cached();
+            self.ensure_master_loaded().await?;
+            if !self.master.needs_rebuild(&live_hash) {
+                return Ok(self.master.meta());
             }
-            return Ok(self.master.meta());
         }
 
-        let dump_dir = self.config.data_dir.join("master_dump");
-        std::fs::create_dir_all(&dump_dir)?;
-        let abs_dump_dir = std::fs::canonicalize(&dump_dir).unwrap_or_else(|_| dump_dir.clone());
+        let dir = MasterDump::new(&self.config.data_dir)?;
         // Strip Windows verbatim `\\?\` prefix so .NET Path.GetFullPath handles it cleanly.
-        let dump_dir_str = abs_dump_dir
+        let dump_dir_str = dir.path()
             .to_string_lossy()
             .trim_start_matches(r"\\?\")
             .to_string();
@@ -651,28 +705,26 @@ impl PilotEngine {
                 "master_sync",
             )
             .await?;
-        // A failed table leaves the previous dump on disk. Do not bless it with
-        // the new master hash even if the old file still parses.
-        let files = dump["files"].as_array()
-            .ok_or_else(|| PilotError::Master("master_dump omitted files".into()))?;
-        for name in ["ProduceCardPool", "ProduceStepAuditionDifficulty", "ProduceCustomizeItem"] {
-            let table = files.iter().find(|file| file["table"] == name)
-                .ok_or_else(|| PilotError::Master(format!("master_dump omitted {name}")))?;
-            if let Some(error) = table["error"].as_str() {
-                return Err(PilotError::Master(format!("{name}: {error}")));
-            }
-            if table["rows"].as_u64().unwrap_or(0) == 0 {
-                return Err(PilotError::Master(format!("empty master table {name}")));
-            }
+        let manager = Arc::clone(&self.master);
+        tokio::task::spawn_blocking(move || manager.rebuild_from_dump_dir(&dir, &dump, &live_hash))
+            .await.map_err(|e| PilotError::Master(format!("master pack worker: {e}")))?
+    }
+
+    /// Standalone desktop/CLI computation, cancellable through StopCurrent.
+    pub async fn contest(&self, request: Value) -> PilotResult<Value> {
+        let _task = self.begin_task("contest".into())?;
+        self.contest_in_task(request).await
+    }
+
+    /// Nested solvers share the parent task's cancellation and trace identity.
+    pub async fn contest_in_task(&self, request: Value) -> PilotResult<Value> {
+        let cancel = self.running_task.lock().unwrap().as_ref()
+            .map(|task| Arc::clone(&task.cancelled))
+            .ok_or_else(|| PilotError::Other("contest requires an active task".into()))?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(PilotError::Cancelled);
         }
-        self.master.rebuild_from_dump_dir(
-            &abs_dump_dir,
-            if live_hash.is_empty() {
-                None
-            } else {
-                Some(live_hash)
-            },
-        )
+        contest::run(Arc::clone(&self.master), request, cancel).await
     }
 
     /// Evaluate before dispatch. No access to the exam session or the game
@@ -917,6 +969,75 @@ mod tests {
     use crate::backend::MockBackend;
 
     #[tokio::test]
+    async fn stale_contest_cancel_cannot_stop_a_successor_or_poison_reads() {
+        let tmp = std::env::temp_dir().join(format!("pilot-cancel-{}", uuid::Uuid::new_v4()));
+        let cfg = PilotConfig {
+            runs_dir: tmp.join("runs"),
+            master_pack_path: tmp.join("missing.gkmp"),
+            ..PilotConfig::default()
+        };
+        let engine = PilotEngine::new(cfg, Arc::new(MockBackend::new()), HandoffMode::GuiSuspend).unwrap();
+        let first = engine.begin_contest_task("first".into()).unwrap();
+        assert!(engine.cancel_contest("first"));
+        assert!(matches!(engine.contest_in_task(json!({})).await, Err(PilotError::Cancelled)));
+        drop(first);
+
+        assert!(!engine.cancel_contest("first"));
+        engine.request_cancel();
+        engine.refresh_state().await.unwrap();
+
+        let second = engine.begin_contest_task("second".into()).unwrap();
+        assert!(!engine.cancel_contest("first"));
+        assert!(!engine.is_cancelled());
+        engine.request_cancel();
+        assert!(engine.is_cancelled());
+        drop(second);
+
+        let _script = engine.begin_task("first".into()).unwrap();
+        assert!(!engine.cancel_contest("first"));
+        engine.refresh_state().await.unwrap();
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn nested_contest_honors_script_cancellation_without_touching_the_game() {
+        let mock = Arc::new(MockBackend::new());
+        let mut cfg = PilotConfig::default();
+        cfg.master_pack_path = std::env::temp_dir().join(format!("{}.gkmp", uuid::Uuid::new_v4()));
+        let engine = PilotEngine::new(cfg, mock.clone(), HandoffMode::CliFailFast).unwrap();
+        let request = json!({"snapshot":{"rules":{"masterHash":"local"}}});
+        let script = engine.begin_task("daily/contest.lua".into()).unwrap();
+        let run_id = engine.tracer().current_run_id();
+        engine.request_cancel();
+        assert!(matches!(engine.contest(request.clone()).await, Err(PilotError::Other(_))));
+        assert!(matches!(engine.contest_in_task(request.clone()).await, Err(PilotError::Cancelled)));
+        assert_eq!(engine.status().await.running_task.as_deref(), Some("daily/contest.lua"));
+        assert_eq!(engine.tracer().current_run_id(), run_id);
+        assert!(engine.is_cancelled());
+        drop(script);
+        assert!(matches!(engine.contest(request).await, Err(PilotError::Master(_))));
+        assert!(engine.status().await.running_task.is_none());
+        assert!(mock.recorded_calls().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn sync_rejects_unobserved_hash_instead_of_reusing_previous_state() {
+        let mock = Arc::new(MockBackend::new());
+        let tmp = std::env::temp_dir().join(format!("pilot-sync-{}", uuid::Uuid::new_v4()));
+        let mut cfg = PilotConfig::default();
+        cfg.runs_dir = tmp.join("runs");
+        cfg.data_dir = tmp.join("data");
+        cfg.master_pack_path = tmp.join("missing.gkmp");
+        let engine = PilotEngine::new(cfg, mock.clone(), HandoffMode::CliFailFast).unwrap();
+        engine.refresh_state().await.unwrap();
+        mock.set_response("state", json!({"source":"memory"})).await;
+        let result = engine.sync_master_pack(true).await;
+        std::fs::remove_dir_all(tmp).unwrap();
+        assert!(matches!(result, Err(PilotError::Master(_))));
+        assert!(mock.recorded_calls().await.iter().all(|(method, _)| method == "state"));
+    }
+
+    #[tokio::test]
     async fn planning_metadata_stays_in_trace_without_authorizing_unsafe_actions() {
         let tmp = std::env::temp_dir().join(format!("pilot-planning-{}", uuid::Uuid::new_v4()));
         let mut cfg = PilotConfig::default();
@@ -978,6 +1099,7 @@ mod tests {
             });
         });
         assert!(!changed.unwrap());
+        let _task = engine.begin_task("wait".into()).unwrap();
         let (cancelled, ()) = tokio::join!(engine.wait_change(1000), async {
             tokio::task::yield_now().await;
             engine.request_cancel();
