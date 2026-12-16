@@ -96,11 +96,11 @@ local function request_end(expected)
     if not live or not live.active or not live.isInitialized or live.isBusy or live.isCommandPlaying
         or live.isInProgress == false or (live.currentTurn or 0) < 1
         or (live.selectOverlay and live.selectOverlay.active) or not same_prompt(expected, live) then
-        return false, "turn not ready or changed while planning"
+        return false, "turn not ready or changed while planning", live
     end
     local st = pilot.state()
     if st.loading or st.layersActive or st.screen ~= "exam" then
-        return false, "exam not in foreground"
+        return false, "exam not in foreground", live
     end
     if live.isShowTurnEndButton then
         local out = pilot.act.exam_end_turn()
@@ -117,13 +117,15 @@ local function request_end(expected)
             return msg:find("^clicked") ~= nil, msg
         end
     end
-    return false, "no active turn end or exam SKIP button"
+    return false, "no active turn end or exam SKIP button", live
 end
 
 function M.run(ctx)
     local args = (ctx and ctx.args) or {}
     local cfg = config.resolve(args, nil)
-    local trace = (ctx and ctx.trace) or observations.new(cfg)
+    local standalone <close> = not (ctx and ctx.trace) and observations.new(cfg) or nil
+    local trace = standalone or ctx.trace
+    if standalone then trace:start("exam", cfg, args) end
 
     pilot.solver.exam_session_reset()
     pilot.log(string.format("[exam] starting Open-GNRPA (budget=%dms)", cfg.solverBudgetMs))
@@ -292,11 +294,16 @@ function M.run(ctx)
                     lastReply = tostring(out and out.message or "selected")
                 else
                     lastReply = "select overlay already closed before confirm"
+                    trace:event({kind = "action_not_sent", turn = ex.currentTurn, reason = lastReply, state = chkSel})
                 end
             elseif op == "end" then
-                local sent
-                sent, lastReply = request_end(ex)
-                if sent then actionsTaken = actionsTaken + 1 end
+                local sent, rejectedState
+                sent, lastReply, rejectedState = request_end(ex)
+                if sent then
+                    actionsTaken = actionsTaken + 1
+                elseif rejectedState then
+                    trace:event({kind = "action_not_sent", turn = ex.currentTurn, reason = lastReply, state = rejectedState})
+                end
                 -- Confirm only an observed turn sheet on the next tick.
             else
                 lastReply = "unknown action op: " .. tostring(op)
@@ -319,6 +326,7 @@ function M.run(ctx)
         -- The outer loop can still observe a late result after this screen disappears.
         if not (ctx and ctx.trace) then trace:flush_exam() end
     end
+    if standalone then trace:finish("exam_exit", opened and "exam_loop_exit" or "no_exam") end
     return {
         ok = true,
         actionsTaken = actionsTaken,

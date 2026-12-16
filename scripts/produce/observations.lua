@@ -4,7 +4,107 @@ local M = {}
 M.__index = M
 
 function M.new(cfg)
-    return setmetatable({ enabled = cfg.recordDeckDecisions == true, examNumber = 0 }, M)
+    return setmetatable({ enabled = cfg.recordDeckDecisions == true, examNumber = 0, serial = 0 }, M)
+end
+
+-- The analytics stream is local. Never pass diagnostic fields to an action.
+function M:event(row)
+    if not self.enabled or not self.started then return end
+    local ok, id = pcall(pilot.record_produce_event, row)
+    if ok then return id end
+    pilot.warn("[produce.trace] " .. tostring(id))
+end
+
+function M:start(mode, cfg, args, ps)
+    if not self.enabled then return end
+    self.started = true
+    self.runId = self:event({ kind = "produce_start", mode = mode, config = cfg, state = ps,
+        produceRunId = type(args.produceRunId) == "string" and args.produceRunId or nil })
+    if ps and ps.inProgress then
+        self:observe(ps, (mode == "settle" or ps.status == "End" or ps.status == "Result") and "settlement" or "start")
+    end
+end
+
+function M:decision_id()
+    if not self.started then return end
+    self.serial = self.serial + 1
+    return tostring(self.runId) .. ":produce:" .. self.serial
+end
+
+-- Seal only observations known to belong to this step. A transition can skip
+-- an automatic audition, or attach midway through a day after a restart.
+function M:close_day(ps, boundary)
+    local row = self.day
+    if not row then return end
+    self.day = nil
+    row.kind, row.boundary = "produce_day", boundary
+    local after = ps and ps.stepNumber == row.stepNumber and ps or nil
+    -- Automatic transitions have no selectable schedule screen. Keep the
+    -- first next-step observation explicit, never attribute its gains to the
+    -- previous action as if an exact end-of-day receipt had been observed.
+    if not after and ps and ps.stepNumber == row.stepNumber + 1 then
+        row.nextObservation = ps
+        local last = self.lastState
+        -- The audition briefing can expose the completed previous step just
+        -- before the game automatically enters the next one.
+        if last and last.stepNumber == row.stepNumber and last.status == "SelectNextStep"
+            and last.offeredStepNumber == ps.stepNumber and last.produceId == ps.produceId
+            and last.idolCardId == ps.idolCardId and last.deckContext then
+            after, row.afterSource = last, "before_auto_step"
+        end
+    end
+    row.after = after
+    local entered = row.entered or (after and after.stepType)
+    if entered and entered ~= "Unknown" then row.confirmed = entered == row.choice.step end
+    if after then
+        row.delta = {}
+        for _, key in ipairs({"vocal","dance","visual","stamina","maxStamina","producePoint","voteCount","star"}) do
+            if type(after[key]) == "number" and type(row.before[key]) == "number" then
+                row.delta[key] = after[key] - row.before[key]
+            end
+        end
+    else
+        row.lastObserved = self.lastState
+    end
+    self:event(row)
+end
+
+function M:begin_day(ps, number, choice, options, origin)
+    local row = { kind = "day_start", stepNumber = number, week = ps.week, day = ps.day,
+        before = ps, choice = choice, options = options, origin = origin, decisionId = self:decision_id() }
+    self.day = row
+    self.lastState = nil
+    self:event(row)
+end
+
+function M:schedule(ps, opts, chosen, reason, planning)
+    if not self.started then return end
+    local full = self:checkpoint("schedule")
+    if full and full.stepNumber == ps.stepNumber and full.pendingStepNumber == opts.pendingStepNumber
+        and full.produceId == ps.produceId and full.idolCardId == ps.idolCardId and
+        (not full.error or full.error == "") then
+        ps = full
+    end
+    self:close_day(ps, "next_schedule")
+    self:begin_day(ps, opts.pendingStepNumber, { step = chosen, reason = reason, planning = planning },
+        opts, "schedule")
+end
+
+function M:finish(status, reason)
+    if not self.started then return end
+    self:flush_exam()
+    self:close_day(nil, status)
+    self:event({kind = "produce_end", status = status, reason = reason, score = self.lastScore, rank = self.lastRank})
+    self.started = false
+end
+
+function M:__close(err)
+    if self.started then
+        -- Async host errors may unwind as a Lua function. Its address isn't
+        -- a useful diagnostic. The host records a typed script_error separately.
+        local reason = type(err) == "string" and err or (err and "script_error" or "early return")
+        self:finish(err and "interrupted" or "incomplete", reason)
+    end
 end
 
 local function emit(fn, row)
@@ -31,7 +131,35 @@ local function customized(a, b)
 end
 
 function M:observe(ps, source, action)
-    if not self.enabled or not ps or type(ps.deckContext) ~= "table" then return end
+    if not self.enabled or not ps then return end
+    if self.started and not self.initial and ps.inProgress and ps.deckContext and
+        (not ps.error or ps.error == "") then
+        self.initial = true
+        self:event({kind = "produce_initial", source = source, state = ps,
+            fromBeginning = ps.stepNumber == 0})
+    end
+    if self.started and type(ps.stepNumber) == "number" and ps.stepNumber > 0 and
+        (not ps.error or ps.error == "") then
+        if self.day and ps.stepNumber > self.day.stepNumber then
+            self:close_day(ps, "step_advanced")
+        end
+        if not self.day and source ~= "schedule" and source ~= "settlement" and
+            (ps.inProgressStep or source == "exam_start" or ps.inProgress and ps.status ~= "SelectNextStep") then
+            self:begin_day(ps, ps.stepNumber, {step = ps.stepType}, ps.currentOptions, "first_observation")
+        end
+        if self.day and self.day.stepNumber == ps.stepNumber then
+            self.lastState = ps
+            if not self.day.entered and ps.stepType and ps.stepType ~= "Unknown" then
+                self.day.entered = ps.stepType
+                self:event({kind = "day_entered", decisionId = self.day.decisionId, stepNumber = ps.stepNumber,
+                    stepType = ps.stepType, matches = ps.stepType == self.day.choice.step, state = ps})
+            end
+        end
+        if self.pendingCard and self.pendingCard.stepNumber and self.pendingCard.stepNumber ~= ps.stepNumber then
+            self.pendingCard = nil
+        end
+    end
+    if type(ps.deckContext) ~= "table" then return end
     local ctx = ps.deckContext
     if type(ctx.cards) ~= "table" or #ctx.cards == 0 then return end
     for _, message in ipairs(ctx.errors or {}) do
@@ -71,6 +199,29 @@ function M:observe(ps, source, action)
         if not current[number] and not old.deleted then add("removed", old, nil) end
     end
     if #changes > 0 then
+        local pending = self.pendingCard
+        if pending then
+            local matches, observed, changed = {}, {}, false
+            for _, change in ipairs(changes) do
+                if change.kind == "acquire" and change.after.id == pending.resourceId then
+                    matches[#matches + 1] = change.after.number
+                    observed[#observed + 1] = {number = change.after.number, upgradeCount = change.after.upgradeCount,
+                        originType = change.after.originType}
+                    -- A support effect can strengthen a newly awarded card before
+                    -- the next read. Retain both levels and flag an uncertain match.
+                    if pending.upgradeCount ~= nil and change.after.upgradeCount ~= pending.upgradeCount then
+                        changed = true
+                    end
+                end
+            end
+            if #matches > 0 then
+                self:event({kind = "card_observed", decisionId = pending.decisionId,
+                    stepNumber = ps.stepNumber, source = source, resourceId = pending.resourceId,
+                    numbers = matches, observed = observed, offeredUpgradeCount = pending.upgradeCount,
+                    upgradeMismatch = changed, ambiguous = changed or #matches > 1 or #changes > 1})
+                self.pendingCard = nil
+            end
+        end
         -- source names the observation point, not necessarily the cause. Multiple
         -- rewards and automatic support effects can resolve in the same interval.
         emit(pilot.record_deck_change, {
@@ -83,9 +234,28 @@ end
 -- Additional reads for attribution must never replay or block a game action on failure.
 function M:checkpoint(source, action)
     if not self.enabled then return end
+    if action then
+        action.decisionId = action.decisionId or self:decision_id()
+        self:event({kind = "checkpoint", source = source, decisionId = action.decisionId, action = action})
+        if action.resourceType == "ProduceCard" and action.resourceId and
+            (action.requested or action.buyClicked) then
+            self.pendingCard = {resourceId = action.resourceId, upgradeCount = action.upgradeCount,
+                decisionId = action.decisionId, stepNumber = action.stepNumber or (self.day and self.day.stepNumber)}
+        end
+    end
     local ok, ps = pcall(pilot.read.produce_state, { includeDeckContext = true })
-    if not ok then pilot.warn("[produce.trace] " .. tostring(ps)); return end
+    if not ok then
+        self:event({kind = "observation_missing", source = source, reason = tostring(ps)})
+        pilot.warn("[produce.trace] " .. tostring(ps))
+        return
+    end
     self:observe(ps, source, action)
+    if source == "before_bulk_reward" or source == "before_selector" or source == "before_customize" then
+        self:event({kind = "checkpoint_state", source = source, state = ps})
+    end
+    if action then
+        self:event({kind = "checkpoint_state", source = source, decisionId = action.decisionId, state = ps})
+    end
     return ps
 end
 
@@ -140,7 +310,7 @@ end
 function M:settlement(screen, ps)
     if not self.enabled then return end
     self:flush_exam()
-    if self.lastScreen == screen and self.lastScore ~= nil and self.lastRank then return end
+    if self.settlementScreen == screen and self.lastScore ~= nil and self.lastRank then return end
     if not ps then
         local ok, value = pcall(pilot.read.produce_state, {includeEvaluation = true, includeDeckContext = true})
         if not ok then pilot.warn("[produce.trace] " .. tostring(value)); return end
@@ -148,6 +318,13 @@ function M:settlement(screen, ps)
     end
     if not ps then return end
     self:observe(ps, "settlement")
+    if not ps.error or ps.error == "" then
+        self:close_day(ps, "settlement")
+        if self.settlementScreen ~= screen then
+            self.settlementScreen = screen
+            self:event({kind = "settlement", screen = screen, state = ps})
+        end
+    end
     local evaluation = ps.evaluation
     if type(evaluation) ~= "table" then evaluation = {missingReason = "evaluation unavailable"} end
     local score = tonumber(evaluation.score)

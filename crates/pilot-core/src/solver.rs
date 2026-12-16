@@ -128,6 +128,8 @@ struct ExamSessionState {
     last_use_drinks: Option<bool>,
     /// Upstream full-information Open-GNRPA session (one-shot solve + 0ms replay + drift auto-replan).
     open_session: OpenGnrpaSession,
+    // Passive replay of the last solution, indexed by the upstream queue length.
+    forecast: Vec<Value>,
     rng: u32,
     step_count: usize,
     last_turn: i32,
@@ -377,6 +379,51 @@ fn solve_exam_blocking(
     }
 }
 
+// Replay the already selected moves once, without running another search. The public
+// queue inspector exposes score/HP/plays/hand, but not RNG or the status counters.
+fn forecast_plan(master: &Arc<engine_core::Master>, snap: &OpenBoardSnapshot, raw: &Value) -> Vec<Value> {
+    let Ok((mut board, _)) = snap.build_engine(master) else { return vec![] };
+    let mut forecast = Vec::new();
+    for (i, action) in raw["actions"].as_array().into_iter().flatten().enumerate() {
+        let Some(code) = action.as_i64() else { break };
+        let picks = raw["selects"].get(i).filter(|s| !s.is_null()).cloned().unwrap_or(json!([]));
+        let Ok(selects) = serde_json::from_value(picks) else { break };
+        forecast.push(json!({
+            "randomState": board.rng, "block": board.block,
+            "stanceType": match board.stance.ty {
+                1 => "Concentration", 2 => "Preservation", 3 => "FullPower",
+                4 => "OverPreservation", _ => "",
+            },
+            "stanceStep": board.stance.step,
+            "statusValues": {
+                "fullPowerPoint": board.full_power_point,
+                "lessonBuff": board.status_value("concentration"),
+                "parameterBuffTurn": board.status_turns("parameterBuff"),
+                "lessonParameterMultiple": 1.0 + board.status_value("lessonParameterMultiple") as f64 / 1000.0,
+            },
+            "actionCode": code, "selects": selects,
+        }));
+        if board.step_with_selects(code as i32, selects).is_err() || board.is_finished() { break }
+    }
+    forecast
+}
+
+fn queued_expectation(sess: &ExamSessionState) -> Option<Value> {
+    let queue = &sess.open_session;
+    let (turn, score, stamina, plays) = queue.peek_next_expected_state()?;
+    let (_, hand) = queue.peek_next_expected()?;
+    let mut expected = json!({
+        "currentTurn": turn, "score": score, "stamina": stamina, "remainingPlays": plays,
+        "hand": hand, "remainingMoves": queue.remaining_planned_moves(),
+    });
+    if let Some(i) = sess.forecast.len().checked_sub(queue.remaining_planned_moves()) {
+        if let Some(extra) = sess.forecast.get(i).and_then(Value::as_object) {
+            expected.as_object_mut().unwrap().extend(extra.clone());
+        }
+    }
+    Some(expected)
+}
+
 fn step_live_exam_blocking(
     master_mgr: &MasterManager,
     session_arc: &Mutex<ExamSessionState>,
@@ -441,8 +488,11 @@ fn step_live_exam_blocking(
             || (opts.mode == "seedlock-fast"
                 && (is_lesson_no_targets || target_score.is_some())));
 
+    let prior = queued_expectation(&sess);
+    let mut open_failure = None;
     // 1a) Secondary card-selection modal (`selectOverlay`): consume pre-planned selects in 0ms.
     if open_gnrpa_enabled && select_active {
+        let pending = sess.open_session.pending_select_count();
         let sel = exam_state.get("selectOverlay");
         let candidates: Vec<OpenCard> = sel
             .and_then(|s| s.get("cards"))
@@ -482,6 +532,11 @@ fn step_live_exam_blocking(
                 raw: dec.raw,
             });
         }
+        open_failure = Some(if pending > 0 {
+            "selection_mismatch: planned candidates no longer match".to_owned()
+        } else {
+            "no queued selection".to_owned()
+        });
     }
 
     // 1b) Normal open-information turn step via upstream `OpenGnrpaSession`.
@@ -496,10 +551,23 @@ fn step_live_exam_blocking(
             objective: opts.resolve_objective(),
         };
         match sess.open_session.step(&idx.master, &snap, &solve_opts) {
-            Ok(dec) => {
+            Ok(mut dec) => {
                 let wire_action = dec.action.to_wire_json();
                 match validate_action_against_live(&wire_action, &exam_state, use_drinks) {
                     Ok(action) => {
+                        if dec.raw["actions"].is_array() {
+                            let forecast = std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
+                                forecast_plan(&idx.master, &snap, &dec.raw)
+                            )).unwrap_or_default();
+                            sess.forecast = if forecast.len() == sess.open_session.remaining_planned_moves() + 1 {
+                                forecast
+                            } else { vec![] };
+                            dec.raw["searchSeed"] = json!(solve_opts.seed);
+                        }
+                        if let Some(expected) = prior {
+                            dec.raw["priorExpected"] = expected;
+                            dec.raw["liveRemainingPlays"] = json!(snap.live_remaining_plays());
+                        }
                         let source = dec.source.as_str().to_string();
                         let expected_score = dec.expected_score.map(|v| v as f64);
                         sess.step_count += 1;
@@ -525,6 +593,7 @@ fn step_live_exam_blocking(
                         });
                     }
                     Err(e) => {
+                        open_failure = Some(format!("action_rejected: {wire_action}: {e}"));
                         tracing::warn!(
                             "open-gnrpa live UI rejected action {wire_action} on turn {current_turn}: {e}"
                         );
@@ -533,6 +602,7 @@ fn step_live_exam_blocking(
                 }
             }
             Err(e) => {
+                open_failure = Some(e.clone());
                 tracing::warn!("open-gnrpa solve failed on turn {current_turn}: {e}");
                 sess.open_session.invalidate();
             }
@@ -590,6 +660,10 @@ fn step_live_exam_blocking(
         "stepIndex": sess.step_count + 1,
         "sessionKey": sess.session_key,
     });
+    if let Some(reason) = open_failure {
+        raw["fallbackReason"] = json!(reason);
+        raw["priorExpected"] = json!(prior);
+    }
     if let Some(ts) = target_score {
         tracing::warn!(
             "targetScore={ts} is not supported by `{mode}` fallback backend on turn {current_turn}"
@@ -650,7 +724,7 @@ fn extract_expected_score(meta: &Value) -> Option<f64> {
         .and_then(Value::as_f64)
 }
 
-fn make_session_key(exam: &Value) -> String {
+pub(crate) fn make_session_key(exam: &Value) -> String {
     let seed = exam.get("seed").and_then(Value::as_u64).unwrap_or(0);
     let prod = exam
         .get("produceId")
@@ -865,6 +939,21 @@ fn live_card_to_open_card(c: &Value) -> OpenCard {
     }
 }
 
+// The bridge's LimitTurn stays at the original duration after a turn extension.
+// RemainTurn includes the current turn. Keep the original limit in the session
+// key so a granted turn doesn't discard the cached plan.
+fn live_turn_limit(exam: &Value) -> i32 {
+    let base = exam["limitTurn"].as_i64().unwrap_or(12).max(1) as i32;
+    match (exam["currentTurn"].as_i64(), exam["remainTurn"].as_i64()) {
+        (Some(turn @ 1..=128), Some(left @ 1..=128))
+            if exam["active"] == true && exam["isInProgress"] == true =>
+        {
+            base.max((turn + left - 1) as i32)
+        }
+        _ => base,
+    }
+}
+
 /// Thin adapter converting the C# bridge's live `exam_state` JSON into upstream
 /// [`engine_core::OpenBoardSnapshot`]. When `use_drinks` is `false`, `drinks` is left empty so
 /// the solver plans drink-free with zero drink branching overhead.
@@ -1040,7 +1129,7 @@ pub fn live_exam_to_open_snapshot(exam: &Value, use_drinks: bool) -> OpenBoardSn
         status_type: str_field("statusType"),
         plan_type: str_field("planType"),
         current_turn: i32_field("currentTurn", 1).max(1),
-        limit_turn: i32_field("limitTurn", 12).max(1),
+        limit_turn: live_turn_limit(exam),
         limit_border: i32_field("limitBorder", 0).max(0),
         random_state: rng_state,
         stamina,
@@ -1161,7 +1250,7 @@ pub fn build_uobs_and_loadout_from_live(
     let (round, obs_step) = map_step_to_round_and_obs(step_type);
 
     let turn = exam.get("currentTurn").and_then(Value::as_i64).unwrap_or(1).max(1) as i32;
-    let limit = exam.get("limitTurn").and_then(Value::as_i64).unwrap_or(12).max(1) as i32;
+    let limit = live_turn_limit(exam);
 
     let raw_vo = exam.get("vocalBonusPermil").and_then(Value::as_i64).unwrap_or(0) as i32;
     let raw_da = exam.get("danceBonusPermil").and_then(Value::as_i64).unwrap_or(0) as i32;
@@ -1661,6 +1750,28 @@ mod tests {
     }
 
     #[test]
+    fn turn_extension_keeps_the_last_live_lesson_turn_playable() {
+        let mut live = json!({"active":true,"isInProgress":true,"currentTurn":5,
+            "limitTurn":8,"remainTurn":4,"stepType":"LegendLessonVocalSp"});
+        let key = make_session_key(&live);
+        assert_eq!(live_turn_limit(&live), 8);
+        live["remainTurn"] = json!(5);
+        assert_eq!(live_turn_limit(&live), 9);
+        live["currentTurn"] = json!(9);
+        live["remainTurn"] = json!(1);
+        assert_eq!(make_session_key(&live), key);
+        assert_eq!(live_exam_to_open_snapshot(&live, false).limit_turn, 9);
+        let (obs, _, _) = build_uobs_and_loadout_from_live(&live, 16, false);
+        assert_eq!(obs["exam"]["limit"], 9);
+        assert_eq!(obs["exam"]["types"].as_array().unwrap().len(), 9);
+        live["isInProgress"] = json!(false);
+        assert_eq!(live_turn_limit(&live), 8);
+        live["isInProgress"] = json!(true);
+        live["remainTurn"] = Value::Null;
+        assert_eq!(live_turn_limit(&live), 8);
+    }
+
+    #[test]
     fn blind_obs_filters_drinks_when_disabled_and_fixes_playable_rem() {
         let mut live = sample_live_exam();
         live["turnCardPlayCount"] = json!(1);
@@ -1960,6 +2071,8 @@ mod tests {
             .unwrap();
             assert_eq!(cached_res.source, "open-gnrpa:plan-cache");
             assert_eq!(cached_res.elapsed_ms, 0.0);
+            assert_eq!(cached_res.raw["priorExpected"]["currentTurn"], exp_turn);
+            assert!(cached_res.raw["priorExpected"]["randomState"].is_number());
         }
 
         // Simulate hand drift -> must automatically trigger `open-gnrpa:plan-replan`!
@@ -1986,6 +2099,8 @@ mod tests {
             )
             .unwrap();
             assert_eq!(replan_res.source, "open-gnrpa:plan-replan");
+            assert!(replan_res.raw["priorExpected"]["hand"].is_array());
+            assert!(replan_res.raw["priorExpected"]["score"].is_number());
         }
 
         // Test TargetScore objective (min stamina consumption to reach clearBorder=25, drink-free)!

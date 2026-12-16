@@ -11,6 +11,8 @@ use uuid::Uuid;
 
 use crate::error::PilotResult;
 
+mod capture;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StepRecord {
@@ -41,6 +43,7 @@ struct TraceInner {
     run_id: String,
     seq: u64,
     run_dir: PathBuf,
+    capture: capture::Capture,
 }
 
 impl TraceRecorder {
@@ -58,6 +61,7 @@ impl TraceRecorder {
                 run_id,
                 seq: 0,
                 run_dir,
+                capture: capture::Capture::default(),
             }),
         })
     }
@@ -83,6 +87,7 @@ impl TraceRecorder {
         g.run_id = run_id.clone();
         g.seq = 0;
         g.run_dir = run_dir;
+        g.capture = capture::Capture::default();
         Ok(run_id)
     }
 
@@ -96,6 +101,13 @@ impl TraceRecorder {
         state: &GameSnapshot,
         error_code: Option<String>,
         summary: String,
+    ) -> PilotResult<StepRecord> {
+        self.record_call(source, method, params, ok, elapsed_ms, state, error_code, summary, None)
+    }
+
+    pub(crate) fn record_call(
+        &self, source: &str, method: &str, params: Value, ok: bool, elapsed_ms: u64,
+        state: &GameSnapshot, error_code: Option<String>, summary: String, reply: Option<&Value>,
     ) -> PilotResult<StepRecord> {
         let mut g = self.inner.lock().unwrap();
         g.seq += 1;
@@ -117,6 +129,9 @@ impl TraceRecorder {
         let path = g.run_dir.join("steps.jsonl");
         let mut f = OpenOptions::new().create(true).append(true).open(path)?;
         writeln!(f, "{}", serde_json::to_string(&rec)?)?;
+        if let Err(e) = g.capture_step(&rec, reply) {
+            tracing::warn!("capture {method}: {e}");
+        }
         Ok(rec)
     }
 
@@ -188,12 +203,13 @@ impl TraceRecorder {
             }
         }
         let bundle = json!({
-            "bundleVersion": 1,
+            "bundleVersion": 2,
             "exportedAt": Utc::now().to_rfc3339(),
             "runId": target_id,
             "stepCount": steps.len(),
             "steps": steps,
             "incidents": incidents,
+            "capture": capture::export(&run_dir)?,
         });
         fs::write(&dst, serde_json::to_vec_pretty(&bundle)?)?;
         Ok(dst)

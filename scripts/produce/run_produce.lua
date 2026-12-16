@@ -10,6 +10,7 @@ local planner = require("produce.planner")
 local handlers = require("produce.handlers")
 local exam_loop = require("produce.exam_loop")
 local observations = require("produce.observations")
+local settlement = require("produce.settlement")
 local dialog = require("lib.dialog")
 
 local M = {
@@ -78,19 +79,28 @@ function M.run(ctx)
         local ps = pilot.read.produce_state()
         local ok, message = handlers.handle_drink_max(config.resolve(args, ps), ps)
         return { ok = ok, message = message }
-    elseif mode ~= "produce" then
+    elseif mode ~= "produce" and mode ~= "settle" then
         error("Unknown produce mode: " .. tostring(mode))
     end
 
-    local ps0 = pilot.read.produce_state()
+    local initial = config.resolve(args)
+    local ps0 = pilot.read.produce_state(initial.recordDeckDecisions and {includeDeckContext = true} or nil)
     local cfg = config.resolve(args, ps0)
-    local trace = observations.new(cfg)
+    local trace <close> = observations.new(cfg)
+    trace:start(mode, cfg, args, ps0)
+    if mode == "settle" then
+        local st = pilot.state()
+        if st.screen ~= "ProduceResult" and st.screen ~= "ProduceResultLast" then
+            trace:finish("incomplete", "not_on_result")
+            return {ok = false, completed = false, error = "not_on_result", screen = st.screen}
+        end
+        return settlement.finish(trace, ps0, args.resumeAnimation)
+    end
 
     pilot.log(string.format("[produce] starting Open-GNRPA produce loop (maxTicks=%d)", cfg.maxProduceTicks))
 
     local examsPlayed = 0
     local stepsChosen = 0
-    local sawProduceResult = false
     local stallCount = 0
     local blockedTicks = 0
     local sameAdvSkipCount = 0
@@ -154,6 +164,12 @@ function M.run(ctx)
             goto continue_tick
         end
 
+        if st.screen == "ProduceResult" or st.screen == "ProduceResultLast" then
+            local result = settlement.finish(trace, ps0)
+            result.stepsChosen, result.examsPlayed = stepsChosen, examsPlayed
+            return result
+        end
+
         -- All three presenters use the same card grid. The screen behind it
         -- (including ScheduleCustomize) is not the owner of the input.
         local layer = st.topLayer
@@ -200,7 +216,7 @@ function M.run(ctx)
         if st.layersActive and layer and layer ~= "(none)" then
             if layer:find("ProduceDrinkMax") then
                 pilot.log("[produce] foreground DrinkMax sheet -> smart discard")
-                local ok_dm, dm_msg = handlers.handle_drink_max(cfg, pilot.read.produce_state())
+                local ok_dm, dm_msg = handlers.handle_drink_max(cfg, pilot.read.produce_state(), trace)
                 if ok_dm then
                     stallCount = 0
                     pilot.sleep(400)
@@ -292,6 +308,10 @@ function M.run(ctx)
 
         -- 1b. Pre-Audition briefing screen (中間試験 / 最終試験 "タップして次へ")
         if st.screen == "AuditionBattleStart" then
+            if not trace.briefing then
+                trace.briefing = true
+                trace:checkpoint("audition_briefing")
+            end
             stallCount = 0
             pilot.log("[produce] AuditionBattleStart -> tapping CampusButton to enter audition")
             pilot.act.invoke_callback({ path = "ScreenCanvas/ContentArea/ButtonRoot/CampusButton" })
@@ -299,6 +319,7 @@ function M.run(ctx)
             pcall(function() pilot.wait.loading_done(15000) end)
             goto continue_tick
         end
+        trace.briefing = nil
 
         -- 1c. Final Victory Live Concert cutscene -> tap TAP TO START if on LiveLoading, then skip via LiveControllButtons/SkipButton
         if has_active_node("TapToStart") then
@@ -322,87 +343,13 @@ function M.run(ctx)
         end
 
         -- 1d. Final Produce Evaluation & Result / Memory Generation sequence
-        if st.screen == "ProduceEvaluate" or st.screen == "ProduceResult" then
-            trace:settlement(st.screen)
-        end
         if st.screen == "ProduceEvaluate" then
+            trace:settlement(st.screen)
             stallCount = 0
             pilot.log("[produce] ProduceEvaluate -> clicking OverlayButton")
             pilot.act.invoke_callback({ path = "ProduceDialogOverlay/FullScreen/OverlayButton" })
             pilot.sleep(1500)
             pcall(function() pilot.wait.loading_done(12000) end)
-            goto continue_tick
-        end
-
-        if st.screen == "ProduceResult" then
-            stallCount = 0
-            sawProduceResult = true
-            local resultButtons = {
-                "ScreenCanvas/MemoryDetail/MemoryDetailView/FixedHeaderLayout/Canvas/UIContentArea/MemoryDetailCloseButton",
-                "ScreenCanvas/ContentArea/RewardContent/Button/AchievementGoNextButton",
-                "ScreenCanvas/ContentArea/RewardContent/Button/RewardGoNextButton",
-                "ScreenCanvas/MemorySelect/MemorySelectContentArea/SelectButton",
-                "ScreenCanvas/MemoryCreate/MemoryCreateRoot/MemoryGenBeforeStartAnimation/Root/Button",
-                "ProduceDialogOverlay/FullScreen/OverlayButton",
-            }
-            for _, p in ipairs(resultButtons) do
-                local r = pilot.act.click_path({ path = p })
-                local msg = tostring(r and r.message or "")
-                if msg:find("clicked") or msg:find("invoked") then
-                    pilot.log("[produce] ProduceResult -> " .. p)
-                    pilot.sleep(1000)
-                    local stMid = pilot.state()
-                    if stMid.layersActive and stMid.topLayer and (stMid.topLayer:find("SimpleSheet") or stMid.topLayer:find("^ProduceResult")) then
-                        pilot.log("[produce] confirming ProduceResult sheet: " .. stMid.topLayer)
-                        dialog.confirm(stMid.topLayer)
-                        pilot.sleep(1200)
-                    end
-                    -- Only fire ONE ProduceResult button per tick so we never double-submit API calls (Error 1001)!
-                    break
-                end
-            end
-            pcall(function() pilot.wait.loading_done(12000) end)
-            goto continue_tick
-        end
-
-        if st.screen == "ProduceResultLast" then
-            stallCount = 0
-            local psFinal = pilot.read.produce_state(trace.enabled and {
-                includeDeckContext = true, includeEvaluation = true,
-            } or nil)
-            trace:settlement(st.screen, psFinal)
-            if psFinal and (not psFinal.inProgress) and psFinal.status == "Finished" then
-                pilot.log(string.format("[produce] produce Finished! score=%d Vo/Da/Vi=%d/%d/%d",
-                    psFinal.produceScore or 0, psFinal.vocal or 0, psFinal.dance or 0, psFinal.visual or 0))
-                return {
-                    ok = true,
-                    completed = true,
-                    stepsChosen = stepsChosen,
-                    examsPlayed = examsPlayed,
-                    produceScore = psFinal.produceScore,
-                    vocal = psFinal.vocal,
-                    dance = psFinal.dance,
-                    visual = psFinal.visual,
-                    screen = st.screen,
-                }
-            end
-            -- Close MemoryDetail overlay if still open before clicking ProduceCompleteButton
-            local closeMem = pilot.act.invoke_callback({
-                path = "ScreenCanvas/MemoryDetail/MemoryDetailView/FixedHeaderLayout/Canvas/UIContentArea/MemoryDetailCloseButton"
-            })
-            if tostring(closeMem and closeMem.message or ""):find("invoked") then
-                pilot.log("[produce] closed MemoryDetail overlay on ProduceResultLast")
-                pilot.sleep(800)
-            end
-            pilot.log("[produce] ProduceResultLast -> clicking ProduceCompleteButton")
-            pilot.act.invoke_callback({ path = "ScreenHeaderFooterCanvas/ContentArea/InfoUIRoot/BottomRoot/Button/ProduceCompleteButton" })
-            pilot.sleep(1500)
-            local stPost = pilot.state()
-            if stPost.layersActive and stPost.topLayer and (stPost.topLayer:find("SimpleSheet") or stPost.topLayer:find("^ProduceResult")) then
-                dialog.confirm(stPost.topLayer)
-                pilot.sleep(1000)
-            end
-            pcall(function() pilot.wait.loading_done(15000) end)
             goto continue_tick
         end
 
@@ -468,8 +415,11 @@ function M.run(ctx)
             local evKey = string.format("%d:%s", tonumber(ps and ps.stepNumber) or -1, tostring(ev.eventId or ""))
             if evKey ~= lastEventKey or tostring(ev.eventId or "") == "" then
                 stallCount = 0
-                local okEv, _, chosen = handlers.handle_event(ev, ps, cfg)
-                if okEv then trace:checkpoint("event", { eventId = ev.eventId, index = chosen }) end
+                local okEv, msg, chosen, planning = handlers.handle_event(ev, ps, cfg)
+                local action = { eventId = ev.eventId, index = chosen, offer = ev, planning = planning,
+                    message = msg, requested = okEv, decisionId = trace:decision_id() }
+                trace:event({kind = "event_choice", state = ps, action = action, decisionId = action.decisionId})
+                if okEv then trace:checkpoint("event", action) end
                 if okEv and tostring(ev.eventId or "") ~= "" then
                     lastEventKey = evKey
                 end
@@ -510,9 +460,9 @@ function M.run(ctx)
                     outingRetryStep = stepNum
                     outingRetries = 0
                 end
-                local okOut, outMsg = handlers.handle_outing(outing, ps)
+                local okOut, outMsg, selected = handlers.handle_outing(outing, ps)
                 if okOut then
-                    trace:checkpoint("outing", { message = outMsg })
+                    trace:checkpoint("outing", { message = outMsg, offer = outing, selected = selected })
                     stallCount = 0
                     lastOutingStep = stepNum
                     outingRetries = 0
@@ -542,6 +492,7 @@ function M.run(ctx)
         -- 8. Produce Schedule step selection
         local ps, ps_err = read_produce_state_checked(3)
         if ps_err then
+            trace:finish("incomplete", ps_err)
             pilot.warn("[produce] produce_state read failed: " .. ps_err)
             return {
                 ok = false,
@@ -552,11 +503,12 @@ function M.run(ctx)
             }
         end
         if not ps or not ps.inProgress then
-            if stepsChosen == 0 and examsPlayed == 0 and not sawProduceResult then
+            if stepsChosen == 0 and examsPlayed == 0 then
                 pilot.log("[produce] no active produce run -> running scenario & idol selection")
                 local prep_res = prepare.select_scenario_and_idol(cfg, { confirmIdol = true })
                 if not prep_res or not prep_res.ok then
                     local err_msg = tostring(prep_res and prep_res.message or "开局选剧本/角色失败")
+                    trace:finish("incomplete", err_msg)
                     pilot.warn("[produce] prepare failed: " .. err_msg)
                     return {
                         ok = false,
@@ -573,7 +525,7 @@ function M.run(ctx)
             end
             if st.screen == "home" or st.screen == "produce" then
                 pilot.log("[produce] no active produce run in progress (completed or not started)")
-                trace:flush_exam()
+                trace:finish("unconfirmed", "no_active_produce")
                 return {
                     ok = true,
                     completed = true,
@@ -597,7 +549,7 @@ function M.run(ctx)
                     ps.vocal or 0, ps.dance or 0, ps.visual or 0,
                     chosen, reason
                 ))
-                trace:checkpoint("schedule", { nextStep = chosen })
+                trace:schedule(ps, opts, chosen, reason, planning)
                 pilot.act.produce_step_choose({ step = chosen, planning = planning })
                 lastChosenStep = opts.pendingStepNumber
                 stepsChosen = stepsChosen + 1
@@ -614,7 +566,7 @@ function M.run(ctx)
         local msg = tostring(adv and adv.message or "")
         if msg == "DRINK_MAX_SHEET_OPEN" then
             pilot.log("[produce] DrinkMax sheet open -> smart discard")
-            local ok_dm, dm_msg = handlers.handle_drink_max(cfg, pilot.read.produce_state())
+            local ok_dm, dm_msg = handlers.handle_drink_max(cfg, pilot.read.produce_state(), trace)
             if ok_dm then
                 stallCount = 0
                 pilot.sleep(400)
@@ -675,7 +627,7 @@ function M.run(ctx)
         ::continue_tick::
     end
 
-    trace:flush_exam()
+    trace:finish("incomplete", "maxProduceTicks")
     return {
         ok = true,
         completed = false,

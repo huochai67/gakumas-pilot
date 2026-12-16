@@ -396,6 +396,15 @@ fn build_pilot_module(
     let m = build_base_module(lua, config_store, logs, true)?;
 
     // Local observations only: never RPCs or parameters of a game action.
+    {
+        let eng = Arc::clone(&engine);
+        m.set("record_produce_event", lua.create_function(move |_, observation: Table| {
+            let row = serde_json::to_value(&observation).map_err(mlua::Error::external)?;
+            eng.tracer().record_produce_event(row, &eng.master().meta())
+                .map_err(mlua::Error::external)?;
+            Ok(eng.tracer().current_run_id())
+        })?)?;
+    }
     for (name, method) in [
         ("record_deck_decision", "produce_deck_decision"),
         ("record_deck_change", "produce_deck_change"),
@@ -1284,8 +1293,13 @@ mod tests {
                     produce_prepare_state = function()
                         if clicked and mode ~= "no_transition" then return { supportSelectOpen=true } end
                         reads = reads + 1
-                        local card = reads >= 4 and mode ~= "stale" and id or ""
+                        local card = reads >= 4 and mode ~= "stale" and mode ~= "event_only" and id or ""
                         return {idolSelectOpen=true, selectedProduceId="produce-006", selectedIdolCardId=card}
+                    end,
+                    find = function(p)
+                        assert(p.pattern=="EventTargetOnlyLabel" and (mode=="event_only" or mode=="stale"))
+                        return {matches={{active=mode=="event_only",
+                            path="ScreenCanvas/ContentArea/CardListContent/EventTargetOnlyLabel"}}}
                     end
                 },
                 act = { produce_select_idol = function(p)
@@ -1312,7 +1326,10 @@ mod tests {
             end
             assert(run("auto",true).stage == "support_select" and clicked and attempts == 2)
             assert(run("preview",false).idolCardId == id and attempts == 0)
-            assert(run("stale",true).error:match("IDOL_SELECT_NOT_APPLIED") and attempts == 0)
+            assert(run("stale",true).error:match("^IDOL_READY_TIMEOUT: IDOL_SELECT_NOT_APPLIED") and attempts == 0)
+            local filtered = run("event_only",true)
+            assert(filtered.error:match("^IDOL_EVENT_FILTER") and filtered.error:match("IDOL_SELECT_NOT_APPLIED"))
+            assert(attempts == 0 and not clicked)
             assert(run("denied",true).error:match("IDOL_CARD_NOT_OWNED") and attempts == 0)
             assert(run("blocked",true).error:match("IDOL_READY_TIMEOUT") and not clicked)
             assert(run("changed",true).error:match("IDOL_SELECT_NOT_APPLIED") and attempts == 2)

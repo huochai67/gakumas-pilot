@@ -465,6 +465,7 @@
 ---@field record_exam_start fun(snapshot: table)
 ---@field record_exam_result fun(result: table)
 ---@field record_produce_evaluation fun(evaluation: table)
+---@field record_produce_event fun(event: table): string Local analysis stream. Returns the task run ID.
 ---@field sleep fun(ms: integer)
 ---@field state fun(): GameSnapshot
 ---@field call fun(method: string, params?: table, opts?: { timeout_ms?: integer, confirm_danger?: boolean }): any

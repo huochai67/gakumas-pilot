@@ -1218,6 +1218,9 @@ function M.decision_trace(ps, result)
     local target = targets and (targets.final or targets.next)
     return {
         current = {vocal = ps.vocal, dance = ps.dance, visual = ps.visual},
+        stepNumber = ps.stepNumber, pendingStepNumber = ps.pendingStepNumber,
+        week = ps.week, day = ps.day, stamina = ps.stamina, maxStamina = ps.maxStamina,
+        producePoint = ps.producePoint,
         target = target and {vocal = target.vocal, dance = target.dance, visual = target.visual},
         primary = result.primary,
         baseline = result.baseline,

@@ -146,6 +146,17 @@ local function select_idol(cfg, want_card, want_char, confirm)
         return true
     end, 5000)
     if not finished then
+        -- Ownership does not imply the card is in this event's restricted list.
+        -- Only annotate a failed readback. Never change modes or confirm a substitute.
+        if prep and prep.idolSelectOpen and msg:find("^IDOL_SELECT_NOT_APPLIED:") then
+            local labels = pilot.read.find({ pattern = "EventTargetOnlyLabel" })
+            for _, label in ipairs(labels and labels.matches or {}) do
+                if label.active and label.path == "ScreenCanvas/ContentArea/CardListContent/EventTargetOnlyLabel" then
+                    return false, "IDOL_EVENT_FILTER: 当前仅显示活动对象。请检查目标卡是否符合条件，或返回培育首页关闭活动模式。"
+                        .. " (" .. msg .. ")"
+                end
+            end
+        end
         return false, "IDOL_READY_TIMEOUT: " .. msg
     end
     return success, msg, prep

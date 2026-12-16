@@ -93,6 +93,34 @@ fn mean_dispatches_the_offered_slot_once_with_or_without_recording() {
 }
 
 #[test]
+fn mandatory_card_offer_ignores_a_stale_hidden_skip_toggle() {
+    run(r#"
+        step, stepType = 13, 'Present'
+        local rw = menu()
+        rw.skipVisible, rw.skipReady, rw.skipChecked = false, false, true
+        rw.receiveEnabled, rw.receiveReady = false, false
+        disabled, delayed = false, true
+        assert(not handle(rw))
+        assert(live.skipChecked and live.selectedIndex == 2)
+        live.receiveReady = true
+        local receipt = live
+        assert(handle(live))
+        assert(not handle(receipt))
+        assert(rows[1].offer.skipChecked and rows[2].decision.resourceId == 'b')
+        assert(solves == 1 and table.concat(calls, ',') == 'select:2,receive:2')
+        rw.skipVisible = true
+        assert(not handle(rw) and #calls == 2)
+        rw.selectStatus, rw.receiveEnabled, rw.receiveReady = 'Skip', true, true
+        assert(handle(rw) and calls[3] == 'receive:0')
+        assert(not handle(rw) and #calls == 3)
+        local nextRoll = menu()
+        nextRoll.skipVisible, nextRoll.skipReady, nextRoll.skipChecked = false, false, true
+        delayed = false
+        assert(handle(nextRoll) and solves == 2 and calls[5] == 'receive:2')
+    "#);
+}
+
+#[test]
 fn a_change_while_mean_is_suspended_never_dispatches() {
     run(r#"
         pause = true

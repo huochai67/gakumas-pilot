@@ -9,6 +9,14 @@ M.namespace = "produce.run"
 
 M.schema = {
     {
+        key = "recordDeckDecisions",
+        label = "记录培育轨迹和牌组决策",
+        type = "boolean",
+        section = "记录",
+        description = "在 runs 下保存每日属性、选项、牌组、考试和结算。求解器偏差诊断独立记录。",
+        default = true,
+    },
+    {
         key = "produceGroupId",
         label = "目标剧本组 ID",
         type = "string",

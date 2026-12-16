@@ -1,0 +1,256 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<title>培育复盘 · Gakumas Pilot</title>
+<style>
+*{box-sizing:border-box}
+body{margin:auto;padding:36px 4vw 60px;max-width:1420px;background:#f4f6fa;color:#19233a;font:14px/1.6 "Microsoft YaHei",sans-serif}
+header,.keys,.row{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header{justify-content:space-between}h1,h2,p{margin:0}h1{font-size:30px}h2{font-size:17px;margin:24px 0 10px}
+small,p{color:#586685}small{letter-spacing:2px;font-weight:bold}
+button,label{font:inherit;cursor:pointer;border:1px solid #d4dbe8;border-radius:8px;background:white;padding:8px 16px}
+button:hover,label:hover,button.active,label.primary{background:#233966;color:white}
+label:focus-within,button:focus{outline:2px solid #4086c4}
+input{position:absolute;width:1px;height:1px;opacity:0}
+.panel,details{background:white;border:1px solid #dde3ee;border-radius:12px;padding:16px;overflow:auto}
+.panel{margin-top:16px}details{margin-top:8px;padding:10px 15px}
+summary{cursor:pointer;font-weight:600;overflow-wrap:anywhere}
+pre{font:13px/1.5 Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere;max-height:460px;overflow:auto}
+table{width:100%;border-collapse:collapse;text-align:left;white-space:nowrap;font-variant-numeric:tabular-nums}
+td,th{padding:9px 14px;border-bottom:1px solid #edf0f6}th{background:#f5f7fb;color:#55668b}
+td button{padding:4px 9px}td b{display:inline-block;min-width:36px}
+i{display:inline-block;height:7px;border-radius:4px;vertical-align:middle;margin-left:4px}
+.warn{color:#ad4d0f}.good{color:#087361}.mono{font:13px/1.6 Consolas,monospace;overflow-wrap:anywhere}
+#status{margin-top:14px}#hint{margin-top:4rem;padding:48px 8%;text-align:center}
+#hint h2{margin-top:0}#hint p{margin-top:8px}
+</style>
+<header>
+<div><small>GAKUMAS PILOT</small><h1>培育复盘</h1></div>
+<div class="row">
+<label>导入排障包<input id="bundle" type="file" accept=".json"></label>
+<label class="primary">选择运行目录<input id="folder" type="file" webkitdirectory multiple></label>
+</div>
+</header>
+<p id="status" class="mono" role="status"></p>
+<main><section id="hint" class="panel"><h2>查看一次培育的选择和结果</h2>
+<p>选择 runs 下的单次运行目录，或者导入「运行记录」导出的 JSON 排障包。</p>
+<p>可以展开每日牌组、选卡评分和考试偏差。文件只在当前浏览器中读取。</p>
+</section></main>
+<script>
+"use strict";
+const main = document.querySelector("main");
+const statusLine = document.querySelector("#status");
+function node(parent,tag,text,cls){
+  const el=document.createElement(tag);
+  if(text!=null) el.textContent=text;
+  if(cls) el.className=cls;
+  parent.append(el);
+  return el;
+}
+function inspect(parent,title,value){
+  const box=node(parent,"details");
+  node(box,"summary",title);
+  box.ontoggle=()=>{
+    if(box.open && box.childElementCount===1)
+      node(box,"pre",JSON.stringify(value,null,2));
+  };
+}
+const parseLines=s=>s.split(/\r?\n/).filter(s=>s.trim()).map(s=>JSON.parse(s));
+const labels={produce_deck_change:"牌组变化",drink_discard:"饮料取舍",produce_exam_result:"考试结果",
+  event_choice:"事件选项",checkpoint:"操作记录",take:"领取",buy:"购买",skip:"跳过",reroll:"重抽",
+  select:"选择",leave:"离开",shop:"商店",reward:"卡牌奖励",item:"道具奖励",customize:"改造",
+  card_selector:"选卡",reward_offer:"奖励候选",event:"事件",outing:"外出",bulk_reward:"批量奖励",
+  settlement_action:"结算操作",memory_observed:"回忆生成记录",select_photo:"选择照片",save_photo:"保存照片",
+  create:"生成回忆",detail:"关闭回忆详情",achievement:"成就",ranking:"排名更新",complete:"完成培育"};
+const display=k=>labels[k]||k||"";
+function showDecision(parent,p,observed){
+  const a=p.decision||{};
+  const offers=p.offer?.rewards||p.offer?.items;
+  const candidate=Array.isArray(offers)?offers.find(o=>o.index===a.index):null;
+  const name=candidate?.name||candidate?.cardId||a.resourceId||"";
+  const evidence=observed?(observed.upgradeMismatch?"同卡入组，强化级别不同":observed.ambiguous?"同时发生多项变化":"已观察到同卡入组"):
+    a.requested?"已请求":"";
+  inspect(parent,[display(p.source),display(a.action),name,evidence].filter(Boolean).join(" · "),{...p,observed});
+}
+// Early v1 traces keep the last ready schedule under lastObserved when the
+// audition starts automatically. Compute this display row without editing the log.
+function withAfter(d,after,afterSource){
+  const delta={};
+  for(const k of ["vocal","dance","visual","stamina","maxStamina","producePoint","voteCount","star"]){
+    if(typeof after[k]==="number" && typeof d.before?.[k]==="number") delta[k]=after[k]-d.before[k];
+  }
+  return {...d,after,afterSource,delta};
+}
+function dayForDisplay(d){
+  const last=d.lastObserved, next=d.nextObservation;
+  if(d.after || d.boundary!=="step_advanced" || !last?.deckContext || !next ||
+      last.stepNumber!==d.stepNumber || next.stepNumber!==d.stepNumber+1 ||
+      last.status!=="SelectNextStep" || last.offeredStepNumber!==next.stepNumber ||
+      last.produceId!==next.produceId || last.idolCardId!==next.idolCardId) return d;
+  return withAfter(d,last,"before_auto_step");
+}
+function timeline(log){
+  const days=[];
+  const closed=new Set(log.filter(r=>r.kind==="produce_day").map(r=>r.decisionId));
+  for(const r of log){
+    if(r.kind!=="produce_day" && !(r.kind==="day_start" && !closed.has(r.decisionId))) continue;
+    const d=dayForDisplay(r), prev=days.at(-1);
+    if(prev && prev.after && prev.runId!==d.runId && prev.stepNumber===d.stepNumber &&
+       d.origin==="first_observation" && d.boundary==="settlement" &&
+       prev.choice?.step===d.choice?.step && prev.produceRunId===d.produceRunId) continue;
+    if(prev && prev.runId!==d.runId && prev.stepNumber===d.stepNumber &&
+        prev.choice?.step===d.choice?.step && prev.produceRunId===d.produceRunId &&
+        d.origin==="first_observation" && !prev.after && d.after){
+      days[days.length-1]={...withAfter(prev,d.after,"resumed"),confirmed:d.confirmed,
+        boundary:d.boundary,resumedRunId:d.runId};
+    }else days.push(d);
+  }
+  return days;
+}
+function show(files,steps){
+  main.replaceChildren();
+  const meta=files["manifest.json"];
+  const log=files["produce.jsonl"]||[];
+  const legacy=!meta;
+  const days=legacy ? steps.filter(s=>s.method==="produce_step_choose").map(s=>({
+    choice:s.params,before:s.params.planning?.current,seq:s.seq
+  })) : timeline(log);
+  const slices=legacy ? steps.filter(s=>s.method==="solver_step" && s.summary?.includes(" drift="))
+    .map(s=>["步骤 "+s.seq,s]) : Object.entries(files).filter(([k])=>k.startsWith("mismatches/"))
+    .sort(([,a],[,b])=>a.tsMs-b.tsMs);
+  const exams=Object.entries(files).filter(([k])=>k.startsWith("exams/")).sort(([a],[b])=>a.localeCompare(b));
+  if(!days.length && !slices.length && !log.length && !exams.length)
+    throw Error("没有找到培育记录，请选择单次运行的目录或排障包。");
+  statusLine.textContent=(meta?.runId||steps[0]?.runId||"")+"   /   "+(meta?.status||"历史记录");
+  const results=legacy ? steps.filter(s=>s.method==="produce_evaluation").map(s=>s.params) :
+    log.filter(r=>r.kind==="produce_evaluation").map(r=>r.data);
+  const last=results.reduce((v,r)=>({score:r.score??v.score,rank:r.rank||v.rank}),{});
+  const top=node(main,"section",null,"panel");
+  node(top,"strong","日程 "+days.length+" 条　 ·　偏差切片或线索 "+slices.length+" 条　 ·　评价 "+
+    (last?.score??"—")+"　"+(last?.rank??""));
+  if(legacy) node(top,"p","旧版日志只展示可查到的选择顺序和偏差摘要，序号不代表游戏日期。","warn");
+  else {
+    if(meta.segments?.length>1) node(top,"p","已关联 "+meta.segments.length+" 段运行记录，保留各段的配置、接管和退出信息。");
+    inspect(top,"配置与版本",meta);
+  }
+  if(days.length){
+    node(main,"h2","每日行动与属性");
+    node(main,"p","色条表示行动前观测值，括号为同一步已观测到的变化。缺失值显示为 —。");
+    const table=node(node(main,"section",null,"panel"),"table");
+    const head=node(table,"tr");
+    for(const key of [legacy?"顺序":"步","行动","Vo","Da","Vi","体力","P 点","在组牌数","确认"])
+      node(head,"th",key);
+    const attrs=["vocal","dance","visual","stamina","producePoint"];
+    const peak=Math.max(1,...days.flatMap(d=>attrs.slice(0,3).map(k=>d.before?.[k]||0)));
+    const detail=document.createElement("section");
+    const buttons=[];
+    days.forEach((d,i)=>{
+      const tr=node(table,"tr");
+      node(tr,"td",legacy?i+1:d.stepNumber+(d.week&&d.day?"　"+d.week+" 周 "+d.day+" 日":""));
+      const btn=node(node(tr,"td"),"button",d.choice?.step||"未知");
+      buttons.push(btn);
+      attrs.forEach((k,j)=>{
+        const td=node(tr,"td"), v=d.before?.[k], delta=d.delta?.[k];
+        node(td,"b",v??"—");
+        if(j<3 && v!=null){
+          const bar=node(td,"i");
+          bar.style.width=Math.round(v/peak*66)+"px";
+          bar.style.background=["#de546f","#397ed1","#d6a22f"][j];
+        }
+        if(delta!=null) node(td,"span"," ("+(delta>0?"+":"")+delta+")",delta<0?"warn":"good");
+      });
+      const cards=d.before?.deckContext?.cards;
+      node(tr,"td",Array.isArray(cards)?cards.filter(c=>!c.deleted).length:"—");
+      node(tr,"td",d.confirmed==null?"—":d.confirmed?"一致":"不同",d.confirmed===false?"warn":"");
+      btn.onclick=()=>{
+        buttons.forEach(b=>b.classList.toggle("active",b===btn));
+        detail.replaceChildren();
+        node(detail,"h2",(legacy?"选择 #"+(i+1):"第 "+d.stepNumber+" 步")+" · "+btn.textContent);
+        node(detail,"p",d.choice?.reason||"");
+        if(d.origin==="first_observation") node(detail,"p","从该步首次可见的状态开始记录。","warn");
+        if(d.resumedRunId) node(detail,"p","这一步中途接管过，结束状态来自续跑记录。","warn");
+        if(!legacy&&!d.after){
+          node(detail,"p","缺少该步结束时的完整观测。","warn");
+          if(d.lastObserved){
+            const b=d.lastObserved;
+            node(detail,"p","本步最后一次观测　Vo "+(b.vocal??"—")+"　Da "+(b.dance??"—")+"　Vi "+(b.visual??"—")+
+              "　体力 "+(b.stamina??"—")+"　P 点 "+(b.producePoint??"—"));
+          }
+        }
+        inspect(detail,"行动选项、规划与前后状态",d);
+        if(Array.isArray(cards)) inspect(detail,"牌组与强化详情",cards);
+        const events=legacy?steps.filter(s=>s.seq>d.seq&&s.seq<(days[i+1]?.seq??Infinity))
+          .map(s=>({kind:s.method,data:s.params})):log.filter(r=>r.stepNumber===d.stepNumber);
+        for(const r of events){
+          if(r.kind==="produce_deck_decision"){
+            let observed=r.decisionId&&log.find(x=>x.kind==="card_observed"&&x.decisionId===r.decisionId);
+            if(!observed && r.decisionId){
+              const added=events.filter(x=>x.kind==="produce_deck_change"&&x.decisionId===r.decisionId)
+                .flatMap(x=>x.data.changes||[]).filter(c=>c.kind==="acquire"&&c.after.id===r.data.decision?.resourceId);
+              if(added.length) observed={ambiguous:true,observed:added.map(c=>c.after),
+                upgradeMismatch:added.some(c=>c.after.upgradeCount!==r.data.decision.upgradeCount)};
+            }
+            showDecision(detail,r.data,observed);
+          }else if(["event_choice","produce_deck_change","drink_discard","produce_exam_result","checkpoint","reward_offer","memory_observed","settlement_action"].includes(r.kind)){
+            const source=r.kind==="settlement_action"?r.action:r.source||r.data?.source;
+            inspect(detail,[display(r.kind),display(source),r.data?.score??""].join("  "),r);
+          }
+        }
+      };
+    });
+    main.append(detail);
+    buttons[0].click();
+  }
+  node(main,"h2","求解偏差 · "+slices.length);
+  if(!slices.length) node(main,"p","本次记录中没有偏差切片。");
+  for(const [name,s] of slices){
+    const diff=(s.differences||[]).filter(x=>x.actual!=null).map(x=>(x.field||"得分")+" "+x.expected+" → "+x.actual);
+    inspect(main,name+"  "+(s.summary||diff.join("  ")),s);
+  }
+  if(exams.length){
+    node(main,"h2","考试行动与回执");
+    const scores=node(node(main,"section",null,"panel"),"table");
+    const head=node(scores,"tr");
+    for(const key of ["步","阶段","初始预测","最后有效预测","实机得分","实机 − 最后预测"]) node(head,"th",key);
+    for(const [,rows] of exams){
+      const predictions=rows.filter(r=>Number.isFinite(r.decision?.expectedScore));
+      const last=predictions.at(-1)?.decision.expectedScore;
+      const actual=rows.find(r=>r.kind==="produce_exam_result")?.data.score;
+      const delta=Number.isFinite(last)&&Number.isFinite(actual)?actual-last:null;
+      const tr=node(scores,"tr");
+      for(const v of [rows[0]?.stepNumber,rows[0]?.phase,predictions[0]?.decision.expectedScore,last,actual,delta])
+        node(tr,"td",v??"—");
+    }
+  }
+  for(const [name,rows] of exams)
+    inspect(main,name+"　"+rows.filter(r=>r.kind==="solver_step").length+" 次求解",rows);
+  if(log.length) inspect(main,"完整培育事件流",log);
+}
+async function load(input){
+  try{
+    statusLine.textContent="正在读取本地文件…";
+    let files={};
+    let steps=[];
+    if(input.id==="bundle"){
+      const bundle=JSON.parse(await input.files[0].text());
+      files=bundle.capture||{};
+      steps=bundle.steps||[];
+    }else{
+      const items=Array.from(input.files);
+      for(const item of items){
+        const key=item.webkitRelativePath.split("/").slice(1).join("/");
+        if(!/^(manifest\.json|produce\.jsonl|exams\/[^/]+\.jsonl|mismatches\/[^/]+\.json)$/.test(key)) continue;
+        files[key]=key.endsWith(".jsonl")?parseLines(await item.text()):JSON.parse(await item.text());
+      }
+      const old=items.find(f=>f.name==="steps.jsonl" && f.webkitRelativePath.split("/").length===2);
+      if(!files["manifest.json"] && old) steps=parseLines(await old.text());
+    }
+    show(files,steps);
+  }catch(e){statusLine.textContent="读取失败　"+e.message;main.replaceChildren()}
+  finally{input.value=""}
+}
+for(const input of document.querySelectorAll("input")) input.onchange=()=>load(input);
+</script>
+</html>

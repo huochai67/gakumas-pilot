@@ -141,7 +141,7 @@ local function format_drink_entries(entries)
 end
 
 --- Handle an open ProduceDrinkMaxSheet by discarding the lowest-quality drink(s).
-function M.handle_drink_max(cfg, ps)
+function M.handle_drink_max(cfg, ps, trace)
     local dm = pilot.read.produce_drink_max()
     for _ = 1, 3 do
         if dm and dm.active and dm.ready ~= false and #(dm.items or {}) > 0 then
@@ -188,6 +188,10 @@ function M.handle_drink_max(cfg, ps)
         }
     end
     local res = pilot.act.produce_drink_max_discard(params)
+    if trace then
+        trace:event({kind = "drink_discard", decisionId = trace:decision_id(), state = ps, offer = dm,
+            discarded = discardedItems, kept = keptItems, reply = res})
+    end
     local msg = tostring(res and res.message or "")
     pilot.log("[produce.drink_max] -> " .. msg)
     -- Wait briefly before checking loading_done because the DrinkMax API loading flag
@@ -334,23 +338,6 @@ local function same_offer(a, b)
     return true
 end
 
--- A temporarily invisible view is NOT proof that the request completed. Only
--- suppress the same submitted selection, never a fresh unselected roll of the
--- same cards. `cfg` is resolved per run; this guard also runs without logging.
-local function awaiting_dismissal(cfg, rw, ps)
-    local last = cfg._submittedReward
-    if not last then return false end
-    if last.step == (ps and ps.stepNumber) and same_offer(last.offer, rw) then
-        if last.index == 0 then
-            if rw.skipChecked or rw.selectStatus == "Skip" then return true end
-        elseif last.index == rw.selectedIndex and rw.selectStatus == "Selected" then
-            return true
-        end
-    end
-    cfg._submittedReward = nil
-    return false
-end
-
 local function card_menu(rw)
     if not rw or not rw.active or rw.rewardType ~= "ProduceCard" or #(rw.rewards or {}) == 0 then
         return false
@@ -361,8 +348,18 @@ local function card_menu(rw)
     return true
 end
 
+-- SchedulePresent reuses a checked, hidden skip toggle on mandatory card offers.
+-- Keep the original snapshot intact for replay and respect a real Skip status.
+local function skip_checked(rw)
+    if rw.skipVisible == false and rw.skipReady == false and
+        (rw.selectStatus == "None" or rw.selectStatus == "Selected") and card_menu(rw) then
+        return false
+    end
+    return rw.skipChecked
+end
+
 local function fresh(rw)
-    if rw.selectStatus ~= "None" or (rw.selectedIndex or 0) ~= 0 or rw.skipChecked then return false end
+    if rw.selectStatus ~= "None" or (rw.selectedIndex or 0) ~= 0 or skip_checked(rw) then return false end
     for _, r in ipairs(rw.rewards) do
         if r.selected then return false end
     end
@@ -370,7 +367,24 @@ local function fresh(rw)
 end
 
 local function selected(rw, index)
-    return rw.selectStatus == "Selected" and rw.selectedIndex == index and not rw.skipChecked
+    return rw.selectStatus == "Selected" and rw.selectedIndex == index and not skip_checked(rw)
+end
+
+-- A temporarily invisible view is NOT proof that the request completed. Only
+-- suppress the same submitted selection, never a fresh unselected roll of the
+-- same cards. `cfg` is resolved per run; this guard also runs without logging.
+local function awaiting_dismissal(cfg, rw, ps)
+    local last = cfg._submittedReward
+    if not last then return false end
+    if last.step == (ps and ps.stepNumber) and same_offer(last.offer, rw) then
+        if last.index == 0 then
+            if skip_checked(rw) or rw.selectStatus == "Skip" then return true end
+        elseif last.index == rw.selectedIndex and rw.selectStatus == "Selected" then
+            return true
+        end
+    end
+    cfg._submittedReward = nil
+    return false
 end
 
 local function before_final(ps)
@@ -428,12 +442,16 @@ local capture_mt = {
     end,
 }
 
-local function capture(source, offer, ps)
+local function capture(source, offer, ps, trace, existing)
+    local id = existing or (trace and trace:decision_id())
+    if trace then
+        trace:event({kind = "offer", source = source, state = ps, offer = offer, decisionId = id})
+    end
     return setmetatable({
         version = 2, source = source, state = ps, offer = offer,
         contextMissing = type(ps and ps.deckContext) ~= "table",
         indexBase = source == "shop" and 0 or 1,
-        decision = {}, scores = {},
+        decisionId = id, decision = {decisionId = id}, scores = {},
     }, capture_mt)
 end
 
@@ -462,7 +480,8 @@ function M.handle_reward(rw, cfg, ps, trace)
         cfg._pendingCard = nil
         pending = nil
     end
-    if cards and not rw.skipChecked then
+    local checked = skip_checked(rw)
+    if cards and not checked then
         if pending then
             if not selected(rw, pending.mean.index) then
                 return false, "waiting for staged skill card"
@@ -474,7 +493,10 @@ function M.handle_reward(rw, cfg, ps, trace)
 
     local source = offer_kind(rw)
     if trace then trace:observe(ps, "before_reward") end
-    local row <close> = cfg.recordDeckDecisions and source and capture(source, rw, ps)
+    local row <close> = cfg.recordDeckDecisions and source and capture(source, rw, ps, trace, pending and pending.decisionId)
+    if trace and not source then
+        trace:event({kind = "reward_offer", state = ps, offer = rw, decisionId = trace:decision_id()})
+    end
     local function submit(action, index)
         if row then
             local decision = row.decision
@@ -537,13 +559,13 @@ function M.handle_reward(rw, cfg, ps, trace)
     end
 
     -- If Skip is already checked and ready to confirm, submit it directly (index=0 so we don't re-select a slot)
-    if rw.skipChecked and rw.receiveEnabled and rw.receiveReady ~= false then
+    if checked and rw.receiveEnabled and rw.receiveReady ~= false then
         pilot.log("[produce.reward] confirming already-checked skip")
         local requested, msg = receive(0)
         return requested, requested and "confirmed skipped reward" or msg
     end
 
-    if cards and rw.skipChecked then return false, "checked skip not ready" end
+    if cards and checked then return false, "checked skip not ready" end
 
     local after
     if pending then
@@ -566,7 +588,7 @@ function M.handle_reward(rw, cfg, ps, trace)
             or not fresh(offer) or offer.rerollText ~= rw.rerollText or offer.rerollEnabled ~= rw.rerollEnabled then
             return false, "skill-card offer changed during Mean solve"
         end
-        cfg._pendingCard = { state = ps, offer = rw, mean = mean }
+        cfg._pendingCard = { state = ps, offer = rw, mean = mean, decisionId = row and row.decisionId }
     else
         pilot.log(string.format("[produce.reward] selecting #%d %s (score=%.1f)", bestIdx, bestName, bestScore))
     end
@@ -601,6 +623,8 @@ function M.handle_reward(rw, cfg, ps, trace)
                         if r.index == bestIdx then
                             row.decision.resourceType = r.resourceType or rw.rewardType
                             row.decision.resourceId = staged and staged.mean.cardId or r.id or r.cardId or r.itemId
+                            row.decision.upgradeCount = r.cardUpgradeCount
+                            row.decision.stepNumber = ps and ps.stepNumber
                             break
                         end
                     end
@@ -614,7 +638,7 @@ function M.handle_reward(rw, cfg, ps, trace)
                 local afterSkip = pilot.read.produce_reward()
                 if afterSkip and afterSkip.active and afterSkip.receiveEnabled and afterSkip.receiveReady ~= false
                     and (not (staged or afterSkip.rewards) or same_offer(rw, afterSkip))
-                    and (not staged or ((afterSkip.skipChecked or afterSkip.selectStatus == "Skip")
+                    and (not staged or ((skip_checked(afterSkip) or afterSkip.selectStatus == "Skip")
                         and same_step(ps, pilot.read.produce_state()))) then
                     local requested, msg = receive(0)
                     return requested, requested and "skipped unreceivable reward" or msg
@@ -741,11 +765,12 @@ function M.handle_card_selector(layer, sel, cfg, trace)
     return true
 end
 
--- An exchange or upgrade result can be embedded in either schedule screen.
+-- A support effect can also open an upgrade receipt above an exam reward.
 -- OverlayButton can stay active but non-interactive while ScreenButton owns input.
 local differenceButton = "ProduceCardDifferenceView(Clone)/ScreenButton"
 local differenceText = "ProduceCardDifferenceView(Clone)/UIContentArea/Message Container/Animation Root/Message Text"
 local dialogButton = "ProduceDialogOverlay/FullScreen/OverlayButton"
+local rewardRoot = "ScreenCanvas/ContentArea/RewardPanel/"
 
 local function active_path(name, path)
     local res = pilot.read.find({ pattern = name })
@@ -757,8 +782,8 @@ local function active_path(name, path)
     end
 end
 
-local function event_foreground(st)
-    return (st.screen == "ScheduleEvent" or st.screen == "ScheduleCustomize")
+local function difference_foreground(st, screen)
+    return st.screen == screen and (screen == "ScheduleEvent" or screen == "ScheduleCustomize" or screen == "ExamResult")
         and not st.loading and not st.layersActive and not st.errorSheetActive
         and (not st.topLayer or st.topLayer == "" or st.topLayer == "(none)")
 end
@@ -772,27 +797,30 @@ local function dismiss_difference(path, pointer)
 end
 
 function M.handle_card_change(st)
-    if not event_foreground(st) or not active_path("ScreenButton", differenceButton) then return false end
+    local screen = st.screen
+    local root = screen == "ExamResult" and rewardRoot or ""
+    local button = root .. differenceButton
+    if not difference_foreground(st, screen) or not active_path("ScreenButton", button) then return false end
 
     local sentScreen, sentDialog = false, false
     local disabledDialog, pointer = false, nil
     local reply = "等待换卡或强化结果"
     for tick = 1, 14 do
         pilot.sleep(300)
-        if not event_foreground(pilot.state()) then return true end
-        if not active_path("ScreenButton", differenceButton) then return true end
+        if not difference_foreground(pilot.state(), screen) then return true end
+        if not active_path("ScreenButton", button) then return true end
         -- A successful dispatch is not proof of dismissal. Wait through
         -- animation, without repeating a click that may already have landed.
         if sentDialog or tick == 14 then goto wait end
         local overlay = not disabledDialog and active_path("OverlayButton", dialogButton)
-        if overlay then
+        if overlay or screen == "ExamResult" then
             -- Shared with rewards and settlement; never act on the mask alone.
-            local label = active_path("Message Text", differenceText)
+            local label = active_path("Message Text", root .. differenceText)
             if not label or not label.text or label.text == "" then goto wait end
         end
-        local path = overlay and dialogButton or differenceButton
+        local path = overlay and dialogButton or button
         if not overlay and sentScreen then goto wait end
-        if not event_foreground(pilot.state()) then return true end
+        if not difference_foreground(pilot.state(), screen) then return true end
         reply = dismiss_difference(path, pointer == path or (not overlay and not disabledDialog))
         if reply:find("^blocked:") then
             -- Unity still lists a disabled overlay in FindMatches. The
@@ -969,7 +997,7 @@ function M.handle_event(ev, ps, cfg)
         end
         pilot.sleep(300)
     end
-    return true, "chose event #" .. tostring(bestIdx), bestIdx
+    return true, "chose event #" .. tostring(bestIdx), bestIdx, planning
 end
 
 -- Only these replies are emitted before the buy button has been clicked.
@@ -997,7 +1025,7 @@ function M.handle_shop(shop, cfg, ps, trace)
     local buyClicked = false
     local reservePP = cfg.shopReservePP or 40
     if trace then trace:observe(ps, "before_shop") end
-    local row <close> = cfg.recordDeckDecisions and capture("shop", shop, ps)
+    local row <close> = cfg.recordDeckDecisions and capture("shop", shop, ps, trace)
     if row then
         row.reservePP = reservePP
         row.decision.action = "leave"
@@ -1077,8 +1105,10 @@ function M.handle_shop(shop, cfg, ps, trace)
             if row then
                 row.attempts = row.attempts or {}
                 row.decision = {
+                    decisionId = row.decisionId,
                     action = "buy", index = it.index or 0, resourceType = it.resourceType,
-                    resourceId = it.resourceId, price = price, confirmRequested = false,
+                    resourceId = it.resourceId, upgradeCount = it.upgradeCount, stepNumber = ps and ps.stepNumber,
+                    price = price, confirmRequested = false,
                 }
                 row.attempts[#row.attempts + 1] = row.decision
             end
@@ -1125,7 +1155,7 @@ function M.handle_shop(shop, cfg, ps, trace)
                 local st2 = pilot.state()
                 if st2.errorSheetActive then break end
                 if st2.layersActive and tostring(st2.topLayer or ""):find("ProduceDrinkMax") then
-                    M.handle_drink_max(cfg, ps)
+                    M.handle_drink_max(cfg, ps, trace)
                     pilot.sleep(400)
                 else
                     local adv = pilot.act.produce_advance()
@@ -1153,6 +1183,7 @@ function M.handle_shop(shop, cfg, ps, trace)
     end
     pcall(function() pilot.wait.event("state_changed", { timeout_ms = 6000 }) end)
     pcall(function() pilot.wait.loading_done(12000) end)
+    if trace and trace.started then trace:checkpoint("after_shop") end
     return true, "shop handled (buyClicked=" .. tostring(buyClicked) .. ")"
 end
 
@@ -1194,7 +1225,7 @@ function M.handle_outing(outing, ps)
         if not chk or not chk.outingScreenOpen then break end
         pilot.sleep(300)
     end
-    return true, "outing chose " .. tostring(best.type)
+    return true, "outing chose " .. tostring(best.type), best
 end
 
 local customizeSheets = {

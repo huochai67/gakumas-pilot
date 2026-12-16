@@ -370,6 +370,17 @@ async fn upgrade_interrupts_training_then_returns_to_the_same_step_without_forci
             phase='done'
             return {message='customize card selected'}
         end
+        local oldState=pilot.state
+        local complete = "ScreenHeaderFooterCanvas/ContentArea/InfoUIRoot/BottomRoot/Button/ProduceCompleteButton"
+        local oldClick, home = pilot.act.click_path, false
+        pilot.read.layout=function() return {nodes={{path=complete,active=true,interactable=true,clickable=true}}} end
+        pilot.act.click_path=function(p)
+            if phase~="done" then return oldClick(p) end
+            assert(p.path==complete)
+            home=true
+            return {status="requested"}
+        end
+        pilot.state=function() return home and {screen="home"} or oldState() end
         local result=run.run({args={maxProduceTicks=24,recordDeckDecisions=true}})
         assert(result.completed and submits==1 and training==1 and polls==3 and settling==14)
         return true
@@ -628,6 +639,17 @@ async fn schedule_exchange_waits_for_the_result_to_close_and_records_the_changed
             return {message=clicks==1 and 'blocked: CanvasGroup' or 'clicked ScreenButton'}
         end
         pilot.act.produce_advance=function() error('must not skip the story behind the result') end
+        local oldState=pilot.state
+        local complete = "ScreenHeaderFooterCanvas/ContentArea/InfoUIRoot/BottomRoot/Button/ProduceCompleteButton"
+        local oldClick, home = pilot.act.click_path, false
+        pilot.read.layout=function() return {nodes={{path=complete,active=true,interactable=true,clickable=true}}} end
+        pilot.act.click_path=function(p)
+            if phase~="finished" then return oldClick(p) end
+            assert(p.path==complete)
+            home=true
+            return {status="requested"}
+        end
+        pilot.state=function() return home and {screen="home"} or oldState() end
         local r = run.run({args={maxProduceTicks=5}})
         assert(r.completed and clicks==2 and polls==3)
         return true
@@ -708,8 +730,55 @@ async fn card_results_use_the_foreground_dialog_without_replaying_the_event() {
         end
         return true
     "#).await;
-    assert!(rows.iter().any(|row| row["params"]["source"] == "card_change"
-        && row["params"]["cards"][0]["upgradeCount"] == 1));
+    // A resumed run now snapshots its inventory before closing the result.
+    assert_eq!(rows.iter().filter(|r| r["params"]["source"] == "start"
+        && r["params"]["cards"][0]["upgradeCount"] == 0).count(), 5);
+    assert_eq!(rows.iter().filter(|r| r["params"]["source"] == "card_change"
+        && r["params"]["changes"][0]["kind"] == "upgrade"
+        && r["params"]["changes"][0]["after"]["upgradeCount"] == 1).count(), 5);
+}
+
+#[tokio::test]
+async fn exam_reward_upgrade_dismisses_only_the_bound_receipt_without_receiving_again() {
+    let rows = capture("exam_reward_upgrade", r#"
+        local h = require("produce.handlers")
+        local root = "ScreenCanvas/ContentArea/RewardPanel/ProduceCardDifferenceView(Clone)/"
+        local overlay = "ProduceDialogOverlay/FullScreen/OverlayButton"
+        local clicks,visible,label = 0,false,false
+        pilot.state=function() return {screen="ExamResult",layersActive=false,topLayer="(none)"} end
+        pilot.read.produce_state=function() return {stepNumber=12,inProgress=true,deckContext={
+            cards={{number=25,id="awarded",upgradeCount=0},{number=2,id="base",upgradeCount=1}}}} end
+        pilot.read.find=function(p)
+            if p.pattern=="ScreenButton" then
+                return {matches={{active=true,path="ProduceCardDifferenceView(Clone)/ScreenButton"},
+                    {active=visible,path=root.."ScreenButton"}}}
+            elseif p.pattern=="Message Text" then
+                return {matches={{active=label,path=root.."UIContentArea/Message Container/Animation Root/Message Text",
+                    text="笑顔の基本を強化しました"}}}
+            elseif p.pattern=="OverlayButton" then
+                return {matches={{active=true,path=overlay}}}
+            end
+            error(p.pattern)
+        end
+        pilot.sleep=function() end
+        pilot.recover=function() end
+        pilot.read.produce_reward=function() error("covered reward") end
+        pilot.act.produce_reward_action=function() error("never repeat a claim") end
+        pilot.act.invoke_callback=function(p)
+            assert(p.path==overlay and visible and label and clicks==0)
+            visible=false
+            clicks=clicks+1
+            return {message="invoked OverlayButton"}
+        end
+        assert(not h.handle_card_change(pilot.state()))
+        visible=true
+        local handled,why=h.handle_card_change(pilot.state())
+        assert(handled and why and clicks==0)
+        label=true
+        require("produce.run_produce").run({args={maxProduceTicks=1}})
+        assert(clicks==1 and not visible and not h.handle_card_change(pilot.state()))
+    "#).await;
+    assert_eq!(rows[0]["params"]["cards"][0]["number"],25);
 }
 
 #[tokio::test]
@@ -777,7 +846,7 @@ async fn produce_finishes_with_observed_evaluation_not_predicted_exam_score() {
         pilot.state=function() return {screen=phase} end
         pilot.read.find=function() return {} end
         pilot.read.produce_state=function(opts)
-            local p = {stepNumber=18, inProgress=phase~='ProduceResultLast', status='Finished',produceScore=123}
+            local p = {stepNumber=18, inProgress=phase~='ProduceResultLast' and phase~='home', status='Finished',produceScore=123}
             if opts and opts.includeDeckContext then
                 p.deckContext = {cards={{id='first',number=1,upgradeCount=0,deleted=false}}}
             end
@@ -802,6 +871,13 @@ async fn produce_finishes_with_observed_evaluation_not_predicted_exam_score() {
             return {active=false}
         end
         pilot.act.invoke_callback=function() phase='ProduceResultLast'; return {} end
+        local complete = "ScreenHeaderFooterCanvas/ContentArea/InfoUIRoot/BottomRoot/Button/ProduceCompleteButton"
+        pilot.read.layout=function() return {nodes={{path=complete,active=true,interactable=true,clickable=true}}} end
+        pilot.act.click_path=function(p)
+            assert(phase=="ProduceResultLast" and p.path==complete)
+            phase="home"
+            return {status="requested"}
+        end
         assert(run.run({args={maxProduceTicks=5}}).completed)
         return true
     "#).await;

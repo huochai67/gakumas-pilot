@@ -384,7 +384,7 @@ impl PilotEngine {
                 let post_state = self.state.current();
                 if source != "telemetry" {
                     let (error_code, summary) = prepare_action_trace(method, &resp.result);
-                    let _ = self.tracer.record_step(
+                    let _ = self.tracer.record_call(
                         source,
                         method,
                         params,
@@ -393,6 +393,7 @@ impl PilotEngine {
                         &post_state,
                         error_code,
                         summary,
+                        Some(&resp.result),
                     );
                 }
                 Ok(resp.result)
@@ -630,6 +631,9 @@ impl PilotEngine {
     /// - In GUI mode: captures optional screenshot & incident snapshot, emits notification, and suspends until resumed.
     /// - In CLI mode: captures incident snapshot and fails fast with `HANDOFF_REQUIRED`.
     pub async fn request_handoff(&self, kind: &str, reason: &str) -> PilotResult<()> {
+        let _ = self.tracer.record_produce_event(
+            json!({"kind":"handoff","cause":kind,"reason":reason}), &self.master.meta(),
+        );
         let shot_path = self
             .call_raw("screenshot", json!({}), 4000, false, true, "handoff")
             .await
@@ -666,6 +670,9 @@ impl PilotEngine {
                         return Err(PilotError::Cancelled);
                     }
                     if self.paused_handoff.read().await.is_none() {
+                        let _ = self.tracer.record_produce_event(
+                            json!({"kind":"resume","cause":kind}), &self.master.meta(),
+                        );
                         return Ok(());
                     }
                     wake.await;
@@ -755,6 +762,7 @@ impl PilotEngine {
 
     pub fn reset_exam_session(&self) {
         self.solver.reset_exam_session();
+        self.tracer.reset_exam_capture();
     }
 
     pub fn exam_session_info(&self) -> ExamSessionSummary {
@@ -793,78 +801,86 @@ impl PilotEngine {
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
-        if self.ensure_master_loaded().await.is_ok() && self.master.is_loaded() {
-            match self.solver.step_live_exam(exam_state.clone(), opts.clone()).await {
-                Ok(res) => {
-                    let post_state = self.state.current();
-                    let drift = res
-                        .raw
-                        .get("driftReason")
-                        .and_then(Value::as_str)
-                        .map(str::to_string);
-                    let score_diff = res.raw.get("scoreDiff").and_then(Value::as_i64);
-                    let mut summary = match &drift {
-                        Some(d) => format!("{} drift={d}", res.source),
-                        None => res.source.clone(),
-                    };
-                    if let Some(sd) = score_diff.filter(|&d| d != 0) {
-                        summary.push_str(&format!(" scoreDiff={sd:+}"));
-                    }
-                    let planned_lesson_mult_permil =
-                        res.raw.get("plannedLessonMult").and_then(Value::as_f64);
-                    let planned_mult = planned_lesson_mult_permil.map(|p| 1.0 + p / 1000.0);
-                    let _ = self.tracer.record_step(
-                        "solver",
-                        "solver_step",
-                        json!({
-                            "turn": turn,
-                            "score": exam_state.get("score").and_then(Value::as_i64).unwrap_or(0),
-                            "plannedScore": res.raw.get("plannedScore"),
-                            "scoreDiff": score_diff,
-                            "handDrift": res.raw.get("handDrift"),
-                            "supportCardSource": exam_state.get("supportCardSource"),
-                            "supportCardCount": exam_state.get("supportCards").and_then(Value::as_array).map(Vec::len),
-                            "stamina": exam_state.get("stamina").and_then(Value::as_i64).unwrap_or(0),
-                            "plannedStamina": res.raw.get("plannedStamina"),
-                            "conc": exam_state.pointer("/statusValues/lessonBuff").and_then(Value::as_i64).unwrap_or(0),
-                            "plannedConc": res.raw.get("plannedConc"),
-                            "good": exam_state.pointer("/statusValues/parameterBuffTurn").and_then(Value::as_i64).unwrap_or(0),
-                            "plannedGood": res.raw.get("plannedGood"),
-                            "plannedExcellent": res.raw.get("plannedExcellent"),
-                            "mult": exam_state.pointer("/statusValues/lessonParameterMultiple"),
-                            "plannedMult": planned_mult,
-                            "plannedLessonMultPermil": res.raw.get("plannedLessonMult"),
-                            "plays": exam_state.get("turnCardPlayCount").and_then(Value::as_i64).unwrap_or(0),
-                            "add": exam_state.get("playableValueAddCount").and_then(Value::as_i64).unwrap_or(0),
-                            "playEnd": exam_state.get("isTurnCardPlayEnd").and_then(Value::as_bool).unwrap_or(false),
-                            "action": res.action,
-                            "card": res.raw.get("actionCardId"),
-                            "expectedScore": res.expected_score,
-                            "expectedStamina": res.raw.get("stamina").or_else(|| res.raw.get("expectedStamina")),
-                        }),
-                        true,
-                        res.elapsed_ms.round() as u64,
-                        &post_state,
-                        None,
-                        summary,
-                    );
-                    return Ok(res);
-                }
-                Err(e) => {
-                    warn!("seedlock solver fallback triggered on turn {turn}: {e}");
-                    let fallback = self.fallback_exam_decision(&exam_state, select_active, &e.to_string()).await;
-                    self.solver
-                        .record_fallback_decision(turn, fallback.action.clone(), &fallback.source, &e.to_string());
-                    return Ok(fallback);
-                }
+        if opts.reset_session { self.tracer.reset_exam_capture(); }
+        let solved = if self.ensure_master_loaded().await.is_ok() && self.master.is_loaded() {
+            self.solver.step_live_exam(exam_state.clone(), opts.clone()).await
+                .map_err(|err| err.to_string())
+        } else {
+            Err("master.gkmp not loaded".to_string())
+        };
+        let res = match solved {
+            Ok(res) => res,
+            Err(reason) => {
+                warn!("exam solver fallback on turn {turn}: {reason}");
+                let fallback = self.fallback_exam_decision(&exam_state, select_active, &reason).await;
+                self.solver.record_fallback_decision(turn, fallback.action.clone(), &fallback.source, &reason);
+                fallback
             }
+        };
+        let post_state = self.state.current();
+        let drift = res
+            .raw
+            .get("driftReason")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let score_diff = match (res.raw.pointer("/priorExpected/score").and_then(Value::as_i64),
+            exam_state["score"].as_i64()) {
+            (Some(old), Some(actual)) if drift.is_some() => Some(actual - old),
+            _ => res.raw.get("scoreDiff").and_then(Value::as_i64),
+        };
+        let mut summary = match &drift {
+            Some(d) => format!("{} drift={d}", res.source),
+            None => res.source.clone(),
+        };
+        if let Some(sd) = score_diff.filter(|&d| d != 0) {
+            summary.push_str(&format!(" scoreDiff={sd:+}"));
         }
-
-        let reason = "master.gkmp not loaded";
-        let fallback = self.fallback_exam_decision(&exam_state, select_active, reason).await;
-        self.solver
-            .record_fallback_decision(turn, fallback.action.clone(), &fallback.source, reason);
-        Ok(fallback)
+        let planned_lesson_mult_permil =
+            res.raw.get("plannedLessonMult").and_then(Value::as_f64);
+        let planned_mult = planned_lesson_mult_permil.map(|p| 1.0 + p / 1000.0);
+        let mut params = json!({
+            "turn": turn,
+            "score": exam_state.get("score").and_then(Value::as_i64).unwrap_or(0),
+            "plannedScore": res.raw.pointer("/priorExpected/score").filter(|_| drift.is_some())
+                .or_else(|| res.raw.get("plannedScore")),
+            "scoreDiff": score_diff,
+            "handDrift": res.raw.get("handDrift"),
+            "supportCardSource": exam_state.get("supportCardSource"),
+            "supportCardCount": exam_state.get("supportCards").and_then(Value::as_array).map(Vec::len),
+            "stamina": exam_state.get("stamina").and_then(Value::as_i64).unwrap_or(0),
+            "plannedStamina": res.raw.pointer("/priorExpected/stamina").filter(|_| drift.is_some())
+                .or_else(|| res.raw.get("plannedStamina")),
+            "conc": exam_state.pointer("/statusValues/lessonBuff").and_then(Value::as_i64).unwrap_or(0),
+            "plannedConc": res.raw.get("plannedConc"),
+            "good": exam_state.pointer("/statusValues/parameterBuffTurn").and_then(Value::as_i64).unwrap_or(0),
+            "plannedGood": res.raw.get("plannedGood"),
+            "plannedExcellent": res.raw.get("plannedExcellent"),
+            "mult": exam_state.pointer("/statusValues/lessonParameterMultiple"),
+            "plannedMult": planned_mult,
+            "plannedLessonMultPermil": res.raw.get("plannedLessonMult"),
+            "plays": exam_state.get("turnCardPlayCount").and_then(Value::as_i64).unwrap_or(0),
+            "add": exam_state.get("playableValueAddCount").and_then(Value::as_i64).unwrap_or(0),
+            "playEnd": exam_state.get("isTurnCardPlayEnd").and_then(Value::as_bool).unwrap_or(false),
+            "action": res.action,
+            "card": res.raw.get("actionCardId"),
+            "expectedScore": res.expected_score,
+            "expectedStamina": res.raw.get("stamina").or_else(|| res.raw.get("expectedStamina")),
+        });
+        match self.tracer.capture_solver(&exam_state, &opts, &res, &self.master.meta()) {
+            Ok(fields) => params.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone()),
+            Err(e) => warn!("exam capture failed: {e}"),
+        }
+        let _ = self.tracer.record_step(
+            "solver",
+            "solver_step",
+            params,
+            true,
+            res.elapsed_ms.round() as u64,
+            &post_state,
+            None,
+            summary,
+        );
+        Ok(res)
     }
 
     /// Reads live `exam_state` from the connected bridge and computes the recommended action

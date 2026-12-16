@@ -58,6 +58,32 @@ cargo build --release --workspace
 .\target\release\gkpilot.exe export-bundle
 ```
 
+## 培育轨迹与求解偏差
+
+完整培育会将游戏当前选中的照片保存为回忆。**游戏会删除其余未保存的照片**。脚本仅确认匹配的回忆保存弹窗，等待生成、关闭详情、处理奖励和成就、关闭已识别的排名提示并返回主页。保存请求只提交一次，未确认回忆或未回到主页会返回未完成。仅续跑结算时使用 `gkpilot run produce/run_produce.lua --args '{"mode":"settle","produceRunId":"原局号"}'`，此模式不会开新局。已经点过「生成」且正停在回忆展示动画时，增加参数 `"resumeAnimation":true`。
+
+使用新版 CLI 或桌面端运行 `produce/run_produce.lua`。脚本配置中的「记录培育轨迹和牌组决策」默认开启。双击 [tools/produce-report.html](tools/produce-report.html)，在浏览器中选择 `runs/<runId>` 单次运行目录，或导入「运行记录」导出的排障包。点击每日行动查看选项、属性、牌组、选卡评分与后续观测。页面在本地解析文件，旧版日志仅按原有字段显示。
+
+| 文件 | 内容 |
+| --- | --- |
+| `manifest.json` | 格式版本、构建时 Pilot 提交、锁定的引擎提交、已知的 Master 版本、有效配置、运行状态与退出原因 |
+| `produce.jsonl` | 按发生顺序追加的日程、事件、奖励、商店、改造、牌组增量、考试和结算 |
+| `exams/01_lesson.jsonl` 等 | 每次求解的实机输入、参数、输出、二次选牌候选和实际发出的动作及回复 |
+| `mismatches/*.json` | 偏差现场，每份独立保存对应的原计划起点、最近至多四次决策及动作回执、当前观测与差异 |
+| `steps.jsonl` 与 `incident_*.json` | 原有调用与排障记录。`solver_step.params.mismatch` 指向对应的偏差文件 |
+
+**关联规则**
+
+- `runId` 对应一次脚本执行。`produceRunId` 默认等于首次运行的 `runId`。同一次人工接管后继续执行会保留关联。另起脚本续跑时，在本次运行参数中传 `{"produceRunId":"上一段的 produceRunId"}`。游戏进度没有可靠的全局局号，程序不会根据角色和剧本猜测归属。使用 `python tools/produce_report.py runs/<首段> runs/<续跑段>` 将同局多段已结束的记录按时间汇总，在首段目录生成带数据的 `produce-report.html`。原始日志不会改写。
+- `stepNumber` 对应培育进度。`day_start` 在提交日程前写入，`produce_day` 在观察到下一日程、自动推进、结算或退出时写入。用 `choice`、`options`、`before`、`after`、`delta` 分析决策和收益。日程选择时 `before.stepNumber` 可能是上一步，外层编号取待选日程。`origin=first_observation` 表示自动步骤或中途接管。没有同一步结束快照时只保留可用的 `lastObserved` 或 `nextObservation`，缺失值不能当作零。牌组在状态的 `deckContext.cards`，按 `number` 区分同名牌。
+- 用 `decisionId` 关联候选、决策、请求和观测。奖励和商店的 `produce_deck_decision.data` 包含 `offer`、`scores`、`mean`（如有）和 `decision`。按 `indexBase` 解读索引。`card_observed` 表示后续观察到相符的新卡，多个同时变化会标注 `ambiguous`。自动效果也可能增加同名牌，不能仅凭请求或观测点认定因果。
+- 考试按 `runId + examNumber + actionNumber` 关联，每个决策可有多条动作回复。检查偏差时先读 `differences`、`expected` 和 `current.liveState`，再查 `history` 与 `planOrigin`。旧计划中的回合、分数、体力、余下出牌次数和手牌直接来自求解器队列，随机数与部分状态来自原动作和选牌序列的确定性回放。重规划后的 `current.decision.raw.scoreDiff` 可能为零。只比较实际可观测字段，预算或目标变化引起的重新规划单独处理。动作拒绝、投递不确定、求解降级和已确认的终局分差也会单独留档。
+- `recordDeckDecisions=false` 关闭培育观察器及额外检查点。独立的求解输入、动作与偏差诊断仍记录。排障包 v2 的 `capture` 按相对路径包含这些文件，JSONL 转为数组。完整快照会增加磁盘占用，外发前请检查其中的配置、游戏数据和排障信息。
+
+### 离线复现偏差
+
+在仓库根目录运行 `cargo run --locked -p pilot-core --example replay_mismatch -- <切片文件> data/master.gkmp [对应的考试.jsonl]`。工具读取匹配的本地规则包，不连接游戏。对含原计划的偏差切片，工具重放原动作和选牌序列，并将重建的预测与切片中的旧预测比较。若指定对应考试文件，会对整个计划期间的缓存命中步骤比较手牌、牌库、弃牌区等卡牌 ID 和强化等级，输出从零开始的首个差异索引。否则只比较切片中的历史窗口。降级切片会从当时的实机局面独立尝试一次 Open-GNRPA 求解。只有动作回复或结算信息的切片不适用于此工具。
+
 ## 竞技场
 
 「竞技场」页面提供胜率估算和自动挑战。连接游戏，打开游戏中的竞技场对手列表并关闭弹窗，页面会自动同步双方阵容、排名、积分和剩余挑战次数。点击「估算胜率」只在本机比较各舞台及整场胜率，不发起挑战或修改编队。断开连接或离开对手列表后暂停同步，阵容、对手或规则变化后原胜率失效。
