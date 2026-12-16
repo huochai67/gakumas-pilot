@@ -14,7 +14,7 @@ data_dir = "data"
 runs_dir = "runs"
 master_pack_path = "data/master.gkmp"
 
-# 是否在桌面端显示开发者选项（Lua 策略台、事件 & 原语、脚本源码跳转）
+# 是否在桌面端显示开发者选项（Lua 策略台、游戏检查器、脚本源码跳转）
 developer_mode = false
 
 [safety]

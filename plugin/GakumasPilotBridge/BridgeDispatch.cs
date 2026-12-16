@@ -4,6 +4,27 @@ using System.Text.Json;
 
 namespace GakumasPilotBridge
 {
+    // A dispatched input is not proof that the game processed it. Only an
+    // observed postcondition (e.g. already on the requested screen) is complete.
+    internal sealed class ActionResult
+    {
+        public string status { get; }
+        public string message { get; }
+
+        private ActionResult(string status, string message)
+        {
+            this.status = status;
+            this.message = message;
+        }
+
+        internal static ActionResult Requested(string message) => new("requested", message);
+        internal static ActionResult Completed(string message) => new("completed", message);
+        internal static ActionResult Pending(string message) => new("pending", message);
+        internal static ActionResult Unavailable(string message) => new("unavailable", message);
+        internal static ActionResult Blocked(string message) => new("blocked", message);
+        internal static ActionResult Failed(string message) => new("failed", message);
+    }
+
     internal static class BridgeDispatch
     {
         internal static List<int> IntList(JsonElement p, string key)
@@ -38,14 +59,16 @@ namespace GakumasPilotBridge
 
         internal static int Int(JsonElement p, string key, int def = 0)
         {
-            if (p.ValueKind == JsonValueKind.Object && p.TryGetProperty(key, out var el) && el.TryGetInt32(out int v))
+            if (p.ValueKind == JsonValueKind.Object && p.TryGetProperty(key, out var el) &&
+                el.ValueKind == JsonValueKind.Number && el.TryGetInt32(out int v))
                 return v;
             return def;
         }
 
         internal static float Float(JsonElement p, string key, float def = -1f)
         {
-            if (p.ValueKind == JsonValueKind.Object && p.TryGetProperty(key, out var el) && el.TryGetSingle(out float v))
+            if (p.ValueKind == JsonValueKind.Object && p.TryGetProperty(key, out var el) &&
+                el.ValueKind == JsonValueKind.Number && el.TryGetSingle(out float v))
                 return v;
             return def;
         }
@@ -60,8 +83,8 @@ namespace GakumasPilotBridge
                 case "daily_state": return GameReaders.ReadDailyState();
                 case "gift_list": return GameReaders.ReadGiftList();
                 case "mission_list": return GameReaders.ReadMissionList(Str(p, "category"));
-                case "shop_list": return GameReaders.ReadShopList();
-                case "exchange_items": return GameReaders.ReadExchangeItems();
+                case "shop_list": return ShopBridge.ReadShopList();
+                case "exchange_items": return ShopBridge.ReadExchangeItems();
                 case "pvp_state": return GameReaders.ReadPvpState();
                 case "club_state": return GameReaders.ReadClubState();
                 case "capsule_state": return GameReaders.ReadCapsuleState();
@@ -71,37 +94,79 @@ namespace GakumasPilotBridge
                 case "screenshot": return GameReaders.TakeScreenshot();
                 case "master_dump": return GameReaders.DumpMasterTables(Str(p, "tables"), Str(p, "outDir"), Int(p, "limit"));
 
-                // L1 / L3 Atomic Actions
-                case "screen_goto": return Msg(GameActions.ScreenGoto(Str(p, "screen")));
-                case "click_path": return Msg(GameActions.ClickByPath(Str(p, "path")));
-                case "tap_path": return Msg(GameActions.TapByPath(Str(p, "path")));
-                case "invoke_callback": return Msg(GameActions.InvokeButtonCallback(Str(p, "path")));
-                case "tap_at": return Msg(GameActions.TapAt(Float(p, "x"), Float(p, "y")));
-                case "sheet_confirm": return Msg(GameActions.SheetConfirm());
-                case "sheet_close": return Msg(GameActions.SheetClose());
-                case "loading_hide": return Msg(PresenterUtil.DismissLoading());
-                case "daily_collect_money": return Msg(GameActions.DailyCollectMoney());
-                case "work_select": return Msg(GameActions.WorkSelect(Str(p, "work")));
-                case "work_start": return Msg(GameActions.WorkStart(Int(p, "durationIndex", -1), Str(p, "characterId")));
-                case "gift_receive": return Msg(GameActions.GiftReceive(Str(p, "giftId")));
-                case "mission_receive": return Msg(GameActions.MissionReceive());
-                case "shop_enter": return Msg(GameActions.ShopEnter(Str(p, "target", "top")));
-                case "shop_buy_item": return Msg(GameActions.ShopBuyItem(Str(p, "itemId"), Str(p, "name"), Bool(p, "freeOnly", true)));
-                case "exchange_enter": return Msg(GameActions.ExchangeEnter(Str(p, "type", "daily"), Str(p, "exchangeId")));
-                case "exchange_buy": return Msg(GameActions.ExchangeBuy(Str(p, "itemId"), Str(p, "name")));
-                case "pvp_enter": return Msg(GameActions.PvpEnter());
-                case "pvp_auto_set": return Msg(GameActions.PvpAutoSet());
-                case "pvp_challenge": return Msg(GameActions.PvpChallenge(Str(p, "rival", "low")));
-                case "club_enter": return Msg(GameActions.ClubEnter());
-                case "club_receive": return Msg(GameActions.ClubReceive());
-                case "club_request": return Msg(GameActions.ClubRequest());
-                case "club_select_item": return Msg(GameActions.ClubSelectItem(Str(p, "itemId"), Str(p, "name"), Int(p, "index", -1)));
-                case "club_donate": return Msg(GameActions.ClubDonate());
-                case "capsule_enter": return Msg(GameActions.CapsuleEnter());
-                case "capsule_draw": return Msg(GameActions.CapsuleDraw(Str(p, "kind", "friend")));
-                case "support_enter": return Msg(GameActions.SupportEnter());
-                case "support_upgrade": return Msg(GameActions.SupportUpgrade());
+                default:
+                    return ExecuteAction(method, p) ?? ExecuteProduce(method, p);
+            }
+        }
 
+        private static ActionResult ExecuteAction(string method, JsonElement p)
+        {
+            try
+            {
+                return ExecuteInput(method, p);
+            }
+            catch (Il2CppInterop.Runtime.Il2CppException e)
+            {
+                // A failed native callback may already have had an effect.
+                // Never report it as an unavailable target (safe to retry).
+                return ActionResult.Failed(method + " failed: " + e.Message);
+            }
+            catch (System.Reflection.TargetInvocationException e)
+            {
+                return ActionResult.Failed(method + " failed: " + (e.InnerException?.Message ?? e.Message));
+            }
+        }
+
+        private static ActionResult ExecuteInput(string method, JsonElement p)
+        {
+            if (p.ValueKind == JsonValueKind.Object && p.TryGetProperty("expectedLayer", out var layer)
+                && (layer.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(layer.GetString())))
+                return ActionResult.Blocked("invalid expectedLayer");
+            switch (method)
+            {
+                // L1 / L3 Atomic Actions
+                case "screen_goto": return GameActions.ScreenGoto(Str(p, "screen"));
+                case "click_path": return GameActions.ClickByPath(Str(p, "path"), Str(p, "expectedLayer"));
+                case "tap_path": return GameActions.TapByPath(Str(p, "path"), Str(p, "expectedLayer"));
+                case "invoke_callback": return GameActions.InvokeButtonCallback(Str(p, "path"), Str(p, "expectedLayer"));
+                case "tap_at": return GameActions.TapAt(Float(p, "x"), Float(p, "y"));
+                case "sheet_confirm": return GameActions.SheetAction(true, p);
+                case "sheet_close": return GameActions.SheetAction(false, p);
+                case "loading_hide": return PresenterUtil.DismissLoading();
+                case "daily_collect_money": return GameActions.DailyCollectMoney();
+                case "work_select": return GameActions.WorkSelect(Str(p, "work"));
+                case "work_start": return GameActions.WorkStart(Int(p, "durationIndex", -1), Str(p, "characterId"));
+                case "gift_receive": return GameActions.GiftReceive(Str(p, "giftId"));
+                case "mission_receive": return GameActions.MissionReceive(Str(p, "category"));
+                case "shop_enter": return GameActions.ShopEnter(Str(p, "target", "top"));
+                case "shop_buy_item": return ShopBridge.ShopBuyItem(Str(p, "itemId"), Str(p, "name"), Bool(p, "freeOnly", true));
+                case "exchange_enter":
+                    if (p.ValueKind == JsonValueKind.Object && p.TryGetProperty("exchangeId", out var id)
+                        && (id.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(id.GetString())))
+                        return ActionResult.Blocked("invalid exchangeId");
+                    return ShopBridge.ExchangeEnter(Str(p, "type"), Str(p, "exchangeId"));
+                case "exchange_buy": return ShopBridge.ExchangeBuy(p);
+                case "pvp_enter": return GameActions.ScreenGoto("pvp");
+                case "pvp_auto_set": return GameActions.PvpAutoSet();
+                case "pvp_challenge": return GameActions.PvpChallenge(Str(p, "rival", "low"));
+                case "club_enter": return GameActions.ScreenGoto("guild");
+                case "club_receive": return GameActions.ClubReceive();
+                case "club_request": return GameActions.ClubRequest();
+                case "club_select_item": return GameActions.ClubSelectItem(Str(p, "itemId"), Str(p, "name"), Int(p, "index", -1));
+                case "club_donate": return GameActions.ClubDonate();
+                case "capsule_enter": return GameActions.ScreenGoto("coin_gasha");
+                case "capsule_draw": return GameActions.CapsuleDraw(Str(p, "kind", "friend"));
+                case "support_enter": return GameActions.ScreenGoto("support");
+                case "support_upgrade": return GameActions.SupportUpgrade(Str(p, "cardId"), Int(p, "level"), Bool(p, "execute"));
+
+                default: return null;
+            }
+        }
+
+        private static object ExecuteProduce(string method, JsonElement p)
+        {
+            switch (method)
+            {
                 // Phase 2 (v1.1): Produce & Exam Readers
                 case "produce_state": return ProduceBridge.ReadProduceState(Bool(p, "includeDeckContext"), Bool(p, "includeEvaluation"), Bool(p, "includeDeckForecast"));
                 case "produce_catalog": return ProduceBridge.ReadProduceCatalog();

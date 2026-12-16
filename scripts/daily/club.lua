@@ -1,8 +1,10 @@
 local pilot = require("pilot")
-local common = require("lib.common")
+local dialog = require("lib.dialog")
+local nav = require("lib.nav")
+local ui = require("lib.ui")
 
 local PICKER_EXECUTE = "Canvas/FrontUIContentArea/ButtonRoot/ExecuteButton"
-local SHEET_EXECUTE = "SheetRoot/Buttons/ExecuteButton"
+local PICKER = "GuildRequestItemSelectOverlayPresenter"
 
 local ITEM_KEYWORDS = {
   vocal = "ボーカル",
@@ -49,34 +51,6 @@ local M = {
   },
 }
 
-local function click_or_invoke(path)
-  local r = pilot.act.click_path({ path = path })
-  local msg = tostring(r and r.message or "")
-  if msg:find("clicked") then
-    return true, msg
-  end
-  local r2 = pilot.act.invoke_callback({ path = path })
-  local msg2 = tostring(r2 and r2.message or "")
-  return msg2:find("invoked") ~= nil, msg2
-end
-
-local function wait_club_request_active(timeout_ms)
-  local elapsed = 0
-  while elapsed < (timeout_ms or 10000) do
-    local st = pilot.state()
-    if st.loading then
-      pcall(pilot.wait.loading_done, 8000)
-    end
-    local c = pilot.read.club_state()
-    if c and c.requestActive then
-      return true, c
-    end
-    pilot.sleep(400)
-    elapsed = elapsed + 400
-  end
-  return false, pilot.read.club_state()
-end
-
 local function resolve_request_target(cfg)
   local mode = tostring(cfg.requestItem or "auto")
   if mode == "auto" or mode == "" then
@@ -84,153 +58,89 @@ local function resolve_request_target(cfg)
   end
   if mode == "custom" then
     local custom = tostring(cfg.customRequestItem or ""):gsub("^%s+", ""):gsub("%s+$", "")
-    return custom ~= "" and custom or nil
+    assert(custom ~= "", "Missing custom club request item")
+    return custom
   end
   return ITEM_KEYWORDS[mode] or mode
 end
 
+local function request_item(target)
+  local result = pilot.act.club_request()
+  if not ui.requested(result) then return false end
+  if not ui.wait_until(function()
+    local st = pilot.state()
+    return not st.loading and st.layersActive and st.topLayer == PICKER
+  end, 5000, "club request picker") then return false end
+
+  local selected
+  if target then
+    local selection = pilot.act.club_select_item({ name = target, itemId = target })
+    if not ui.requested(selection) then
+      pilot.warn("Cannot select club request item: " .. tostring(selection.message))
+      return false
+    end
+    selected = ui.wait_until(function()
+      for _, item in ipairs(pilot.read.club_state().requestItems) do
+        if item.selected and (item.itemId:lower():find(target:lower(), 1, true)
+            or item.name:lower():find(target:lower(), 1, true)) then return item.itemId end
+      end
+    end, 3000, "selected club item")
+    if not selected then return false end
+  end
+
+  if not ui.click(PICKER_EXECUTE, PICKER) then return false, selected end
+  if not ui.wait_until(function()
+    local st = pilot.state()
+    return not st.loading and st.topLayer ~= PICKER
+  end, 5000, "club picker exit") then return false, selected end
+  local active = dialog.wait_result(function()
+    return pilot.read.club_state().requestActive
+  end, 10000, "GuildRequestItemConfirmSheetPresenter")
+  return active == true, selected
+end
+
 M.run = function(ctx)
   local cfg = pilot.config.from_schema(M.id, M.configSchema, ctx and ctx.args)
-  common.goto_screen("guild")
-  pilot.sleep(800)
-  pilot.wait.loading_done(10000)
-  common.close_modals(3)
-
+  nav.goto_screen("guild")
   local club = pilot.read.club_state()
-  if not club.inClub then
-    pilot.log("Not in a club; skipping.")
-    return { skipped = true }
-  end
+  if not club.inClub then return { skipped = true } end
 
-  local received = false
-  local requested = false
-  local selected_item = nil
-  local donated = 0
-
-  -- 1. Claim completed note request if receivable.
+  local received, requested, selected_item, donated = false, false, nil, 0
   if club.requestReceivable then
-    pilot.log("Claiming completed club note request...")
-    pilot.act.club_receive()
-    pilot.sleep(800)
-    pilot.wait.loading_done(10000)
-    common.close_modals(4)
-    received = true
-    pilot.sleep(400)
-    club = pilot.read.club_state()
+    local result = pilot.act.club_receive()
+    received = ui.requested(result) and dialog.wait_result(function()
+      local current = pilot.read.club_state()
+      return current.inClub and current.requestReceivable == false
+    end) == true
+    if received then club = pilot.read.club_state() end
   end
 
-  -- 2. Start a new note request (open picker -> select configured item -> click picker 決定 -> confirm).
-  if not club.requestActive then
-    pilot.log("Starting a new club note request...")
-    local req_res = pilot.act.club_request()
-    pilot.log("club_request -> " .. tostring(req_res and req_res.message))
-
-    -- Wait for GuildRequestItemSelectOverlayPresenter to open.
-    local picker_open = false
-    for _ = 1, 10 do
-      pilot.sleep(300)
-      local st = pilot.state()
-      if st.layersActive and tostring(st.topLayer or ""):find("GuildRequestItemSelect") then
-        picker_open = true
-        break
-      end
-      local f = pilot.read.find({ pattern = "GuildRequestItemList" })
-      if f and f.matches then
-        for _, m in ipairs(f.matches) do
-          if m.active then picker_open = true; break end
-        end
-      end
-      if picker_open then break end
-    end
-
-    if not picker_open then
-      pilot.warn("Club item picker overlay did not open; skipping request.")
-    else
-      local target = resolve_request_target(cfg)
-      if target then
-        local sel = pilot.act.club_select_item({ name = target, itemId = target })
-        local sel_msg = tostring(sel and sel.message or "")
-        pilot.log("club_select_item(" .. target .. ") -> " .. sel_msg)
-        selected_item = sel_msg
-        pilot.sleep(350)
-      end
-
-      -- Click picker 決定 (`Canvas/FrontUIContentArea/ButtonRoot/ExecuteButton`) ONCE.
-      local ok_pick, pick_msg = click_or_invoke(PICKER_EXECUTE)
-      pilot.log("picker ExecuteButton -> " .. tostring(pick_msg))
-
-      if ok_pick then
-        -- Wait for confirm sheet (`SheetRoot/Buttons/ExecuteButton`, never bare ExecuteButton!) and confirm.
-        local confirmed = false
-        for _ = 1, 10 do
-          pilot.sleep(350)
-          local st = pilot.state()
-          local c_now = pilot.read.club_state()
-          if c_now and c_now.requestActive then
-            confirmed = true
-            break
-          end
-          if st.layersActive and not tostring(st.topLayer or ""):find("GuildRequestItemSelect") then
-            local ok_cf, cf_msg = click_or_invoke(SHEET_EXECUTE)
-            pilot.log("confirm sheet ExecuteButton -> " .. tostring(cf_msg))
-            if ok_cf then
-              confirmed = true
-              break
-            end
-          end
-        end
-
-        if not confirmed then
-          -- Fallback: check if confirm sheet is active even if topLayer string matched picker.
-          local f = pilot.read.find({ pattern = "SheetRoot/Buttons/ExecuteButton" })
-          if f and f.matches then
-            for _, m in ipairs(f.matches) do
-              if m.active then
-                click_or_invoke(SHEET_EXECUTE)
-                break
-              end
-            end
-          end
-        end
-
-        pilot.sleep(600)
-        local ok_req = wait_club_request_active(10000)
-        requested = ok_req
-        pilot.log("Club requestActive=" .. tostring(ok_req))
-        pilot.sleep(400)
-        common.close_modals(3)
-      end
-    end
+  if not club.requestReceivable and club.requestActive == false then
+    requested, selected_item = request_item(resolve_request_target(cfg))
   end
 
-  -- 3. Donate to club members (confirm donate sheet before closing any result popup).
-  if cfg.donateEnabled ~= false then
-    club = pilot.read.club_state()
-    local rem = club.remainingDonations or 0
-    for _ = 1, rem do
-      local res = pilot.act.club_donate()
-      local msg = res and res.message or ""
-      if msg:find("NO_DONATABLE") or msg:find("LIMIT") then
-        break
-      end
-      pilot.sleep(500)
+  if cfg.donateEnabled ~= false and not pilot.state().layersActive then
+    local remaining = pilot.read.club_state().remainingDonations
+    for _ = 1, remaining do
       local st = pilot.state()
-      if st.layersActive then
-        click_or_invoke(SHEET_EXECUTE)
-        pilot.sleep(600)
-      end
-      pilot.wait.loading_done(8000)
-      common.close_modals(2)
+      if st.screen ~= "guild" or st.loading or st.layersActive then break end
+      local result = pilot.act.club_donate()
+      if not ui.requested(result) then break end
+      local updated = dialog.wait_result(function()
+        local current = pilot.read.club_state()
+        if current.inClub and current.remainingDonations == remaining - 1 then return current end
+      end, 10000, "GuildDonationItemSheetPresenter")
+      if not updated then break end
       donated = donated + 1
+      remaining = updated.remainingDonations
     end
   end
 
-  local final_club = pilot.read.club_state()
   return {
     received = received,
     requested = requested,
     selectedItem = selected_item,
-    requestActive = final_club and final_club.requestActive or false,
+    requestActive = pilot.read.club_state().requestActive,
     donated = donated,
   }
 end

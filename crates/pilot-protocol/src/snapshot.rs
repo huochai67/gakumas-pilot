@@ -36,6 +36,8 @@ pub struct GameSnapshot {
     #[serde(default)]
     pub layers_active: Option<bool>,
     #[serde(default)]
+    pub sheet_ready: Option<bool>,
+    #[serde(default)]
     pub loading: Option<bool>,
     #[serde(default)]
     pub error_sheet_active: Option<bool>,
@@ -171,6 +173,7 @@ pub struct CapsuleEntry {
     pub unlocked: bool,
     pub coin_balance: i64,
     pub draw_cost: i64,
+    pub max_draw_count: i32,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -195,9 +198,8 @@ pub struct LayoutNode {
     pub name: String,
     pub active: bool,
     pub text: String,
-    pub x: f32,
-    pub y: f32,
     pub clickable: bool,
+    pub interactable: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -220,6 +222,7 @@ pub struct ScreenshotResult {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActionOutcome {
+    pub status: Option<String>,
     pub message: String,
     #[serde(default)]
     pub data: Value,

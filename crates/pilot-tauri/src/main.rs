@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -11,7 +12,7 @@ use pilot_core::{
     BepInExTcpBackend, ControlServer, HandoffMode, LiveExamStepOptions, PilotConfig, PilotEngine,
 };
 use pilot_lua::{
-    LuaRunOutput, LuaRunner, ScriptEntry, ScriptManifest, ScriptWatcher, UiActionOutput,
+    LuaRunOutput, LuaRunner, ScriptEntry, ScriptManifest, ScriptWatcher,
 };
 use pilot_protocol::{
     ControlRequest, ControlResponse, ExamSessionSummary, GameSnapshot, RunStatusDto,
@@ -106,64 +107,21 @@ async fn reset_script_config(
 }
 
 #[tauri::command]
-async fn render_script_ui(state: State<'_, AppState>, rel_path: String) -> Result<Value, String> {
-    let st = state.engine.status().await;
-    let snap = serde_json::to_value(st.state).unwrap_or(Value::Null);
-    let busy = st.running_task.is_some();
-    state
-        .runner
-        .render_script_ui(&rel_path, snap, st.connected, busy)
-        .await
-        .map_err(|e| e.to_string())
+async fn read_live(state: State<'_, AppState>, method: String) -> Result<Value, String> {
+    if !pilot_core::guard::is_read_only_method(&method) {
+        return Err(format!("not a read-only method: {method}"));
+    }
+    state.engine.call(&method, json!({}), 3000, false, "telemetry")
+        .await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-async fn invoke_script_ui_action(
+async fn eval_offline(
     state: State<'_, AppState>,
-    rel_path: String,
-    action: String,
-    payload: Option<Value>,
-    exclusive: Option<bool>,
-    confirm_danger: Option<bool>,
-) -> Result<UiActionOutput, String> {
-    let is_exclusive = exclusive.unwrap_or(false);
-    let _guard = if is_exclusive {
-        Some(
-            state
-                .task_lock
-                .try_lock()
-                .map_err(|_| "another task is already running".to_string())?,
-        )
-    } else {
-        None
-    };
-
-    if is_exclusive {
-        state
-            .engine
-            .set_running_task(Some(format!("ui:{rel_path}:{action}")))
-            .await;
-    }
-
-    let st = state.engine.status().await;
-    let snap = serde_json::to_value(st.state).unwrap_or(Value::Null);
-    let res = state
-        .runner
-        .invoke_script_ui_action(
-            &rel_path,
-            &action,
-            payload.unwrap_or_else(|| json!({})),
-            confirm_danger.unwrap_or(false),
-            snap,
-            st.connected,
-        )
-        .await
-        .map_err(|e| e.to_string());
-
-    if is_exclusive {
-        state.engine.set_running_task(None).await;
-    }
-    res
+    code: String,
+    snapshot: Value,
+) -> Result<LuaRunOutput, String> {
+    state.runner.eval_offline(&code, &snapshot).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -177,12 +135,16 @@ async fn save_script(
     state: State<'_, AppState>,
     rel_path: String,
     content: String,
+    create_new: bool,
 ) -> Result<(), String> {
     let path = safe_script_join(state.runner.scripts_dir(), &rel_path)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    fs::write(&path, content).map_err(|e| format!("write {}: {e}", path.display()))
+    // A new draft must never replace an existing task, even if a watcher update is pending.
+    fs::OpenOptions::new().write(true).create_new(create_new).truncate(!create_new)
+        .open(&path).and_then(|mut file| file.write_all(content.as_bytes()))
+        .map_err(|e| format!("write {}: {e}", path.display()))
 }
 
 #[tauri::command]
@@ -209,11 +171,11 @@ async fn eval_lua(
     code: String,
     confirm_danger: Option<bool>,
 ) -> Result<LuaRunOutput, String> {
-    state
-        .runner
-        .eval_snippet(&code, confirm_danger.unwrap_or(false))
-        .await
-        .map_err(|e| e.to_string())
+    let _guard = state.task_lock.try_lock().map_err(|_| "another task is already running")?;
+    state.engine.set_running_task(Some("eval".into())).await;
+    let result = state.runner.eval_snippet(&code, confirm_danger.unwrap_or(false)).await;
+    state.engine.set_running_task(None).await;
+    result.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -235,6 +197,11 @@ async fn call_bridge(
     params: Option<Value>,
     confirm_danger: Option<bool>,
 ) -> Result<Value, String> {
+    let _guard = if pilot_core::guard::is_read_only_method(&method) {
+        None
+    } else {
+        Some(state.task_lock.try_lock().map_err(|_| "another task is already running")?)
+    };
     state
         .engine
         .call(
@@ -467,7 +434,8 @@ async fn capture_screenshot(state: State<'_, AppState>) -> Result<ScreenshotDto,
 
 fn safe_script_join(base: &Path, rel: &str) -> Result<PathBuf, String> {
     let cleaned = rel.replace('\\', "/");
-    if cleaned.starts_with('/') || cleaned.contains("..") {
+    if !cleaned.ends_with(".lua") || cleaned.contains(':') ||
+        cleaned.split('/').any(|part| matches!(part, "" | "." | "..")) {
         return Err("invalid script path".into());
     }
     Ok(base.join(cleaned))
@@ -497,11 +465,20 @@ fn build_control_handler(
                     method,
                     params,
                     confirm_danger,
-                } => match engine.call(&method, params, 15_000, confirm_danger, "cli_attached").await
-                {
-                    Ok(v) => ControlResponse::ok(v),
-                    Err(e) => ControlResponse::err(e.code(), e.to_string()),
-                },
+                } => {
+                    let _guard = if pilot_core::guard::is_read_only_method(&method) {
+                        None
+                    } else {
+                        let Ok(lock) = task_lock.try_lock() else {
+                            return ControlResponse::err("BUSY", "another task is already running");
+                        };
+                        Some(lock)
+                    };
+                    match engine.call(&method, params, 15_000, confirm_danger, "cli_attached").await {
+                        Ok(v) => ControlResponse::ok(v),
+                        Err(e) => ControlResponse::err(e.code(), e.to_string()),
+                    }
+                }
                 ControlRequest::RunScript {
                     script,
                     args,
@@ -520,10 +497,18 @@ fn build_control_handler(
                 ControlRequest::EvalLua {
                     code,
                     confirm_danger,
-                } => match runner.eval_snippet(&code, confirm_danger).await {
-                    Ok(out) => ControlResponse::ok(serde_json::to_value(out).unwrap_or(Value::Null)),
-                    Err(e) => ControlResponse::err(e.code(), e.to_string()),
-                },
+                } => {
+                    let Ok(_guard) = task_lock.try_lock() else {
+                        return ControlResponse::err("BUSY", "another task is already running");
+                    };
+                    engine.set_running_task(Some("eval".into())).await;
+                    let result = runner.eval_snippet(&code, confirm_danger).await;
+                    engine.set_running_task(None).await;
+                    match result {
+                        Ok(out) => ControlResponse::ok(serde_json::to_value(out).unwrap_or(Value::Null)),
+                        Err(e) => ControlResponse::err(e.code(), e.to_string()),
+                    }
+                }
                 ControlRequest::StopCurrent => {
                     engine.request_cancel();
                     ControlResponse::ok(json!({ "stopped": true }))
@@ -616,6 +601,7 @@ fn main() {
         .expect("failed to initialize PilotEngine");
     let runner = Arc::new(LuaRunner::new(Arc::clone(&engine), &cfg.scripts_dir));
     let watcher = ScriptWatcher::watch(cfg.scripts_dir.clone()).ok();
+    let changes = watcher.as_ref().map(ScriptWatcher::subscribe);
     let task_lock = Arc::new(Mutex::new(()));
 
     tauri::Builder::default()
@@ -684,6 +670,15 @@ fn main() {
                     warn!("failed to start local control server: {e}");
                 }
             });
+
+            if let Some(mut changes) = changes {
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    while !matches!(changes.recv().await, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
+                        let _ = handle.emit("pilot://scripts-changed", ());
+                    }
+                });
+            }
 
             // Forward bridge events to UI.
             let app_handle_ev = app.handle().clone();
@@ -759,8 +754,8 @@ fn main() {
             get_script_config,
             save_script_config,
             reset_script_config,
-            render_script_ui,
-            invoke_script_ui_action,
+            read_live,
+            eval_offline,
             read_script,
             save_script,
             run_script,

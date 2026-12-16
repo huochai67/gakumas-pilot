@@ -1,6 +1,10 @@
 using System;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Text.Json;
+using Campus.Common;
+using Campus.OutGame;
+using static GakumasPilotBridge.ActionResult;
 using UnityEngine;
 using UnityEngine.EventSystems;
 using UnityEngine.UI;
@@ -37,54 +41,51 @@ namespace GakumasPilotBridge
             { "Exam", "exam" }, { "Schedule", "produce_schedule" }
         };
 
-        internal static string ScreenGoto(string raw)
+        internal static ActionResult ScreenGoto(string raw)
         {
-            if (string.IsNullOrWhiteSpace(raw)) return "empty screen";
-            if (GameReaders.DetectLoading()) return "BUSY: loading in progress";
+            if (string.IsNullOrWhiteSpace(raw)) return Unavailable("empty screen");
+            if (GameReaders.DetectLoading()) return Unavailable("BUSY: loading in progress");
             string name = raw.Trim();
             if (string.Equals(name, "home", StringComparison.OrdinalIgnoreCase) || string.Equals(name, "HomeTop", StringComparison.OrdinalIgnoreCase))
                 return OpenHomeTab(Campus.OutGame.HomePageType.Home, "HomeTop");
             if (ScreenAliases.TryGetValue(name, out var mapped)) name = mapped;
 
             var prop = typeof(Campus.ScreenState).GetProperty(name, BindingFlags.Public | BindingFlags.Static | BindingFlags.IgnoreCase);
-            if (prop == null) return "unknown screen: " + raw;
+            if (prop == null) return Unavailable("unknown screen: " + raw);
             string targetName = prop.Name;
             if (string.Equals(GameReaders.DetectScreenState(), targetName, StringComparison.OrdinalIgnoreCase))
-                return "already on " + targetName;
+                return Completed("already on " + targetName);
 
-            if (targetName == "ShopJewel") { Campus.OutGame.OutGameTransitionUtility.To(new Campus.OutGame.ShopJewelLinkData(), true); return "opened ShopJewel"; }
-            if (targetName == "ShopList") { Campus.OutGame.OutGameTransitionUtility.To(new Campus.OutGame.ShopListLinkData(), true); return "opened ShopList"; }
+            if (targetName == "ShopJewel") { OutGameTransitionUtility.To(new ShopJewelLinkData(), true); return Requested("opened ShopJewel"); }
+            if (targetName == "ShopList") { OutGameTransitionUtility.To(new ShopListLinkData(), true); return Requested("opened ShopList"); }
             if (targetName == "GuildTop")
             {
                 var link = Campus.Common.MenuButtonTypeExtensions.GetLinkData(Campus.Common.MenuButtonType.Guild);
-                if (link != null) { Campus.OutGame.OutGameTransitionUtility.To(link, true); return "opened GuildTop"; }
+                if (link != null) { OutGameTransitionUtility.To(link, true); return Requested("opened GuildTop"); }
             }
             if (prop.GetValue(null) is Campus.ScreenState state)
             {
                 Campus.OutGame.OutGameTransitionUtility.To(state, true, false, null);
-                return "opened " + targetName;
+                return Requested("opened " + targetName);
             }
-            return "ScreenState null: " + targetName;
+            return Unavailable("ScreenState null: " + targetName);
         }
 
-        private static string OpenHomeTab(Campus.OutGame.HomePageType pageType, string label)
+        private static ActionResult OpenHomeTab(Campus.OutGame.HomePageType pageType, string label)
         {
-            if (string.Equals(GameReaders.DetectScreenState(), "HomeTop", StringComparison.OrdinalIgnoreCase))
+            var pages = GameReaders.TopScreen()?.TryCast<HomeTopScreenPresenter>()?._pageGroup;
+            if (pages != null)
             {
-                var homes = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.HomeTopScreenPresenter>();
-                if (homes != null && homes.Length > 0 && homes[0]?._pageGroup != null)
-                {
-                    if (homes[0]._pageGroup.CurrentPageType == pageType) return "already on " + label;
-                    homes[0]._pageGroup.OpenPage(pageType, true);
-                    return "opened " + label;
-                }
+                if (pages.CurrentPageType == pageType) return Completed("already on " + label);
+                pages.OpenPage(pageType, true);
+                return Requested("opened " + label);
             }
             var link = new Campus.OutGame.HomeTopLinkData(pageType, null);
             if (Campus.OutGame.OutGameScenePresenter.HasInstance && Campus.OutGame.OutGameScenePresenter.Instance != null)
                 Campus.OutGame.OutGameScenePresenter.Instance.BackToHome(link);
             else
                 Campus.OutGame.OutGameTransitionUtility.To(link, true);
-            return "opened " + label;
+            return Requested("opened " + label);
         }
 
         internal static GameObject FindTarget(string path)
@@ -128,397 +129,256 @@ namespace GakumasPilotBridge
             return null;
         }
 
-        private static bool PointerClick(GameObject target)
+        private static bool CommerceSheet(string name) => name is nameof(ShopProductConfirmSheetPresenter)
+            or nameof(ExchangeItemSheetPresenter) or nameof(ShopCommonConfirmSheetPresenter)
+            or nameof(ShopProductPassConfirmSheetPresenter) or nameof(ExchangeConsumptionChangeSheetPresenter)
+            or nameof(ExchangeItemListUpdateSheetPresenter) or nameof(ExchangeDailyDefaultMaxSettingConfirmSheetPresenter)
+            or nameof(HomeGashaItemConfirmSheetPresenter);
+
+        private static ActionResult InputLayer(string expectedLayer, out ScreenLayerPresenterBase layer)
         {
-            var es = EventSystem.current;
-            if (es == null || target == null) return false;
-            var pos = new Vector2(Screen.width / 2f, Screen.height / 2f);
-            var rt = target.GetComponent<RectTransform>();
-            if (rt != null)
+            var top = ScreenLayerManager.Instance?.GetTopLayer();
+            layer = top?.TryCast<ScreenLayerPresenterBase>();
+            if (top != null && layer == null) return Blocked("unrecognized foreground layer");
+            string actual = layer == null ? "(none)" : PresenterUtil.GetIl2CppTypeName(layer);
+            if (CommerceSheet(actual)) return Blocked("use guarded sheet_confirm or sheet_close for " + actual);
+            if (!string.IsNullOrEmpty(expectedLayer) && actual != expectedLayer) return Blocked("top layer changed: " + actual);
+            if (layer != null && (layer.IsClosing || !layer.gameObject.activeInHierarchy)) return Unavailable("top layer not ready");
+            return null;
+        }
+
+        private static bool PointerClick(GameObject target, PointerEventData ped = null)
+        {
+            if (ped == null)
             {
-                var canvas = target.GetComponentInParent<Canvas>();
-                Camera cam = (canvas != null && canvas.renderMode != RenderMode.ScreenSpaceOverlay) ? canvas.worldCamera : null;
-                pos = RectTransformUtility.WorldToScreenPoint(cam, rt.position);
+                var es = EventSystem.current;
+                if (es == null) return false;
+                var pos = new Vector2(Screen.width / 2f, Screen.height / 2f);
+                var rt = target.GetComponent<RectTransform>();
+                if (rt != null)
+                {
+                    var canvas = target.GetComponentInParent<Canvas>();
+                    Camera cam = (canvas != null && canvas.renderMode != RenderMode.ScreenSpaceOverlay) ? canvas.worldCamera : null;
+                    pos = RectTransformUtility.WorldToScreenPoint(cam, rt.position);
+                }
+                ped = new PointerEventData(es) { position = pos, button = PointerEventData.InputButton.Left, pointerId = -1, clickCount = 1 };
             }
-            var ped = new PointerEventData(es) { position = pos, button = PointerEventData.InputButton.Left, pointerId = -1, clickCount = 1 };
-            bool d = ExecuteEvents.ExecuteHierarchy<IPointerDownHandler>(target, ped, ExecuteEvents.pointerDownHandler);
-            bool u = ExecuteEvents.ExecuteHierarchy<IPointerUpHandler>(target, ped, ExecuteEvents.pointerUpHandler);
-            bool c = ExecuteEvents.ExecuteHierarchy<IPointerClickHandler>(target, ped, ExecuteEvents.pointerClickHandler);
-            return d || u || c;
+            bool down = ExecuteEvents.ExecuteHierarchy<IPointerDownHandler>(target, ped, ExecuteEvents.pointerDownHandler);
+            bool up = ExecuteEvents.ExecuteHierarchy<IPointerUpHandler>(target, ped, ExecuteEvents.pointerUpHandler);
+            bool click = ExecuteEvents.ExecuteHierarchy<IPointerClickHandler>(target, ped, ExecuteEvents.pointerClickHandler);
+            return down || up || click;
         }
 
-        internal static string TapByPath(string path)
+        internal static ActionResult TapByPath(string path, string expectedLayer) =>
+            PathInput(path, expectedLayer, tapOnly: true);
+
+        internal static ActionResult ClickByPath(string path, string expectedLayer = "") =>
+            PathInput(path, expectedLayer);
+
+        internal static ActionResult InvokeButtonCallback(string path, string expectedLayer = "") =>
+            PathInput(path, expectedLayer, callbackOnly: true);
+
+        private static ActionResult PathInput(string path, string expectedLayer, bool tapOnly = false, bool callbackOnly = false)
         {
-            var t = FindTarget(path);
-            if (t == null) return "not found: " + path;
-            if (!t.activeInHierarchy) return "inactive: " + path;
-            if (PresenterUtil.IsBlockedByOverlay(t.transform, out var blocker)) return "blocked: " + blocker;
-            PointerClick(t);
-            return "tapped " + t.name;
+            var error = InputLayer(expectedLayer, out var layer);
+            if (error != null) return error;
+            // Common button names also exist on the covered screen. Never
+            // search outside a requested overlay or use partial name matches.
+            var target = layer != null && !string.IsNullOrEmpty(expectedLayer)
+                ? FindByName(layer.transform, path, true, "", true) : FindTarget(path);
+            if (target == null) return Unavailable("not found: " + path);
+            if (!target.activeInHierarchy) return Unavailable("inactive: " + path);
+            if (PresenterUtil.IsBlockedByOverlay(target.transform, out var overlay)) return Blocked("blocked: " + overlay);
+            string name = target.name;
+            var campus = callbackOnly ? target.GetComponentInChildren<CampusButton>() : target.GetComponentInParent<CampusButton>();
+            if (campus != null && (!campus.IsEnabled || campus.IsDisabled)) return Blocked("blocked: disabled " + name);
+            var button = callbackOnly ? target.GetComponentInChildren<Button>() : target.GetComponentInParent<Button>();
+            if (button != null && (!button.isActiveAndEnabled || !button.IsInteractable())) return Blocked("blocked: disabled " + name);
+            if (!callbackOnly && PointerClick(target)) return Requested((tapOnly ? "tapped " : "clicked ") + name);
+
+            string missing = (callbackOnly ? "no wired callback on " : "no clickable handler on ") + name;
+            if (tapOnly) return Unavailable(missing);
+            if (campus != null) return PresenterUtil.Press(campus, callbackOnly ? "invoked " : "clicked via ", missing);
+            if (button == null) return Unavailable(missing);
+            if (PresenterUtil.IsBlockedByOverlay(button.transform, out var blocker)) return Blocked("blocked: " + blocker);
+            button.onClick.Invoke();
+            return Requested((callbackOnly ? "invoked uGUI onClick on " : "clicked uGUI ") + name);
         }
 
-        internal static string ClickByPath(string path)
-        {
-            var t = FindTarget(path);
-            if (t == null) return "not found: " + path;
-            if (!t.activeInHierarchy) return "inactive: " + path;
-            if (PresenterUtil.IsBlockedByOverlay(t.transform, out var blocker)) return "blocked: " + blocker;
-            if (PointerClick(t)) return "clicked " + t.name;
-            var cb = t.GetComponent<Campus.Common.CampusButton>() ?? t.GetComponentInParent<Campus.Common.CampusButton>();
-            if (cb != null && PresenterUtil.InvokeCampusButton(cb, out var detail)) return "clicked via " + detail;
-            var btn = t.GetComponent<Button>() ?? t.GetComponentInParent<Button>();
-            if (btn != null && btn.interactable) { btn.onClick.Invoke(); return "clicked uGUI " + t.name; }
-            return "no clickable handler on " + t.name;
-        }
-
-        internal static string InvokeButtonCallback(string path)
-        {
-            var t = FindTarget(path);
-            if (t == null) return "not found: " + path;
-            if (!t.activeInHierarchy) return "inactive: " + path;
-            if (PresenterUtil.IsBlockedByOverlay(t.transform, out var blocker)) return "blocked: " + blocker;
-            var cb = t.GetComponent<Campus.Common.CampusButton>() ?? t.GetComponentInChildren<Campus.Common.CampusButton>();
-            if (cb != null && PresenterUtil.InvokeCampusButton(cb, out var detail)) return "invoked " + detail;
-            var btn = t.GetComponent<Button>() ?? t.GetComponentInChildren<Button>();
-            if (btn != null && btn.interactable) { btn.onClick.Invoke(); return "invoked uGUI onClick on " + t.name; }
-            return "no wired callback on " + t.name;
-        }
-        internal static string TapAt(float x, float y)
+        internal static ActionResult TapAt(float x, float y)
         {
             var es = EventSystem.current;
-            if (es == null || x < 0 || y < 0) return "invalid coordinates or EventSystem null";
+            if (es == null || x < 0 || y < 0) return Unavailable("invalid coordinates or EventSystem null");
             var ped = new PointerEventData(es) { position = new Vector2(x, y), button = PointerEventData.InputButton.Left, pointerId = -1, clickCount = 1 };
             var results = new Il2CppSystem.Collections.Generic.List<RaycastResult>();
             es.RaycastAll(ped, results);
-            if (results.Count == 0) return "no UI hit";
+            if (results.Count == 0 || results[0].gameObject == null) return Unavailable("no UI hit");
             var hit = results[0].gameObject;
-            ExecuteEvents.ExecuteHierarchy<IPointerDownHandler>(hit, ped, ExecuteEvents.pointerDownHandler);
-            ExecuteEvents.ExecuteHierarchy<IPointerUpHandler>(hit, ped, ExecuteEvents.pointerUpHandler);
-            ExecuteEvents.ExecuteHierarchy<IPointerClickHandler>(hit, ped, ExecuteEvents.pointerClickHandler);
-            return "tapped " + hit.name;
+            var error = InputLayer("", out _);
+            if (error != null) return error;
+            if (PresenterUtil.IsBlockedByOverlay(hit.transform, out var blocker)) return Blocked("blocked: " + blocker);
+            string name = hit.name;
+            return PointerClick(hit, ped) ? Requested("tapped " + name) : Unavailable("no clickable handler on " + name);
         }
 
-        internal static string SheetConfirm()
+        internal static ActionResult SheetAction(bool confirm, JsonElement p)
         {
-            PresenterUtil.DismissLoading();
-            var layers = UnityEngine.Object.FindObjectsOfType<Campus.Common.ScreenLayerPresenterBase>();
-            if (layers != null)
+            var sheet = ScreenLayerManager.Instance?.GetTopLayer()?.TryCast<ScreenLayerPresenterBase>();
+            if (sheet == null) return Unavailable("NO_ACTIVE_SHEET");
+            string actual = PresenterUtil.GetIl2CppTypeName(sheet);
+            string expected = BridgeDispatch.Str(p, "expectedLayer");
+            if (expected.Length > 0 && actual != expected) return Blocked("top layer changed: " + actual);
+            if (!actual.EndsWith("SheetPresenter", StringComparison.Ordinal) || !PresenterUtil.IsSheetReady(sheet))
+                return Unavailable("NO_ACTIVE_SHEET");
+            if (!confirm) return ExecuteSheet(sheet, false);
+
+            // The caller may have been suspended while a different product,
+            // price or quantity became active. Check the actual sheet in this frame.
+            if (actual == nameof(HomeGashaItemConfirmSheetPresenter))
             {
-                for (int i = 0; i < layers.Length; i++)
-                {
-                    if (layers[i] == null || !layers[i].gameObject.activeInHierarchy) continue;
-                    if (PresenterUtil.GetIl2CppTypeName(layers[i]).IndexOf("SheetPresenter", StringComparison.Ordinal) < 0) continue;
-                    if (PresenterUtil.ClickSheetExecute(layers[i], out var detail)) return "sheet_confirmed: " + detail;
-                }
+                if (expected != actual) return Blocked("coin draw authorization required");
+                return ConfirmCapsule(sheet.TryCast<HomeGashaItemConfirmSheetPresenter>(),
+                    BridgeDispatch.Str(p, "kind"), BridgeDispatch.Int(p, "drawCount"), BridgeDispatch.Int(p, "drawCost"));
             }
-            return "NO_ACTIVE_SHEET";
-        }
-
-        internal static string SheetClose()
-        {
-            PresenterUtil.DismissLoading();
-            var layers = UnityEngine.Object.FindObjectsOfType<Campus.Common.ScreenLayerPresenterBase>();
-            if (layers != null)
+            if (actual == nameof(ExchangeItemSheetPresenter))
             {
-                for (int i = 0; i < layers.Length; i++)
-                {
-                    if (layers[i] == null || !layers[i].gameObject.activeInHierarchy) continue;
-                    string tn = PresenterUtil.GetIl2CppTypeName(layers[i]);
-                    if (tn.IndexOf("SheetPresenter", StringComparison.Ordinal) < 0) continue;
-                    if (PresenterUtil.ClickSheetCancel(layers[i], out var detail)) return "sheet_closed: " + detail;
-                    if (PresenterUtil.ClickSheetExecute(layers[i], out var detail2)) return "sheet_closed: " + detail2;
-                }
+                var exchange = sheet.TryCast<ExchangeItemSheetPresenter>();
+                if (expected != actual || exchange == null) return Blocked("exchange authorization required");
+                return ShopBridge.ExchangeBuy(p, exchange);
             }
-            return "NO_ACTIVE_SHEET";
-        }
-
-        internal static string DailyCollectMoney()
-        {
-            PresenterUtil.DismissLoading();
-            var homes = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.HomeTopScreenPresenter>();
-            if (homes != null)
+            if (actual == nameof(ShopProductConfirmSheetPresenter))
             {
-                for (int i = 0; i < homes.Length; i++)
-                {
-                    if (homes[i] != null && homes[i].gameObject.activeInHierarchy &&
-                        PresenterUtil.TryInvoke(homes[i], "ReceiveMoneyAsync", out _, PresenterUtil.GetCt(homes[i])))
-                        return "collected: HomeTopScreenPresenter.ReceiveMoneyAsync";
-                }
+                if (expected != actual) return Blocked("free pack authorization required");
+                var error = ShopBridge.CheckFreeSheet(sheet.TryCast<ShopProductConfirmSheetPresenter>(), BridgeDispatch.Str(p, "itemId"));
+                if (error != null) return error;
             }
-            return InvokeButtonCallback("MoneyButton");
+            else if (CommerceSheet(actual))
+                return Blocked("unsupported purchase confirmation: " + actual);
+            return ExecuteSheet(sheet, true);
         }
 
-        internal static string WorkSelect(string workRaw)
+        internal static ActionResult ExecuteSheet(ScreenLayerPresenterBase sheet, bool confirm)
         {
+            var view = PresenterUtil.GetSheetCommonView(sheet);
+            // Cancel never falls back to Execute. Single-button result sheets
+            // must be explicitly identified by the calling activity.
+            return PresenterUtil.Press(confirm ? view?.ExecuteButton : view?.CancelButton,
+                confirm ? "sheet_confirmed: " : "sheet_closed: ", "NO_ACTIVE_SHEET");
+        }
+
+        internal static ActionResult DailyCollectMoney()
+        {
+            var home = GameReaders.TopScreen()?.TryCast<HomeTopScreenPresenter>();
+            if (home == null) return Unavailable("not found: MoneyButton");
+            if (GameReaders.DetectLoading() || ScreenLayerManager.Instance?.HasActive != false)
+                return Blocked("blocked: home busy or covered");
+            home.ReceiveMoneyAsync(PresenterUtil.GetCt(home));
+            return Requested("collected: HomeTopScreenPresenter.ReceiveMoneyAsync");
+        }
+
+        internal static ActionResult WorkSelect(string workRaw)
+        {
+            var top = GameReaders.TopScreen()?.TryCast<WorkTopScreenPresenter>();
+            if (top == null) return Unavailable("WORK_SHEET_NOT_OPEN");
             var wt = (!string.IsNullOrEmpty(workRaw) && workRaw.IndexOf("stream", StringComparison.OrdinalIgnoreCase) >= 0)
                 ? Campus.Common.Proto.Client.Enums.WorkType.LiveStreaming
                 : Campus.Common.Proto.Client.Enums.WorkType.MiniLive;
-            var tops = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.WorkTopScreenPresenter>();
-            if (tops != null)
-            {
-                for (int i = 0; i < tops.Length; i++)
-                {
-                    if (tops[i] != null && tops[i].gameObject.activeInHierarchy &&
-                        PresenterUtil.TryInvoke(tops[i], "SelectWork", out var err, wt))
-                        return "work_selected: " + wt;
-                }
-            }
-            return "WORK_SHEET_NOT_OPEN";
+            top.SelectWork(wt);
+            return Requested("work_selected: " + wt);
         }
 
-        internal static string WorkStart(int durationIndex, string preferredCharacter = "")
+        internal static ActionResult WorkStart(int durationIndex, string preferredCharacter)
         {
-            var selects = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.WorkSelectScreenPresenter>();
-            if (selects != null)
+            var screen = GameReaders.TopScreen()?.TryCast<WorkSelectScreenPresenter>();
+            var model = screen?._model;
+            var characters = screen?._characterList?.ItemModels;
+            if (model == null || characters == null) return Unavailable("WORK_SELECTION_NOT_OPEN");
+            string pref = (preferredCharacter ?? "").Trim();
+            if (string.Equals(pref, "auto", StringComparison.OrdinalIgnoreCase)) pref = "";
+            Campus.OutGame.Work.WorkCharacterSelectListItemModel pick = null;
+            for (int i = 0, count = characters.Count; i < count; i++)
             {
-                for (int i = 0; i < selects.Length; i++)
+                var candidate = characters[i];
+                var character = candidate?.Character;
+                if (character == null || string.IsNullOrEmpty(character.Id) || candidate.IsWorking) continue;
+                if (pref.Length > 0 && (character.Id.Contains(pref, StringComparison.OrdinalIgnoreCase)
+                    || (character.Name ?? "").Contains(pref, StringComparison.OrdinalIgnoreCase)))
                 {
-                    if (selects[i] == null || !selects[i].gameObject.activeInHierarchy) continue;
-
-                    string chosenCharId = "";
-                    string chosenCharName = "";
-                    bool chosenFine = false;
-                    int chosenMinutes = 0;
-
-                    try
-                    {
-                        var model = selects[i]._model;
-                        if (model != null)
-                        {
-                            // 1. Select character from WorkCharacterSelectListPresenter.ItemModels:
-                            //    preferred character if available; otherwise prioritize IsFine (絶好調)
-                            var charModels = selects[i]._characterList?.ItemModels;
-                            if (charModels != null)
-                            {
-                                string pref = (preferredCharacter ?? "").Trim();
-                                if (string.Equals(pref, "auto", StringComparison.OrdinalIgnoreCase)) pref = "";
-
-                                Campus.OutGame.Work.WorkCharacterSelectListItemModel prefHit = null;
-                                Campus.OutGame.Work.WorkCharacterSelectListItemModel fineHit = null;
-                                Campus.OutGame.Work.WorkCharacterSelectListItemModel firstAvail = null;
-
-                                for (int c = 0; c < 64; c++)
-                                {
-                                    Campus.OutGame.Work.WorkCharacterSelectListItemModel cm;
-                                    try { cm = charModels[c]; } catch { break; }
-                                    if (cm == null) break;
-                                    if (cm.IsWorking) continue;
-
-                                    string cid = cm.Character?.Id ?? "";
-                                    string cname = cm.Character?.Name ?? "";
-                                    if (firstAvail == null) firstAvail = cm;
-                                    if (cm.IsFine && fineHit == null) fineHit = cm;
-
-                                    if (!string.IsNullOrEmpty(pref) && prefHit == null)
-                                    {
-                                        if (string.Equals(cid, pref, StringComparison.OrdinalIgnoreCase)
-                                            || string.Equals(cname, pref, StringComparison.OrdinalIgnoreCase)
-                                            || (!string.IsNullOrEmpty(cname) && cname.IndexOf(pref, StringComparison.OrdinalIgnoreCase) >= 0)
-                                            || (!string.IsNullOrEmpty(cid) && cid.IndexOf(pref, StringComparison.OrdinalIgnoreCase) >= 0))
-                                        {
-                                            prefHit = cm;
-                                        }
-                                    }
-                                }
-
-                                var pick = prefHit ?? fineHit ?? firstAvail;
-                                if (pick?.Character != null && !string.IsNullOrEmpty(pick.Character.Id))
-                                {
-                                    chosenCharId = pick.Character.Id;
-                                    chosenCharName = pick.Character.Name ?? chosenCharId;
-                                    chosenFine = pick.IsFine;
-                                    model.SetCharacter(chosenCharId);
-                                }
-                            }
-
-                            // 2. Select work duration if requested (0=4h, 1=8h, 2=12h)
-                            if (durationIndex >= 0)
-                            {
-                                var times = model.WorkTimes;
-                                if (times != null)
-                                {
-                                    try
-                                    {
-                                        var tm = times[durationIndex];
-                                        if (tm != null && tm.DurationMinutes > 0)
-                                            chosenMinutes = tm.DurationMinutes;
-                                    }
-                                    catch { }
-                                }
-                                if (chosenMinutes <= 0)
-                                {
-                                    int[] fallbackMins = { 240, 480, 720 };
-                                    if (durationIndex < fallbackMins.Length) chosenMinutes = fallbackMins[durationIndex];
-                                }
-                                if (chosenMinutes > 0)
-                                {
-                                    model.SetWorkTime(new Il2CppSystem.Nullable<int>(chosenMinutes));
-                                }
-                            }
-                        }
-                    }
-                    catch { }
-
-                    if (PresenterUtil.TryInvoke(selects[i], "WorkStartRequestAsync", out _, PresenterUtil.GetCt(selects[i])))
-                        return $"work_started char={chosenCharId}({chosenCharName}) fine={chosenFine} mins={chosenMinutes}";
+                    pick = candidate;
+                    break;
                 }
+                if (pick == null || candidate.IsFine && !pick.IsFine) pick = candidate;
             }
-            return "WORK_SELECTION_NOT_OPEN";
+            if (pick == null) return Unavailable("NO_AVAILABLE_CHARACTER");
+            string id = pick.Character.Id;
+            model.SetCharacter(id);
+            if (durationIndex >= 0)
+            {
+                if (durationIndex > 2) return Blocked("invalid work duration");
+                int minutes = model.WorkTimes?[durationIndex]?.DurationMinutes ?? 0;
+                if (minutes <= 0) return Unavailable("work time unavailable");
+                model.SetWorkTime(new Il2CppSystem.Nullable<int>(minutes));
+                if (model.SelectTime?.DurationMinutes != minutes) return Blocked("work duration changed");
+            }
+            if (model.CurrentCharacterId?.Value != id) return Blocked("work character changed");
+            int duration = model.SelectTime?.DurationMinutes ?? 0;
+            if (duration <= 0) return Unavailable("work time unavailable");
+            string message = $"work_started char={id}({pick.Character.Name}) fine={pick.IsFine} mins={duration}";
+            screen.WorkStartRequestAsync(PresenterUtil.GetCt(screen));
+            return Requested(message);
         }
 
-        internal static string GiftReceive(string giftId)
+        internal static ActionResult GiftReceive(string giftId)
         {
-            var presenters = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.PresentTopScreenPresenter>();
-            if (presenters == null || presenters.Length == 0) return "PRESENT_NOT_OPEN";
-            var p = presenters[0];
+            var screen = GameReaders.TopScreen()?.TryCast<PresentTopScreenPresenter>();
+            if (screen == null) return Unavailable("PRESENT_NOT_OPEN");
             if (string.IsNullOrEmpty(giftId))
             {
-                p.ReceiveAllGiftAsync(PresenterUtil.GetCt(p));
-                return "gift receive all requested";
+                screen.ReceiveAllGiftAsync(PresenterUtil.GetCt(screen));
+                return Requested("gift receive all requested");
             }
-            var gifts = p._model?.UserGifts;
+            var gifts = screen._model?.UserGifts;
             if (gifts != null)
             {
-                for (int i = 0; i < p._model.UserGiftTotalCount; i++)
+                for (int i = 0; i < screen._model.UserGiftTotalCount; i++)
                 {
-                    var g = gifts[i];
-                    if (g != null && g.UserGiftId == giftId)
-                    {
-                        p.ReceiveSingleGiftAsync(giftId, g.LimitTime, PresenterUtil.GetCt(p));
-                        return "gift receive single: " + giftId;
-                    }
+                    var gift = gifts[i];
+                    if (gift?.UserGiftId != giftId) continue;
+                    screen.ReceiveSingleGiftAsync(giftId, gift.LimitTime, PresenterUtil.GetCt(screen));
+                    return Requested("gift receive single: " + giftId);
                 }
             }
-            return "GIFT_NOT_FOUND";
+            return Unavailable("GIFT_NOT_FOUND");
         }
 
-        internal static string MissionReceive()
+        internal static ActionResult MissionReceive(string category)
         {
-            var views = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.MissionTopScreenView>();
-            if (views != null)
-            {
-                for (int i = 0; i < views.Length; i++)
-                {
-                    if (views[i] != null && views[i].gameObject.activeInHierarchy &&
-                        PresenterUtil.InvokeCampusButton(views[i].ReceiveAllButton, out var detail))
-                        return "mission_receive: " + detail;
-                }
-            }
-            return "MISSION_RECEIVE_NOT_FOUND";
+            var screen = GameReaders.TopScreen()?.TryCast<MissionTopScreenPresenter>();
+            string active = GameReaders.MissionCategory(screen);
+            if (string.IsNullOrEmpty(active)) return Unavailable("MISSION_RECEIVE_NOT_FOUND");
+            if (category.Length > 0 && !string.Equals(active, category, StringComparison.OrdinalIgnoreCase))
+                return Blocked("mission tab changed: " + active);
+            return PresenterUtil.Press(screen._view?.ReceiveAllButton, "mission_receive: ", "MISSION_RECEIVE_NOT_FOUND");
         }
 
-        internal static string ShopEnter(string target)
+        internal static ActionResult ShopEnter(string target)
         {
             if (string.Equals(target, "jewel", StringComparison.OrdinalIgnoreCase)) return ScreenGoto("jewel");
             if (string.Equals(target, "list", StringComparison.OrdinalIgnoreCase) || string.Equals(target, "pack", StringComparison.OrdinalIgnoreCase)) return ScreenGoto("shop_list");
             return ScreenGoto("shop");
         }
 
-        internal static string ShopBuyItem(string itemId, string name, bool freeOnly)
+        internal static ActionResult PvpAutoSet()
         {
-            // 1. Check active ShopListScreenPresenter (パック購入 / weekly & daily free packs)
-            var listPresenters = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.ShopListScreenPresenter>();
-            if (listPresenters != null)
-            {
-                for (int pi = 0; pi < listPresenters.Length; pi++)
-                {
-                    var lp = listPresenters[pi];
-                    if (lp == null || !lp.gameObject.activeInHierarchy || lp._premiumProductGridList?.ItemModels == null) continue;
-                    var models = lp._premiumProductGridList.ItemModels;
-                    for (int i = 0; i < 200; i++)
-                    {
-                        Campus.OutGame.ShopProductMenuListItemModel m;
-                        try { m = models[i]; } catch { break; }
-                        if (m?.ShopItem == null) break;
-                        if (freeOnly && (!m.ShopItem.IsFree || m.ShopItem.Price > 0 || m.ShopItem.TotalJewelQuantity > 0 || m.ShopItem.PaidOnlyJewelQuantity > 0 || m.ShopItem.ConsumptionResourceQuantity > 0)) continue;
-                        if (m.IsSoldOut || !m.IsUnlocked) continue;
-                        if ((!string.IsNullOrEmpty(itemId) && m.ShopItem.Id == itemId) ||
-                            (!string.IsNullOrEmpty(name) && (m.ShopItem.Name ?? "").Contains(name)))
-                        {
-                            if (PresenterUtil.TryInvoke(lp, "ShopProductPurchaseAsync", out var err, m.ShopItem, m.IsSoldOut, PresenterUtil.GetCt(lp)))
-                                return "purchase_requested: " + m.ShopItem.Name;
-                            return "shop_buy_item failed: " + err;
-                        }
-                    }
-                }
-            }
-
-            // 2. Fallback: active ShopJewelScreenPresenter (ジュエル購入)
-            var jewelPresenters = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.ShopJewelScreenPresenter>();
-            if (jewelPresenters != null)
-            {
-                for (int pi = 0; pi < jewelPresenters.Length; pi++)
-                {
-                    var jp = jewelPresenters[pi];
-                    if (jp == null || !jp.gameObject.activeInHierarchy || jp._jewelProductGridList?.ItemModels == null) continue;
-                    var models = jp._jewelProductGridList.ItemModels;
-                    for (int i = 0; i < 200; i++)
-                    {
-                        Campus.OutGame.ShopProductMenuListItemModel m;
-                        try { m = models[i]; } catch { break; }
-                        if (m?.ShopItem == null) break;
-                        if (freeOnly && (!m.ShopItem.IsFree || m.ShopItem.Price > 0 || m.ShopItem.TotalJewelQuantity > 0 || m.ShopItem.PaidOnlyJewelQuantity > 0 || m.ShopItem.ConsumptionResourceQuantity > 0)) continue;
-                        if (m.IsSoldOut || !m.IsUnlocked) continue;
-                        if ((!string.IsNullOrEmpty(itemId) && m.ShopItem.Id == itemId) ||
-                            (!string.IsNullOrEmpty(name) && (m.ShopItem.Name ?? "").Contains(name)))
-                        {
-                            if (PresenterUtil.TryInvoke(jp, "ShopProductPurchaseAsync", out var err, m.ShopItem, m.IsSoldOut, PresenterUtil.GetCt(jp)))
-                                return "purchase_requested: " + m.ShopItem.Name;
-                            return "shop_buy_item failed: " + err;
-                        }
-                    }
-                }
-            }
-            return "SHOP_ITEM_NOT_FOUND";
-        }
-
-        internal static string ExchangeEnter(string type, string exchangeId) => ScreenGoto(type == "daily" ? "exchange_daily" : "exchange");
-
-        internal static string ExchangeBuy(string itemId, string name)
-        {
-            var tabPages = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.ExchangeTabPagePresenter>();
-            if (tabPages != null)
-            {
-                for (int pi = 0; pi < tabPages.Length; pi++)
-                {
-                    var tp = tabPages[pi];
-                    if (tp == null || !tp.gameObject.activeInHierarchy || tp._itemModels == null) continue;
-                    for (int mi = 0; mi < 200; mi++)
-                    {
-                        Campus.OutGame.ExchangeProductMenuListItemModel m;
-                        try { m = tp._itemModels[mi]; } catch { break; }
-                        if (m?.ExchangeItem == null) break;
-                        bool match = (!string.IsNullOrEmpty(itemId) && m.ExchangeItem.Id == itemId)
-                            || (!string.IsNullOrEmpty(name) && (m.ExchangeItem.Name ?? "").Contains(name));
-                        if (!match) continue;
-                        if (m.ExchangeItem.ExchangeLimit > 0 && m.ExchangeItem.ExchangedCount >= m.ExchangeItem.ExchangeLimit)
-                            return "LIMIT_REACHED: " + m.ExchangeItem.Name;
-                        var cb = tp.onItemClickedCallback;
-                        if (cb != null)
-                        {
-                            cb.Invoke(m);
-                            return "exchange_requested: " + m.ExchangeItem.Name;
-                        }
-                    }
-                }
-            }
-            return "EXCHANGE_BUY_NOT_AVAILABLE";
-        }
-
-        internal static string PvpEnter() => ScreenGoto("pvp");
-
-        internal static string PvpAutoSet()
-        {
-            var edits = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.PvpRateUnitEditScreenPresenter>();
-            if (edits == null || edits.Length == 0)
+            if (GameReaders.TopScreen()?.TryCast<PvpRateUnitEditScreenPresenter>() == null)
             {
                 Campus.OutGame.OutGameTransitionUtility.To(Campus.ScreenState.PvpRateUnitEdit, true, false, null);
-                return "opened PvpRateUnitEdit";
+                return Requested("opened PvpRateUnitEdit");
             }
             return InvokeButtonCallback("AutoButton");
         }
 
-        internal static string PvpChallenge(string rival)
+        internal static ActionResult PvpChallenge(string rival)
         {
             string path = rival == "high" ? "Rivals/PvpRateRivalInfo"
                 : rival == "middle" ? "Rivals/PvpRateRivalInfo (1)"
@@ -526,28 +386,20 @@ namespace GakumasPilotBridge
             return InvokeButtonCallback(path);
         }
 
-        internal static string ClubEnter() => ScreenGoto("guild");
-
-        internal static string ClubReceive()
+        internal static ActionResult ClubReceive()
         {
-            var presenters = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.GuildTopScreenPresenter>();
-            if (presenters != null && presenters.Length > 0)
-            {
-                presenters[0].ReceiveDonationAndOpenSheetAsync(PresenterUtil.GetCt(presenters[0]));
-                return "club_receive requested";
-            }
-            return "GUILD_NOT_OPEN";
+            var guild = GameReaders.TopScreen()?.TryCast<GuildTopScreenPresenter>();
+            if (guild == null) return Unavailable("GUILD_NOT_OPEN");
+            guild.ReceiveDonationAndOpenSheetAsync(PresenterUtil.GetCt(guild));
+            return Requested("club_receive requested");
         }
 
-        internal static string ClubRequest()
+        internal static ActionResult ClubRequest()
         {
-            var presenters = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.GuildTopScreenPresenter>();
-            if (presenters != null && presenters.Length > 0)
-            {
-                presenters[0].RequestDonationAsync(PresenterUtil.GetCt(presenters[0]));
-                return "club_request requested";
-            }
-            return "GUILD_NOT_OPEN";
+            var guild = GameReaders.TopScreen()?.TryCast<GuildTopScreenPresenter>();
+            if (guild == null) return Unavailable("GUILD_NOT_OPEN");
+            guild.RequestDonationAsync(PresenterUtil.GetCt(guild));
+            return Requested("club_request requested");
         }
 
         internal static (string id, string name) ResolveResourceIdName(Campus.Common.Data.IResourceData res)
@@ -593,23 +445,13 @@ namespace GakumasPilotBridge
             return (rid, string.IsNullOrEmpty(rname) ? rid : rname);
         }
 
-        internal static string ClubSelectItem(string itemId, string name, int index)
+        internal static ActionResult ClubSelectItem(string itemId, string name, int index)
         {
-            var overlays = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.GuildRequestItemSelectOverlayPresenter>();
-            if (overlays == null || overlays.Length == 0) return "CLUB_PICKER_NOT_OPEN";
-            Campus.OutGame.GuildRequestItemSelectOverlayPresenter active = null;
-            for (int i = 0; i < overlays.Length; i++)
-            {
-                if (overlays[i] != null && overlays[i].gameObject.activeInHierarchy)
-                {
-                    active = overlays[i];
-                    break;
-                }
-            }
-            if (active == null) return "CLUB_PICKER_NOT_OPEN";
-
+            var active = ScreenLayerManager.Instance?.GetTopLayer()?.TryCast<GuildRequestItemSelectOverlayPresenter>();
+            if (active == null || active.IsClosing || !active.gameObject.activeInHierarchy)
+                return Unavailable("CLUB_PICKER_NOT_OPEN");
             var itemModels = active._list?.ItemModels;
-            if (itemModels == null) return "CLUB_PICKER_EMPTY";
+            if (itemModels == null) return Unavailable("CLUB_PICKER_EMPTY");
 
             int matched = -1;
             string matchedName = "";
@@ -617,10 +459,9 @@ namespace GakumasPilotBridge
             string wantId = (itemId ?? "").Trim();
             string wantName = (name ?? "").Trim();
 
-            for (int i = 0; i < 64; i++)
+            for (int i = 0, count = itemModels.Count; i < count; i++)
             {
-                Campus.OutGame.GuildRequestItemListItemModel entry;
-                try { entry = itemModels[i]; } catch { break; }
+                var entry = itemModels[i];
                 if (entry == null) break;
                 var (eid, ename) = ResolveResourceIdName(entry.Item);
 
@@ -641,79 +482,124 @@ namespace GakumasPilotBridge
                 }
             }
 
-            if (matched < 0) return $"CLUB_ITEM_NOT_FOUND(id={wantId},name={wantName},idx={index})";
-            try
-            {
-                active.SelectIndex(matched);
-                return $"club_item_selected idx={matched} id={matchedId} name={matchedName}";
-            }
-            catch (Exception e)
-            {
-                return "CLUB_SELECT_FAILED: " + e.Message;
-            }
+            if (matched < 0) return Unavailable($"CLUB_ITEM_NOT_FOUND(id={wantId},name={wantName},idx={index})");
+            active.SelectIndex(matched);
+            return Requested($"club_item_selected idx={matched} id={matchedId} name={matchedName}");
         }
 
-        internal static string ClubDonate()
+        internal static ActionResult ClubDonate()
         {
-            var dps = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.GuildTopScreenDonationPresenter>();
-            if (dps != null && dps.Length > 0)
-            {
-                var dm = PresenterUtil.ReadModel<Campus.OutGame.GuildTopScreenDonationModel>(dps[0]);
-                var cur = PresenterUtil.ReactiveValue(PresenterUtil.Member(dm, "CurrentDonation"));
-                if (cur != null)
-                {
-                    dps[0].DonateAsync(PresenterUtil.GetCt(dps[0]));
-                    try { dm?.MoveNextRequest(); } catch { }
-                    return "club_donate requested";
-                }
-            }
-            return "NO_DONATABLE";
+            var donation = GameReaders.TopScreen()?.TryCast<GuildTopScreenPresenter>()?._donation;
+            if (donation?._model?.CurrentDonation?.Value == null) return Unavailable("NO_DONATABLE");
+            donation.DonateAsync(PresenterUtil.GetCt(donation));
+            return Requested("club_donate requested");
         }
 
-        internal static string CapsuleEnter() => ScreenGoto("coin_gasha");
-
-        internal static string CapsuleDraw(string kind)
+        internal static ActionResult CapsuleDraw(string kind)
         {
-            if (string.IsNullOrWhiteSpace(kind)) return "invalid kind";
-            var screen = UnityEngine.Object.FindObjectOfType<Campus.OutGame.CoinGashaTopScreenPresenter>();
-            if (screen == null) return "CAPSULE_NOT_OPEN";
+            if (string.IsNullOrWhiteSpace(kind)) return Unavailable("invalid kind");
+            if (GameReaders.DetectLoading() || ScreenLayerManager.Instance?.HasActive != false)
+                return Blocked("CAPSULE_COVERED");
+            var screen = GameReaders.TopScreen()?.TryCast<CoinGashaTopScreenPresenter>();
+            if (screen == null) return Unavailable("CAPSULE_NOT_OPEN");
             foreach (var machine in GameReaders.CapsuleMachines(screen, kind.Trim()))
             {
-                if (machine.item.IsLock) return "CAPSULE_LOCKED";
-                if (machine.coinBalance < machine.drawCost) return "CAPSULE_INSUFFICIENT_COINS";
-                if (machine.item.GashaButtonInfo?.TryCast<Campus.Common.Data.IGashaButtonInfo>()?.IsDrawable != true)
-                    return "CAPSULE_NOT_DRAWABLE";
+                if (machine.item.IsLock) return Blocked("CAPSULE_LOCKED");
+                if (machine.coinBalance < machine.drawCost) return Blocked("CAPSULE_INSUFFICIENT_COINS");
+                if (machine.maxDrawCount < 1)
+                    return Blocked("CAPSULE_NOT_DRAWABLE");
                 screen.OnDrawButtonClicked(machine.item);
-                return "capsule_draw opened: " + machine.kind;
+                return Requested("capsule_draw opened: " + machine.kind);
             }
-            return "CAPSULE_NOT_FOUND";
+            return Unavailable("CAPSULE_NOT_FOUND");
         }
 
-        internal static string SupportEnter() => ScreenGoto("support");
-
-        internal static string SupportUpgrade()
+        private static ActionResult ConfirmCapsule(HomeGashaItemConfirmSheetPresenter sheet, string kind, int count, int cost)
         {
-            var details = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.CardSupportCardDetailScreenPresenter>();
-            if (details != null && details.Length > 0)
-                return InvokeButtonCallback("EnhanceButton");
+            // This sheet is also used by non-coin draws. Bind it to a standard
+            // machine and its current item price before moving the slider.
+            var model = sheet?.Model;
+            var info = model?.GashaInfo?.TryCast<Campus.Common.Data.ICoinGashaInfo>();
+            if (info == null || string.IsNullOrWhiteSpace(kind) || count < 1 || cost < 1 ||
+                model.GashaButtonInfo?.TryCast<Campus.Common.Data.ICoinGashaButtonInfo>() == null ||
+                model._quantityPerDraw != cost || model.MaxDrawableCount < count)
+                return Blocked("CAPSULE_INVALID_QUOTE");
 
-            var all = Campus.Common.User.UserDataManager.UserSupportCardList?.GetAll();
-            Campus.Common.Proto.Client.Transaction.UserSupportCard best = null;
-            int bestLv = int.MaxValue;
-            if (all != null)
+            var quote = Campus.Common.Data.ICoinGashaInfoExtensions.GetCoinGashaButton(info);
+            if (quote?.ResourceType != Campus.Common.Proto.Client.Enums.ResourceType.Item ||
+                model.Consumption?.ResourceType != quote.ResourceType ||
+                Campus.Common.Data.ResourceDataExtensions.Item(model.Consumption)?.Id != quote.ResourceId)
+                return Blocked("CAPSULE_CURRENCY_CHANGED");
+
+            var screen = GameReaders.TopScreen()?.TryCast<CoinGashaTopScreenPresenter>();
+            foreach (var machine in GameReaders.CapsuleMachines(screen, kind))
             {
-                foreach (var c in all)
+                var button = machine.item.GashaButtonInfo?.TryCast<Campus.Common.Data.IGashaButtonInfo>();
+                if (machine.item.IsLock || machine.maxDrawCount < count || button == null ||
+                    machine.item.GashaInfo.CoinGashaButtonId != info.CoinGashaButtonId ||
+                    model.GashaButtonInfo.Id != button.Id || machine.drawCost != cost ||
+                    (long)cost * count > machine.coinBalance)
+                    return Blocked("CAPSULE_TARGET_CHANGED");
+
+                if (model.IsMultipleDrawMode)
                 {
-                    if (c == null) continue;
-                    if (c.LevelLimit > 0 && c.Level >= c.LevelLimit) continue;
-                    if (c.Level < bestLv) { bestLv = c.Level; best = c; }
+                    var slider = sheet._countSlider;
+                    if (slider?.Model == null || count < slider.Model.MinCount || count > slider.Model.MaxCount)
+                        return Blocked("CAPSULE_COUNT_OUT_OF_RANGE");
+                    slider.SetCount(count);
+                    if (slider.Model.Count?.Value != count) return Blocked("CAPSULE_SLIDER_MISMATCH");
                 }
+                if (model.CurrentDrawCount != count || model.IsResourceShortage || sheet.IsDisableInteraction)
+                    return Blocked("CAPSULE_COUNT_MISMATCH");
+                return ExecuteSheet(sheet, true);
             }
-            if (best == null) return "NOTHING_TO_UPGRADE";
-            var lists = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.CardSupportCardListScreenPresenter>();
-            if (lists == null || lists.Length == 0) return "SUPPORT_LIST_NOT_OPEN";
-            lists[0].MoveCardDetailScreen(best.SupportCardId);
-            return "opened support detail: " + best.SupportCardId;
+            return Unavailable("CAPSULE_NOT_FOUND");
+        }
+
+        internal static bool EnhanceReady(CardSupportCardDetailScreenPresenter detail)
+        {
+            var model = detail?._model;
+            if (model == null || !model.IsShowEnhanceModule || model.IsAnimatingOverlay) return false;
+            var enhance = detail._enhancePresenter;
+            var button = enhance?.View?.ExecuteButton;
+            return enhance?._model?.ActionInfo?.HasValue == true && button != null && button.gameObject.activeInHierarchy
+                && !PresenterUtil.IsBlockedByOverlay(button.transform, out _);
+        }
+
+        internal static ActionResult SupportUpgrade(string cardId, int level, bool execute)
+        {
+            if (string.IsNullOrEmpty(cardId) || level < 1) return Blocked("cardId and level required");
+            var card = Campus.Common.User.UserDataManager.UserSupportCardList?.FindById(cardId);
+            if (card == null || card.LevelLimit <= level) return Unavailable("NOTHING_TO_UPGRADE");
+            if (card.Level != level) return Blocked("support level changed");
+            if (GameReaders.DetectLoading() || ScreenLayerManager.Instance?.HasActive != false)
+                return Unavailable("support screen busy or covered");
+            var top = GameReaders.TopScreen();
+            var list = top?.TryCast<CardSupportCardListScreenPresenter>();
+            if (list != null && !execute)
+            {
+                list.MoveCardDetailScreen(cardId);
+                return Requested("opened support detail: " + cardId);
+            }
+            var detail = top?.TryCast<CardSupportCardDetailScreenPresenter>();
+            var model = detail?._model;
+            if (model == null) return Unavailable("SUPPORT_LIST_NOT_OPEN");
+            var current = model.CurrentUserCard?.TryCast<Campus.Common.Data.IUserCardInfo>();
+            if (current?.CardId != cardId || current.Level != level || model.IsPreview || !model.IsUnlockedEnhance)
+                return Blocked("support detail changed or locked");
+            if (!execute)
+            {
+                if (model.IsShowEnhanceModule) return Completed("enhancement already open");
+                return PresenterUtil.Press(detail._view?.EnhanceButton, "invoked ", "EnhanceButton unavailable");
+            }
+            if (!EnhanceReady(detail)) return Unavailable("enhancement not ready");
+            var enhance = detail._enhancePresenter;
+            var action = enhance._model.ActionInfo.Value;
+            var target = action?.UserCard?.TryCast<Campus.Common.Data.IUserCardInfo>();
+            if (target?.CardId != cardId || target.Level != level || action.BeforeStep != level || action.AfterStep != level + 1
+                || enhance._model.IsUseCommonResource || !action.IsExecutable() || !enhance.IsExecutable())
+                return Blocked("expected one affordable support level without common resources");
+            return PresenterUtil.Press(enhance.View.ExecuteButton, "support_upgrade: ", "enhancement unavailable");
         }
     }
 }

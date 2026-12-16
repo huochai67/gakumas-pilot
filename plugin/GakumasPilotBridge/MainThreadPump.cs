@@ -18,7 +18,10 @@ namespace GakumasPilotBridge
         internal static string CachedMasterHash = "";
 
         private static string _lastScreen = "";
+        private static string _lastScreenState = "";
         private static string _lastTopLayer = "";
+        private static bool _lastSheetReady;
+        private static bool _lastLayersActive;
         private static bool _lastLoading;
         private static bool _lastErrorSheet;
         private static bool _lastAdv;
@@ -105,10 +108,12 @@ namespace GakumasPilotBridge
                     _lastLoading = loading;
                     srv.BroadcastEvent("loading_changed", new { loading = loading });
                 }
-                if (topLayer != _lastTopLayer)
+                if (topLayer != _lastTopLayer || snap.layersActive != _lastLayersActive || snap.sheetReady != _lastSheetReady)
                 {
                     _lastTopLayer = topLayer;
-                    srv.BroadcastEvent("layer_changed", new { topLayer = topLayer, layersActive = snap.layersActive });
+                    _lastLayersActive = snap.layersActive;
+                    _lastSheetReady = snap.sheetReady;
+                    srv.BroadcastEvent("layer_changed", new { topLayer, snap.layersActive, snap.sheetReady });
                 }
                 if (errSheet != _lastErrorSheet)
                 {
@@ -120,9 +125,10 @@ namespace GakumasPilotBridge
                     _lastAdv = adv;
                     srv.BroadcastEvent("adv_changed", new { active = adv });
                 }
-                if (screen != _lastScreen)
+                if (screen != _lastScreen || snap.screenState != _lastScreenState)
                 {
                     _lastScreen = screen;
+                    _lastScreenState = snap.screenState;
                     srv.BroadcastEvent("state_changed", snap);
                 }
 

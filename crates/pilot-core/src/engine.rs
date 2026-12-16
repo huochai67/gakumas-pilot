@@ -24,9 +24,18 @@ use crate::solver::{
 use crate::state::StateStore;
 use crate::trace::TraceRecorder;
 
-// Bridge navigation actions encode domain failures in a successful RPC.
-// Preserve the response for Lua's bounded retries, but don't log a false success.
+// RPC delivery and game-side acceptance are distinct. Keep the full reply for Lua.
 fn prepare_action_trace(method: &str, result: &Value) -> (Option<String>, String) {
+    if !crate::guard::is_read_only_method(method) {
+        if let Some(status) = result["status"].as_str() {
+            let error = match status {
+                "completed" | "requested" | "pending" => None,
+                _ => Some(format!("ACTION_{}", status.to_ascii_uppercase())),
+            };
+            let message = result["message"].as_str().unwrap_or("");
+            return (error, format!("{status}: {message}"));
+        }
+    }
     let (message, success) = match method {
         "produce_select_idol" | "produce_select_scenario" => {
             let msg = result["message"].as_str().unwrap_or("");
@@ -325,7 +334,7 @@ impl PilotEngine {
                     }
                 }
                 let post_state = self.state.current();
-                if source != "ui-render" {
+                if source != "telemetry" {
                     let (error_code, summary) = prepare_action_trace(method, &resp.result);
                     let _ = self.tracer.record_step(
                         source,
@@ -395,6 +404,38 @@ impl PilotEngine {
             &self.state.recent_events(),
             None,
         );
+    }
+
+    /// Wait for a useful change before rechecking a script predicate. Expiry is
+    /// normal: inventory changes, for example, don't always emit a UI event.
+    pub async fn wait_change(&self, timeout_ms: u64) -> PilotResult<bool> {
+        if self.is_cancelled() {
+            return Err(PilotError::Cancelled);
+        }
+        if timeout_ms == 0 {
+            return Ok(false);
+        }
+        let mut events = self.subscribe_events();
+        let timer = tokio::time::sleep(Duration::from_millis(timeout_ms));
+        tokio::pin!(timer);
+        loop {
+            let wake = self.resume_notify.notified();
+            if self.is_cancelled() {
+                return Err(PilotError::Cancelled);
+            }
+            tokio::select! {
+                biased;
+                _ = wake => continue,
+                _ = &mut timer => return Ok(false),
+                event = events.recv() => match event {
+                    Ok(ev) if ev.kind == BridgeEventKind::Heartbeat => continue,
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => return Ok(true),
+                    Err(broadcast::error::RecvError::Closed) => {
+                        return Err(PilotError::BridgeDisconnected("event channel closed".into()));
+                    }
+                }
+            }
+        }
     }
 
     /// Event-driven wait eliminating busy HTTP polling.
@@ -916,6 +957,46 @@ mod tests {
             assert_eq!(row["ok"], true);
             assert_eq!(row["params"]["planning"], planning);
         }
+    }
+
+    #[tokio::test]
+    async fn change_wait_ignores_heartbeats_and_observes_cancellation() {
+        let mock = Arc::new(MockBackend::new());
+        let engine = PilotEngine::new(PilotConfig::default(), mock.clone(), HandoffMode::CliFailFast).unwrap();
+        let (changed, ()) = tokio::join!(engine.wait_change(1000), async {
+            tokio::task::yield_now().await;
+            mock.emit_event(BridgeEvent {
+                seq: 1, ts_ms: 1, kind: BridgeEventKind::LayerChanged,
+                payload: json!({"topLayer": "Reward", "layersActive": true}),
+            });
+        });
+        assert!(changed.unwrap());
+        assert_eq!(engine.state_store().current().top_layer.as_deref(), Some("Reward"));
+        let (changed, ()) = tokio::join!(engine.wait_change(10), async {
+            mock.emit_event(BridgeEvent {
+                seq: 2, ts_ms: 2, kind: BridgeEventKind::Heartbeat, payload: json!({}),
+            });
+        });
+        assert!(!changed.unwrap());
+        let (cancelled, ()) = tokio::join!(engine.wait_change(1000), async {
+            tokio::task::yield_now().await;
+            engine.request_cancel();
+        });
+        assert!(matches!(cancelled, Err(PilotError::Cancelled)));
+        assert!(matches!(engine.wait_change(0).await, Err(PilotError::Cancelled)));
+    }
+
+    #[test]
+    fn structured_action_status_takes_precedence_over_message_text() {
+        let (err, summary) = prepare_action_trace("exchange_buy", &json!({
+            "status": "blocked", "message": "exchange_requested is not valid for this currency"
+        }));
+        assert_eq!(err.as_deref(), Some("ACTION_BLOCKED"));
+        assert!(summary.contains("currency"));
+        let (err, summary) = prepare_action_trace("exchange_buy", &json!({"status": "requested"}));
+        assert!(err.is_none());
+        assert!(summary.contains("requested"));
+        assert!(prepare_action_trace("produce_state", &json!({"status": "Playing"})).0.is_none());
     }
 
     #[tokio::test]

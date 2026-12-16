@@ -25,22 +25,20 @@ import {
   LuaRunOutput,
   RunStatusDto,
   ScreenshotDto,
-  ScriptEntry,
   ScriptManifest,
 } from "../api";
 import { Badge, Card, CardHeader, MetricTile } from "../components/ui";
 
 interface OverviewViewProps {
   status: RunStatusDto | null;
-  scripts: ScriptEntry[];
   manifests: ScriptManifest[];
   busy: boolean;
   luaOutput: LuaRunOutput | null;
+  luaError: string | null;
   onRefresh: () => Promise<void>;
   onRunScript: (relPath: string, args?: unknown) => Promise<void>;
   onOpenLua?: (relPath: string) => void;
-  onOpenConfig: (relPath: string) => void;
-  onOpenExtension: (relPath: string) => void;
+  onOpenConfig: (task: ScriptManifest) => void;
   notify: (msg: string, level?: "info" | "success" | "error") => void;
 }
 
@@ -110,17 +108,10 @@ const DAILY_META: Record<
   },
 };
 
-function resolveDailyMeta(relPath: string) {
-  if (DAILY_META[relPath]) return DAILY_META[relPath];
-  const lower = relPath.toLowerCase();
-  for (const [k, v] of Object.entries(DAILY_META)) {
-    const key = k.replace("daily/", "").replace(".lua", "");
-    if (lower.includes(key)) return v;
-  }
-  const base = relPath.split("/").pop()?.replace(".lua", "") || relPath;
-  return {
-    title: base,
-    desc: relPath,
+function taskMeta(task: ScriptManifest) {
+  return DAILY_META[task.relPath] ?? {
+    title: task.name,
+    desc: task.description || task.relPath,
     icon: <Play className="h-4 w-4" />,
     accent: "text-zinc-300 bg-white/[0.06] border-white/10",
   };
@@ -128,15 +119,14 @@ function resolveDailyMeta(relPath: string) {
 
 export function OverviewView({
   status,
-  scripts,
   manifests,
   busy,
   luaOutput,
+  luaError,
   onRefresh,
   onRunScript,
   onOpenLua,
   onOpenConfig,
-  onOpenExtension,
   notify,
 }: OverviewViewProps) {
   const [screenshot, setScreenshot] = useState<ScreenshotDto | null>(null);
@@ -144,9 +134,7 @@ export function OverviewView({
   const [capturing, setCapturing] = useState(false);
   const [syncing, setSyncing] = useState(false);
 
-  const dailyScripts = scripts
-    .filter((s) => s.category === "daily" && !s.relPath.endsWith("run_all.lua"))
-    .sort((a, b) => a.relPath.localeCompare(b.relPath));
+  const tasks = manifests.filter((m) => m.id !== "daily.run_all" && m.category !== "produce");
 
   const handleCapture = async () => {
     if (!status?.connected) {
@@ -279,8 +267,8 @@ export function OverviewView({
         {/* Daily Modules Grid */}
         <Card className="xl:col-span-8">
           <CardHeader
-            title="日常自动化模块"
-            subtitle="单步执行任意日常脚本，或在 Lua 策略台实时热修改"
+            title="日常与限时活动"
+            subtitle="活动单独运行，不随一键日常自动执行"
             icon={<Sparkles className="h-4 w-4 text-rose-400" />}
             action={
               <button
@@ -293,11 +281,8 @@ export function OverviewView({
           />
           <div className="p-4">
             <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
-              {dailyScripts.map((sc) => {
-                const meta = resolveDailyMeta(sc.relPath);
-                const mf = manifests.find((m) => m.relPath === sc.relPath);
-                const hasPanel = Boolean(mf?.ui);
-                const hasConfig = Boolean(mf && mf.configSchema.length > 0);
+              {tasks.map((sc) => {
+                const meta = taskMeta(sc);
                 return (
                   <div
                     key={sc.relPath}
@@ -311,20 +296,17 @@ export function OverviewView({
                       </div>
                       <div className="min-w-0 flex-1">
                         <div className="truncate text-xs font-semibold text-zinc-100">
+                          {sc.category === "events" && <span className="mr-1.5 text-amber-300">活动</span>}
                           {meta.title}
                         </div>
                         <div className="mt-0.5 line-clamp-1 text-[11px] text-zinc-400">
                           {meta.desc}
                         </div>
                       </div>
-                      {(hasPanel || hasConfig) && (
+                      {sc.configSchema.length > 0 && (
                         <button
-                          onClick={() =>
-                            hasPanel
-                              ? onOpenExtension(sc.relPath)
-                              : onOpenConfig(sc.relPath)
-                          }
-                          title={hasPanel ? "打开脚本独立面板" : "配置脚本策略"}
+                          onClick={() => onOpenConfig(sc)}
+                          title="配置任务策略"
                           className="rounded-lg border border-white/[0.08] bg-white/[0.03] p-1.5 text-zinc-400 transition hover:border-rose-500/40 hover:bg-rose-500/15 hover:text-rose-200"
                         >
                           <SlidersHorizontal className="h-3 w-3" />
@@ -452,6 +434,9 @@ export function OverviewView({
       )}
 
       {/* Console Output Card */}
+      {luaError && (
+        <pre className="whitespace-pre-wrap break-words rounded-xl bg-rose-950/30 p-4 text-xs text-rose-200">{luaError}</pre>
+      )}
       {luaOutput && (
         <Card>
           <CardHeader

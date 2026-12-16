@@ -14,7 +14,7 @@ local function emit(fn, row)
 end
 
 local function customized(a, b)
-    -- `customizing` is a transient UI flag. A swap of recipes can keep the
+    -- `customizing` is a transient flag. A swap of recipes can keep the
     -- total count unchanged, so compare the actual branches as well.
     if type(a.customizeCount) ~= "number" or type(b.customizeCount) ~= "number" then return false end
     if a.customizeCount ~= b.customizeCount then return true end

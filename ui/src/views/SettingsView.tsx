@@ -217,7 +217,7 @@ export function SettingsView({ config, onChangeConfig, notify }: SettingsViewPro
         <div className="px-5 py-2">
           <SwitchRow
             label="启用开发者选项"
-            description="关闭时隐藏左侧栏「Lua 策略台」与「事件 & 原语」调试面板以及脚本源码跳转入口"
+            description="关闭时隐藏左侧栏「Lua 策略台」与「游戏检查器」以及脚本源码跳转入口"
             checked={Boolean(config.developer_mode)}
             onChange={(v) => onChangeConfig({ ...config, developer_mode: v })}
           />

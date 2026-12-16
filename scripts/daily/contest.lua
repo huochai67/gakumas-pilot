@@ -1,25 +1,12 @@
 local pilot = require("pilot")
-local common = require("lib.common")
+local dialog = require("lib.dialog")
+local mission = require("lib.mission")
+local nav = require("lib.nav")
+local ui = require("lib.ui")
 
-local function daily_contest_mission_done()
-  local ml = pilot.read.mission_list({ category = "Daily" })
-  for _, m in ipairs(ml.items or {}) do
-    if m.id and (m.id:find("pvp") or m.id:find("contest") or (m.title and m.title:find("コンテスト"))) then
-      if m.receivable or m.received then
-        return true
-      end
-    end
-  end
-  return false
-end
-
-local function has_active_node(pattern)
-  local res = pilot.read.find({ pattern = pattern })
-  if not res or not res.matches then return false, nil end
-  for _, m in ipairs(res.matches) do
-    if m.active then return true, m.path end
-  end
-  return false, nil
+local function contest_mission(m)
+  return (m.id and (m.id:find("pvp") or m.id:find("contest")))
+    or (m.title and m.title:find("コンテスト", 1, true))
 end
 
 --- Reads the live `X/5` counter rendered on PvpRateTop (more up-to-date than UserDataManager cache
@@ -30,68 +17,70 @@ local function read_live_remaining_challenges(pvp)
   for _, n in ipairs((l and l.nodes) or {}) do
     if n.active and n.name == "ValueText" and type(n.text) == "string" then
       local cur, tot = n.text:match("^(%d+)%s*/%s*(%d+)$")
-      if cur and tot and tonumber(tot) <= 10 then
-        return tonumber(cur)
+      if cur and tot == "5" then
+        return math.min(mem_rem, tonumber(cur))
       end
     end
   end
   return mem_rem
 end
 
---- Handles an active Contest match (ContestPreparation -> Skip -> AllSkipOverlay -> ContestTotalResult -> RateRewardSheet -> pvp).
-local function finish_active_contest_match()
-  for _ = 1, 60 do
+local function in_match(st)
+  return st.screen == "ContestPreparation" or st.screen == "ContestMatchResult"
+    or st.screen == "ContestTotalResult"
+end
+
+local function start_match(slot)
+  local result = pilot.act.pvp_challenge({ rival = slot })
+  if not ui.requested(result) then return false end
+  local st = ui.wait_until(function()
+    local current = pilot.state()
+    if current.loading or current.layersActive then return nil end
+    if in_match(current) then return current end
+    if (current.screen == "PvpRateBattleConfirm" or current.screen == "PvpRatePrepare")
+        and ui.exists("MainButton_120px") then return current end
+  end, 10000, "contest confirmation")
+  if not st then return false end
+  if in_match(st) then return true end
+  local start = pilot.act.invoke_callback({ path = "MainButton_120px" })
+  return ui.requested(start) and ui.wait_until(function()
+    return in_match(pilot.state())
+  end, 15000, "active contest")
+end
+
+-- Each transition is submitted once. A delayed request, a warning sheet or
+-- an unchanged PvP top screen must never be counted as a completed match.
+local function finish_match()
+  local handled = {}
+  local result = ui.wait_until(function()
     local st = pilot.state()
-    if st.loading then
-      pcall(function() pilot.wait.loading_done(15000) end)
-      pilot.sleep(300)
-    elseif st.screen == "pvp" then
-      if st.layersActive then
-        pilot.log("[contest] closing post-match modal on pvp: " .. tostring(st.topLayer))
-        pilot.act.sheet_close()
-        pilot.sleep(700)
-      else
-        return true
+    if st.loading then return nil end
+    if st.layersActive then
+      if not dialog.dismiss_rewards() then return "blocked" end
+      return nil
+    end
+    if st.screen == "ContestTotalResult" then return "result" end
+    if handled[st.screen] then return nil end
+    if st.screen == "ContestPreparation" then
+      local path = "ScreenCanvas/ContentArea/ButtonRoot/SkipButton"
+      local res = pilot.act.invoke_callback({ path = path })
+      if not ui.requested(res) and not (res.status == "unavailable" and ui.click(path)) then
+        return "blocked"
       end
-    elseif st.layersActive and tostring(st.topLayer or ""):find("AllSkipOverlay") then
-      pilot.log("[contest] dismissing ContestMatchResultAllSkipOverlay -> BackgroundTap")
-      pilot.act.click_path({ path = "Canvas/FullScreen/BackgroundRoot/BackgroundTap" })
-      pilot.sleep(1000)
-    elseif st.layersActive and tostring(st.topLayer or ""):find("SheetPresenter") then
-      pilot.log("[contest] closing foreground sheet: " .. tostring(st.topLayer))
-      pilot.act.sheet_close()
-      pilot.sleep(900)
-      pcall(function() pilot.wait.loading_done(15000) end)
-    elseif st.screen == "ContestTotalResult" then
-      pilot.log("[contest] ContestTotalResult -> MainButton")
-      pilot.act.invoke_callback({ path = "ScreenHeaderFooterCanvas/ContentArea/MainButton" })
-      pilot.sleep(1200)
-      pcall(function() pilot.wait.loading_done(15000) end)
-    elseif st.screen == "ContestPreparation" then
-      pilot.log("[contest] ContestPreparation -> ScreenCanvas/ContentArea/ButtonRoot/SkipButton")
-      local sr = pilot.act.invoke_callback({ path = "ScreenCanvas/ContentArea/ButtonRoot/SkipButton" })
-      local smsg = tostring(sr and sr.message or "")
-      if not smsg:find("invoked") then
-        pilot.act.click_path({ path = "ScreenCanvas/ContentArea/ButtonRoot/SkipButton" })
-      end
-      pilot.sleep(1200)
-    else
-      local bg_ok, bg_path = has_active_node("BackgroundTap")
-      local sk_ok, sk_path = has_active_node("/SkipButton")
-      if bg_ok and bg_path then
-        pilot.log("[contest] tapping active BackgroundTap")
-        pilot.act.click_path({ path = bg_path })
-        pilot.sleep(900)
-      elseif sk_ok and sk_path then
-        pilot.log("[contest] skipping fight -> " .. sk_path)
-        pilot.act.invoke_callback({ path = sk_path })
-        pilot.sleep(900)
-      else
-        pilot.sleep(700)
+      handled[st.screen] = true
+    elseif st.screen == "ContestMatchResult" then
+      for _, name in ipairs({ "BackgroundTap", "SkipButton" }) do
+        local node = ui.wait_for(name, 0)
+        if node then
+          if not ui.click(node.path) then return "blocked" end
+          handled[st.screen] = true
+          break
+        end
       end
     end
-  end
-  return false
+  end, 60000, "contest result")
+  if result ~= "result" then return false end
+  return nav.ensure_ready().screen == "pvp"
 end
 
 local M = {
@@ -134,118 +123,52 @@ local M = {
 }
 
 M.run = function(ctx)
-    local cfg = pilot.config.from_schema(M.id, M.configSchema, ctx and ctx.args)
-    local policy = cfg.rivalPolicy or "min_power"
-    local only_for_mission = cfg.onlyForMission == true
-    local raw_max = tonumber(cfg.maxMatches) or 0
-    local max_matches_arg = raw_max > 0 and raw_max or nil
+  local cfg = pilot.config.from_schema(M.id, M.configSchema, ctx and ctx.args)
+  local policy = cfg.rivalPolicy or "min_power"
+  local limit = tonumber(cfg.maxMatches) or 0
+  local challenged = 0
+  if in_match(pilot.state()) then
+    if not finish_match() then return { challenged = 0, warning = "failed to finish active match" } end
+    challenged = 1
+  else
+    nav.ensure_ready()
+  end
+  if cfg.onlyForMission and mission.daily_done(contest_mission) then
+    return { skipped = challenged == 0, challenged = challenged, reason = "daily_mission_done" }
+  end
 
-    if only_for_mission and daily_contest_mission_done() then
-      pilot.log("[contest] Daily contest mission already completed/receivable; skipping.")
-      return { skipped = true, reason = "daily_mission_done" }
-    end
-
-    local challenged = 0
-    local st0 = pilot.state()
-
-    -- If already inside an active Contest match/result screen, finish it cleanly first!
-    if st0.screen == "ContestPreparation" or st0.screen == "ContestTotalResult" then
-      pilot.log("[contest] resuming active contest screen: " .. tostring(st0.screen))
-      if finish_active_contest_match() then
-        challenged = challenged + 1
-      else
-        return { challenged = challenged, warning = "failed to finish active match" }
-      end
-    elseif st0.screen ~= "pvp" then
-      common.goto_screen("pvp")
-      pilot.sleep(1000)
-    end
-    pcall(function() pilot.wait.loading_done(12000) end)
-    common.close_modals(3)
-
+  nav.goto_screen("pvp")
+  local remaining = read_live_remaining_challenges(pilot.read.pvp_state())
+  local target = limit > 0 and math.min(remaining, limit - challenged) or remaining
+  for _ = 1, target do
+    local st = pilot.state()
+    if st.screen ~= "pvp" or st.loading or st.layersActive then break end
     local pvp = pilot.read.pvp_state()
-    local remaining = read_live_remaining_challenges(pvp)
-    local need_more = max_matches_arg and math.max(0, max_matches_arg - challenged) or remaining
-    local target_matches = math.min(remaining, need_more)
-
-    if target_matches <= 0 then
-      pilot.log(string.format("[contest] done (challenged=%d, remaining=%d).", challenged, remaining))
-      local st_done = pilot.state()
-      if st_done.screen == "pvp" and not st_done.loading then
-        common.goto_screen("home")
+    local available = read_live_remaining_challenges(pvp)
+    if available <= 0 then break end
+    local slot = policy
+    if policy == "min_power" then
+      local best
+      for _, rival in ipairs(pvp.rivals) do
+        if not best or rival.power < best.power then best = rival end
       end
-      return { challenged = challenged, remaining = remaining }
+      slot = best and best.slot or "low"
     end
-
-    pilot.log(string.format("[contest] remaining=%d, running %d more match(es) (policy=%s)", remaining, target_matches, policy))
-
-    for i = 1, target_matches do
-      pvp = pilot.read.pvp_state()
-      local rem_now = read_live_remaining_challenges(pvp)
-      if rem_now <= 0 then
-        pilot.log("[contest] remaining reached 0; stopping.")
-        break
-      end
-
-      local target_slot = "low"
-      if policy == "min_power" and pvp.rivals and #pvp.rivals > 0 then
-        local best = pvp.rivals[1]
-        for _, r in ipairs(pvp.rivals) do
-          if (r.power or 0) < (best.power or 0) then
-            best = r
-          end
-        end
-        target_slot = best.slot or "low"
-      elseif policy == "high" or policy == "middle" or policy == "low" then
-        target_slot = policy
-      end
-
-      pilot.log(string.format("[contest] Match %d/%d (rem=%d) -> challenging rival=%s", i, target_matches, rem_now, target_slot))
-      local chal_res = pilot.act.pvp_challenge({ rival = target_slot })
-      pilot.log("[contest] pvp_challenge -> " .. tostring(chal_res and chal_res.message))
-      pilot.sleep(1000)
-      pcall(function() pilot.wait.loading_done(12000) end)
-
-      local started = false
-      for _ = 1, 8 do
-        local st_pre = pilot.state()
-        if st_pre.screen == "ContestPreparation" or st_pre.screen == "ContestTotalResult" then
-          started = true
-          break
-        end
-        local start_res = pilot.act.invoke_callback({ path = "MainButton_120px" })
-        local smsg = tostring(start_res and start_res.message or "")
-        if smsg:find("invoked") or smsg:find("clicked") then
-          pilot.log("[contest] battle start -> " .. smsg)
-          started = true
-          break
-        end
-        pilot.sleep(600)
-      end
-      if not started then
-        pilot.warn("[contest] failed to start match; aborting loop safely")
-        break
-      end
-      pilot.sleep(1200)
-      pcall(function() pilot.wait.loading_done(15000) end)
-
-      if not finish_active_contest_match() then
-        pilot.warn("[contest] did not return to pvp screen after match " .. tostring(i))
-        break
-      end
-
-      challenged = challenged + 1
-      pilot.sleep(600)
+    assert(slot == "high" or slot == "middle" or slot == "low", "Unknown rival policy")
+    if not start_match(slot) or not finish_match() then
+      pilot.warn("Contest match not verified; stopping")
+      break
     end
+    challenged = challenged + 1
+    if cfg.onlyForMission and mission.daily_done(contest_mission) then break end
+  end
 
-    local st_end = pilot.state()
-    if st_end.screen == "pvp" and not st_end.loading then
-      pilot.act.loading_hide()
-      common.goto_screen("home")
-    end
-
-    local final_rem = read_live_remaining_challenges(pilot.read.pvp_state())
-    return { challenged = challenged, remaining = final_rem }
+  local st = pilot.state()
+  if st.screen == "pvp" and not st.loading and not st.layersActive then
+    remaining = read_live_remaining_challenges(pilot.read.pvp_state())
+    nav.goto_screen("home")
+  end
+  return { challenged = challenged, remaining = remaining }
 end
 
 return M

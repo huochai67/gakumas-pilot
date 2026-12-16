@@ -1,5 +1,5 @@
 local pilot = require("pilot")
-local common = require("lib.common")
+local nav = require("lib.nav")
 
 local ALL_STEPS = {
   { value = "daily.activity_fee", label = "收取活动费" },
@@ -65,7 +65,7 @@ end
 
 M.run = function(ctx)
   local cfg = pilot.config.from_schema(M.id, M.configSchema, ctx and ctx.args)
-  common.ensure_ready()
+  nav.ensure_ready()
 
   local enabled = cfg.enabledSteps or DEFAULT_STEPS
   local steps = {}
@@ -87,13 +87,23 @@ M.run = function(ctx)
     if ok then
       summary[mod_name] = { ok = true, result = res }
     else
+      pilot.wait.change(0) -- Propagate cancellation before starting recovery.
       pilot.warn("Step " .. mod_name .. " failed: " .. tostring(res))
       summary[mod_name] = { ok = false, error = tostring(res) }
-      pcall(pilot.recover)
+      local recovered, err = pcall(pilot.recover)
+      if not recovered then
+        pilot.wait.change(0)
+        pilot.warn("Daily recovery failed: " .. tostring(err))
+      end
     end
   end
   if cfg.returnHomeAfter ~= false then
-    pcall(common.goto_screen, "home")
+    local ok, err = pcall(nav.goto_screen, "home")
+    if not ok then
+      pilot.wait.change(0)
+      pilot.warn("Could not return home: " .. tostring(err))
+      summary.returnHome = { ok = false, error = tostring(err) }
+    end
   end
   pilot.log("=== Daily routine complete ===")
   return summary

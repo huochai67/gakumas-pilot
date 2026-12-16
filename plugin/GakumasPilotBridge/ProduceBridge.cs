@@ -3119,7 +3119,7 @@ namespace GakumasPilotBridge
             foreach (var name in candidates)
             {
                 var go = GameActions.FindTarget(name);
-                if (go != null) return "shop exit: " + GameActions.InvokeButtonCallback(name);
+                if (go != null) return "shop exit: " + GameActions.InvokeButtonCallback(name).message;
             }
             return "no shop exit button found";
         }
@@ -3856,10 +3856,10 @@ namespace GakumasPilotBridge
                     return "DRINK_MAX_SHEET_OPEN";
                 if (GameActions.FindTarget("RewardGetView(Clone)") != null
                     && GameActions.FindTarget("ProduceDialogOverlay/FullScreen/OverlayButton") != null)
-                    return "acquisition: " + GameActions.InvokeButtonCallback("ProduceDialogOverlay/FullScreen/OverlayButton");
+                    return "acquisition: " + GameActions.InvokeButtonCallback("ProduceDialogOverlay/FullScreen/OverlayButton").message;
 
                 if (GameActions.FindTarget("ProducePresentSkipConfirmSheet") != null)
-                    return "skip sheet: " + GameActions.InvokeButtonCallback("SheetRoot/Buttons/ExecuteButton");
+                    return "skip sheet: " + GameActions.InvokeButtonCallback("SheetRoot/Buttons/ExecuteButton").message;
 
                 var panels = UnityEngine.Object.FindObjectsOfType<ProduceRewardPanelPresenter>();
                 if (panels != null && panels.Length > 0)
@@ -3869,14 +3869,14 @@ namespace GakumasPilotBridge
                         ? "ProduceDialogOverlay/FullScreen/OverlayButton"
                         : "ScreenCanvas/FullScreen/ScreenTouchButton";
                     if (GameActions.FindTarget(path) != null)
-                        return "reward panel: " + GameActions.InvokeButtonCallback(path);
+                        return "reward panel: " + GameActions.InvokeButtonCallback(path).message;
                 }
 
                 if (GameActions.FindTarget("ProduceCardDifferenceView(Clone)/ScreenButton") != null)
-                    return "card change: " + GameActions.InvokeButtonCallback("ProduceCardDifferenceView(Clone)/ScreenButton");
+                    return "card change: " + GameActions.InvokeButtonCallback("ProduceCardDifferenceView(Clone)/ScreenButton").message;
 
                 if (GameActions.FindTarget("VerticalAdvMenu/SkipButton") != null)
-                    return "story skip: " + GameActions.InvokeButtonCallback("VerticalAdvMenu/SkipButton");
+                    return "story skip: " + GameActions.InvokeButtonCallback("VerticalAdvMenu/SkipButton").message;
 
                 var engines = UnityEngine.Object.FindObjectsOfType<ADVEngine>();
                 int waits = 0;
@@ -3916,15 +3916,11 @@ namespace GakumasPilotBridge
                     if (touch == null || !touch.activeInHierarchy) continue;
                     string leaf = path.Substring(path.LastIndexOf('/') + 1);
                     if (!string.Equals(touch.name, leaf, StringComparison.Ordinal)) continue;
-                    string cbMsg = GameActions.InvokeButtonCallback(path);
-                    if (cbMsg != null && cbMsg.StartsWith("blocked:", StringComparison.OrdinalIgnoreCase))
-                        return cbMsg;
-                    if (cbMsg != null && cbMsg.StartsWith("no wired callback", StringComparison.OrdinalIgnoreCase))
-                    {
-                        string clickMsg = GameActions.ClickByPath(path);
-                        return "screen click: " + clickMsg;
-                    }
-                    return "screen: " + cbMsg;
+                    var callback = GameActions.InvokeButtonCallback(path);
+                    if (callback.status == "blocked") return callback.message;
+                    if (callback.status == "unavailable")
+                        return "screen click: " + GameActions.ClickByPath(path).message;
+                    return "screen: " + callback.message;
                 }
                 return "nothing to advance";
             }

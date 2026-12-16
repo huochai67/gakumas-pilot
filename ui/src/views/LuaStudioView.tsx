@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import {
   Code2,
   FolderOpen,
@@ -8,7 +8,7 @@ import {
   Terminal,
 } from "lucide-react";
 import { LuaRunOutput, ScriptEntry } from "../api";
-import { LuaEditor } from "../components/LuaEditor";
+import { LuaEditor, type LuaEditorHandle } from "../components/LuaEditor";
 import { Badge, Card, CardHeader } from "../components/ui";
 
 interface LuaStudioViewProps {
@@ -18,17 +18,22 @@ interface LuaStudioViewProps {
   dirty: boolean;
   busy: boolean;
   luaOutput: LuaRunOutput | null;
+  luaError: string | null;
+  snapshot: string | null;
+  onSnapshot: (json: string | null) => void;
   onSelectScript: (relPath: string) => void;
   onChangeCode: (next: string) => void;
-  onSave: () => Promise<void>;
+  onSave: (draftName: string) => Promise<void>;
   onRun: () => Promise<void>;
-  onEval: () => Promise<void>;
+  onEval: (code: string) => Promise<void>;
   onReloadList: () => Promise<void>;
 }
 
 const GROUP_LABELS: Record<string, string> = {
   produce: "培育与考试策略 (produce/)",
   daily: "日常自动化 (daily/)",
+  events: "限时活动 (events/)",
+  lib: "游戏标准库 (lib/)",
   types: "类型定义 (types/)",
 };
 
@@ -39,6 +44,9 @@ export function LuaStudioView({
   dirty,
   busy,
   luaOutput,
+  luaError,
+  snapshot,
+  onSnapshot,
   onSelectScript,
   onChangeCode,
   onSave,
@@ -47,6 +55,18 @@ export function LuaStudioView({
   onReloadList,
 }: LuaStudioViewProps) {
   const [outTab, setOutTab] = useState<"logs" | "json">("logs");
+  const editor = useRef<LuaEditorHandle>(null);
+  const [selected, setSelected] = useState(false);
+  const [fileError, setFileError] = useState("");
+  const [draftName, setDraftName] = useState("");
+  const offline = snapshot !== null;
+
+  const evaluate = async () => {
+    const code = selected ? editor.current?.selectedCode() : editorCode;
+    if (!code?.trim()) return;
+    setOutTab("json");
+    await onEval(code);
+  };
 
   const grouped = scripts.reduce<Record<string, ScriptEntry[]>>((acc, s) => {
     const key = s.category || "other";
@@ -54,7 +74,7 @@ export function LuaStudioView({
     return acc;
   }, {});
 
-  const groupOrder = ["produce", "daily", "types", ...Object.keys(grouped).filter((k) => !["produce", "daily", "types"].includes(k))];
+  const groupOrder = new Set(["events", "daily", "produce", "lib", ...Object.keys(grouped)]);
 
   return (
     <div className="grid h-full grid-cols-1 gap-4 lg:grid-cols-12">
@@ -75,7 +95,11 @@ export function LuaStudioView({
           }
         />
         <div className="flex-1 space-y-4 overflow-auto p-3">
-          {groupOrder.map((cat) => {
+          <button className="w-full rounded-lg border border-dashed border-indigo-400/40 px-3 py-2 text-xs text-indigo-200 hover:bg-indigo-500/10"
+            onClick={() => { setDraftName(""); onSelectScript(""); }}>
+            + 新建活动 / 调试草稿
+          </button>
+          {[...groupOrder].map((cat) => {
             const list = grouped[cat];
             if (!list || list.length === 0) return null;
             return (
@@ -112,38 +136,79 @@ export function LuaStudioView({
         <Card className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5">
           <div className="flex items-center gap-2 min-w-0">
             <Code2 className="h-4 w-4 shrink-0 text-rose-400" />
-            <span className="truncate font-mono text-xs font-medium text-zinc-200">
-              {selectedScript}
-            </span>
+            {selectedScript ? (
+              <span className="truncate font-mono text-xs font-medium text-zinc-200">{selectedScript}</span>
+            ) : (
+              <label className="flex items-center gap-1 font-mono text-xs text-zinc-300">
+                events/
+                <input className="w-32 rounded bg-black/30 px-2 py-1" aria-label="活动文件名"
+                  value={draftName} onChange={(e) => setDraftName(e.target.value)} placeholder="活动文件名" />
+                .lua
+              </label>
+            )}
             {dirty && <Badge tone="amber">未保存 · Ctrl+S</Badge>}
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <label className="flex cursor-pointer items-center gap-1.5 text-xs text-zinc-300">
+              <input type="checkbox" checked={offline} className="accent-indigo-500"
+                onChange={(e) => { setFileError(""); onSnapshot(e.target.checked ? "{}" : null); }} />
+              离线快照
+            </label>
             <button
-              onClick={onSave}
+              onClick={() => onSave(draftName)}
               className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.1] bg-white/[0.04] px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-white/[0.09]"
             >
               <Save className="h-3.5 w-3.5" /> 保存热重载
             </button>
             <button
-              disabled={busy}
-              onClick={onRun}
+              disabled={busy || offline || dirty || !selectedScript}
+              title={offline ? "离线时仅可调试选段或全文" : dirty ? "请先保存脚本" : "运行磁盘中的任务"}
+              onClick={() => { setOutTab("logs"); onRun(); }}
               className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-40"
             >
               <Play className="h-3.5 w-3.5 fill-current" /> 运行脚本
             </button>
             <button
               disabled={busy}
-              onClick={onEval}
+              onClick={evaluate}
               className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-500 disabled:opacity-40"
             >
-              <Terminal className="h-3.5 w-3.5" /> Eval 片段
+              <Terminal className="h-3.5 w-3.5" />
+              {offline ? "离线" : "Eval "}{selected ? "执行选段" : "执行全文"}
             </button>
           </div>
         </Card>
 
-        <div className="min-h-[280px] flex-1">
-          <LuaEditor value={editorCode} onChange={onChangeCode} onSave={onSave} />
+        <div className="grid min-h-[255px] flex-1 gap-3" style={{ gridTemplateColumns: offline ? "minmax(0, 2fr) minmax(210px, 1fr)" : "minmax(0, 1fr)" }}>
+          <LuaEditor key={selectedScript} ref={editor} value={editorCode} onChange={onChangeCode}
+            onSave={() => onSave(draftName)} onSelection={setSelected} />
+          {offline && (
+            <Card className="flex min-h-0 flex-col overflow-hidden">
+              <CardHeader title="snapshot" subtitle="本地 JSON · 不调用游戏、不写配置"
+                action={
+                  <label className="cursor-pointer text-xs text-indigo-300 hover:text-indigo-100">
+                    导入
+                    <input type="file" accept=".json,application/json" className="hidden"
+                      onChange={async (e) => {
+                        const file = e.target.files?.[0];
+                        e.target.value = "";
+                        if (!file) return;
+                        try {
+                          const text = await file.text();
+                          JSON.parse(text);
+                          setFileError("");
+                          onSnapshot(text);
+                        } catch (error) { setFileError(String(error)); }
+                      }} />
+                  </label>
+                } />
+              {fileError && <p className="px-3 text-xs text-rose-300">{fileError}</p>}
+              <textarea className="min-h-0 flex-1 resize-none bg-black/30 p-3 font-mono text-xs text-zinc-200"
+                aria-label="离线快照 JSON" spellCheck={false} value={snapshot}
+                onChange={(e) => { setFileError(""); onSnapshot(e.target.value); }} />
+            </Card>
+          )}
         </div>
 
         {/* Output Drawer */}
@@ -175,7 +240,7 @@ export function LuaStudioView({
             </div>
           </div>
           <pre className="flex-1 overflow-auto bg-[#080a0f] p-3 font-mono text-[11.5px] leading-relaxed text-zinc-300">
-            {!luaOutput
+            {luaError ? <span className="whitespace-pre-wrap text-rose-300">{luaError}</span> : !luaOutput
               ? "// 运行脚本或 Eval 后在此查看实时输出"
               : outTab === "logs"
                 ? luaOutput.logs.join("\n") || "(无日志)"

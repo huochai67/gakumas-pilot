@@ -6,6 +6,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use pilot_protocol::{
     BridgeEvent, BridgeHello, ExecutionBoundary, RequestMessage, ResponseMessage, WireMessage,
+    PROTOCOL_VERSION,
 };
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -77,27 +78,44 @@ impl GameBackend for BepInExTcpBackend {
     }
 
     async fn connect(&self) -> PilotResult<BridgeHello> {
+        let mut writer = self.writer.lock().await;
+        if writer.is_some() {
+            return self.last_hello().await.ok_or_else(|| {
+                PilotError::BridgeDisconnected("connection has no handshake".into())
+            });
+        }
         let stream = TcpStream::connect(&self.addr).await.map_err(|e| {
             PilotError::BridgeDisconnected(format!("connect {}: {e}", self.addr))
         })?;
         let _ = stream.set_nodelay(true);
         let (read_half, write_half) = stream.into_split();
 
-        *self.writer.lock().await = Some(write_half);
+        // Do not publish a writable connection until the bridge can enforce the
+        // requested item, currency and foreground layer on the Unity thread.
+        let mut reader = BufReader::new(read_half);
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(3), reader.read_line(&mut line))
+            .await
+            .map_err(|_| PilotError::BridgeDisconnected("bridge hello timed out".into()))??;
+        let Ok(WireMessage::Hello(hello)) = WireMessage::from_ndjson_line(&line) else {
+            return Err(PilotError::BridgeDisconnected("expected bridge hello".into()));
+        };
+        if hello.protocol_version != PROTOCOL_VERSION {
+            return Err(PilotError::BridgeDisconnected(format!(
+                "bridge protocol {}, expected {PROTOCOL_VERSION}; update GakumasPilotBridge.dll and restart the game",
+                hello.protocol_version
+            )));
+        }
+        *self.hello.write().await = Some(hello.clone());
+        *writer = Some(write_half);
         self.connected.store(true, Ordering::SeqCst);
-
-        let (hello_tx, hello_rx) = oneshot::channel::<BridgeHello>();
-        let mut hello_tx_opt = Some(hello_tx);
 
         let connected_flag = Arc::clone(&self.connected);
         let pending = Arc::clone(&self.pending);
-        let hello_store = Arc::clone(&self.hello);
         let events_tx = self.events_tx.clone();
         let writer_ref = Arc::clone(&self.writer);
 
         tokio::spawn(async move {
-            let mut reader = BufReader::new(read_half);
-            let mut line = String::new();
             loop {
                 line.clear();
                 match reader.read_line(&mut line).await {
@@ -111,12 +129,6 @@ impl GameBackend for BepInExTcpBackend {
                             continue;
                         }
                         match WireMessage::from_ndjson_line(trimmed) {
-                            Ok(WireMessage::Hello(h)) => {
-                                *hello_store.write().await = Some(h.clone());
-                                if let Some(tx) = hello_tx_opt.take() {
-                                    let _ = tx.send(h);
-                                }
-                            }
                             Ok(WireMessage::Response(resp)) => {
                                 if let Some(tx) = pending.lock().await.remove(&resp.id) {
                                     let _ = tx.send(resp);
@@ -148,17 +160,6 @@ impl GameBackend for BepInExTcpBackend {
             map.clear();
         });
 
-        // Wait briefly for the bridge's `hello` handshake (fallback if bridge connects silently).
-        let hello = match tokio::time::timeout(Duration::from_secs(3), hello_rx).await {
-            Ok(Ok(h)) => h,
-            _ => BridgeHello {
-                protocol_version: pilot_protocol::PROTOCOL_VERSION,
-                plugin_version: "unknown".into(),
-                app_version: String::new(),
-                master_hash: String::new(),
-                pid: 0,
-            },
-        };
         Ok(hello)
     }
 
@@ -229,6 +230,39 @@ impl GameBackend for BepInExTcpBackend {
 
     fn subscribe_events(&self) -> broadcast::Receiver<BridgeEvent> {
         self.events_tx.subscribe()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn handshake_rejects_unversioned_and_incompatible_bridges_before_any_actions() {
+        for version in [None, Some(1), Some(PROTOCOL_VERSION)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let backend = BepInExTcpBackend::new(listener.local_addr().unwrap().to_string());
+            let server = async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                if let Some(version) = version {
+                    let line = WireMessage::Hello(BridgeHello {
+                        protocol_version: version, plugin_version: "test".into(),
+                        app_version: String::new(), master_hash: String::new(), pid: 1,
+                    }).to_ndjson_line().unwrap();
+                    stream.write_all(line.as_bytes()).await.unwrap();
+                } else {
+                    stream.shutdown().await.unwrap();
+                }
+                stream
+            };
+            let (result, _stream) = tokio::join!(backend.connect(), server);
+            assert_eq!(result.is_ok(), version == Some(PROTOCOL_VERSION));
+            assert_eq!(backend.is_connected(), result.is_ok());
+            if result.is_err() {
+                assert!(matches!(backend.call("sheet_confirm", json!({}), 1).await,
+                    Err(PilotError::BridgeDisconnected(_))));
+            }
+        }
     }
 }
 

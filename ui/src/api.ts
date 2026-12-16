@@ -8,6 +8,7 @@ export interface GameSnapshot {
   screenState?: string | null;
   topLayer?: string | null;
   layersActive?: boolean | null;
+  sheetReady?: boolean | null;
   loading?: boolean | null;
   errorSheetActive?: boolean | null;
   advActive?: boolean | null;
@@ -152,16 +153,6 @@ export interface ConfigFieldSchema {
   options: ConfigFieldOption[];
 }
 
-export interface ScriptUiDescriptor {
-  title: string;
-  subtitle?: string | null;
-  icon?: string | null;
-  placement?: string | null;
-  pollMs?: number | null;
-  liveReaders?: string[];
-  order?: number | null;
-}
-
 export interface ScriptManifest {
   id: string;
   name: string;
@@ -171,115 +162,16 @@ export interface ScriptManifest {
   configNamespace: string;
   configSchema: ConfigFieldSchema[];
   configDefaults: Record<string, unknown>;
-  ui?: ScriptUiDescriptor | null;
 }
 
-export interface SduiPillItem {
-  text: string;
-  sub?: string;
-  tone?: string;
-  highlight?: boolean;
-  muted?: boolean;
-  action?: string;
-  payload?: Record<string, unknown>;
-  openLua?: string;
-}
-
-export interface SduiTileItem {
-  title: string;
-  subtitle?: string;
-  tag?: string;
-  tone?: string;
-  badges?: { text: string; tone?: string }[];
-  muted?: boolean;
-  strikethrough?: boolean;
-  highlight?: boolean;
-  action?: string;
-  payload?: Record<string, unknown>;
-}
-
-export interface SduiStaminaChartStep {
-  stepNumber?: number;
-  stepType?: string;
-  kind?: string;
-  shortLabel?: string;
-  startStamina?: number;
-  endStamina?: number;
-  imm?: number;
-}
-
-export interface SduiStaminaChartCandidate {
-  stepType: string;
-  kind?: string;
-  label?: string;
-  q?: number;
-  imm?: number;
-  pen?: number;
-  nextStamina?: number;
-  deltaStamina?: number;
-  chosen?: boolean;
-}
-
-export interface SduiNode {
-  type: string;
-  title?: string;
-  subtitle?: string;
-  text?: string;
-  label?: string;
-  value?: unknown;
-  sub?: string;
-  tone?: "neutral" | "emerald" | "rose" | "amber" | "sky" | "indigo" | "violet" | string;
-  columns?: number;
-  gap?: number;
-  action?: string;
-  payload?: Record<string, unknown>;
-  needsGame?: boolean;
-  exclusive?: boolean;
-  disabled?: boolean;
-  placeholder?: string;
-  checked?: boolean;
-  options?: ConfigFieldOption[];
-  badges?: { text: string; tone?: string }[];
-  rows?: SduiNode[];
-  items?: SduiNode[];
-  pills?: SduiPillItem[];
-  tiles?: SduiTileItem[];
-  columnsSpec?: { key: string; label: string }[];
-  children?: SduiNode[];
-  badge?: string;
-  actionLabel?: string;
-  min?: number;
-  max?: number;
-  step?: number;
-  unit?: string;
-  leftSpan?: number;
-  rightSpan?: number;
-  left?: SduiNode;
-  right?: SduiNode;
-  emptyText?: string;
-  rightText?: string;
-  openLua?: string;
-  maxStamina?: number;
-  currentStamina?: number;
-  targetStamina?: number;
-  dangerStamina?: number;
-  endsWithExam?: boolean;
-  remainRefreshCount?: number | null;
-  plannedRefreshes?: number;
-  dpValue?: number;
-  steps?: SduiStaminaChartStep[];
-  candidates?: SduiStaminaChartCandidate[];
-}
-
-export interface UiActionOutput {
-  script: string;
-  action: string;
-  logs: string[];
-  result: unknown;
-  message?: string | null;
-  tone?: string | null;
-  openLua?: string | null;
-  uiTree?: SduiNode | null;
+export interface TaskViewProps {
+  manifest: ScriptManifest;
+  connected: boolean;
+  busy: boolean;
+  onRefreshStatus: () => Promise<void>;
+  onOpenConfig: (relPath: string) => void;
+  onOpenLua?: (relPath: string) => void;
+  notify: (msg: string, level?: "info" | "success" | "error") => void;
 }
 
 export const api = {
@@ -295,24 +187,12 @@ export const api = {
     invoke<void>("save_script_config", { namespace, value }),
   resetScriptConfig: (namespace: string, defaults?: Record<string, unknown>) =>
     invoke<Record<string, unknown>>("reset_script_config", { namespace, defaults }),
-  renderScriptUi: (relPath: string) => invoke<SduiNode>("render_script_ui", { relPath }),
-  invokeScriptUiAction: (
-    relPath: string,
-    action: string,
-    payload?: Record<string, unknown>,
-    exclusive?: boolean,
-    confirmDanger?: boolean,
-  ) =>
-    invoke<UiActionOutput>("invoke_script_ui_action", {
-      relPath,
-      action,
-      payload,
-      exclusive,
-      confirmDanger,
-    }),
+  readLive: (method: string) => invoke<unknown>("read_live", { method }),
+  evalOffline: (code: string, snapshot: unknown) =>
+    invoke<LuaRunOutput>("eval_offline", { code, snapshot }),
   readScript: (relPath: string) => invoke<string>("read_script", { relPath }),
-  saveScript: (relPath: string, content: string) =>
-    invoke<void>("save_script", { relPath, content }),
+  saveScript: (relPath: string, content: string, createNew: boolean) =>
+    invoke<void>("save_script", { relPath, content, createNew }),
   runScript: (script: string, args?: unknown, confirmDanger?: boolean) =>
     invoke<LuaRunOutput>("run_script", { script, args, confirmDanger }),
   evalLua: (code: string, confirmDanger?: boolean) =>

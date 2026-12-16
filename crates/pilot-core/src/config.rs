@@ -87,7 +87,7 @@ pub struct PilotConfig {
     pub safety: SafetyConfig,
     pub launch: LaunchConfig,
     pub schedule: ScheduleConfig,
-    /// Show developer tools (`Lua 策略台`, `事件 & 原语`) in the desktop GUI.
+    /// Show developer tools (`Lua 策略台`, `游戏检查器`) in the desktop GUI.
     pub developer_mode: bool,
 }
 

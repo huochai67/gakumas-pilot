@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub const PROTOCOL_VERSION: u32 = 1;
+// v2 requires structured daily actions and target-bound confirmations.
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Execution boundary reported by the bridge for every command response.
 ///

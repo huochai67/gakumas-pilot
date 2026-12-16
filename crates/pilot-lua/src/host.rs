@@ -1,10 +1,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{Local, Timelike};
-use mlua::{Lua, LuaSerdeExt, MultiValue, Result as LuaResult, Table, Value as LuaValue};
+use mlua::{Lua, LuaOptions, LuaSerdeExt, MultiValue, Result as LuaResult, StdLib, Table, Value as LuaValue};
 use pilot_core::{ExamSolveRequest, LiveExamStepOptions, PilotEngine, PilotError, PilotResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -54,24 +54,6 @@ pub struct ConfigFieldSchema {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ScriptUiDescriptor {
-    pub title: String,
-    #[serde(default)]
-    pub subtitle: Option<String>,
-    #[serde(default)]
-    pub icon: Option<String>,
-    #[serde(default)]
-    pub placement: Option<String>,
-    #[serde(default)]
-    pub poll_ms: Option<u64>,
-    #[serde(default)]
-    pub live_readers: Vec<String>,
-    #[serde(default)]
-    pub order: Option<i32>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct ScriptManifest {
     pub id: String,
     pub name: String,
@@ -84,8 +66,6 @@ pub struct ScriptManifest {
     pub config_schema: Vec<ConfigFieldSchema>,
     #[serde(default)]
     pub config_defaults: Value,
-    #[serde(default)]
-    pub ui: Option<ScriptUiDescriptor>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -94,19 +74,6 @@ pub struct LuaRunOutput {
     pub script: String,
     pub logs: Vec<String>,
     pub result: Value,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UiActionOutput {
-    pub script: String,
-    pub action: String,
-    pub logs: Vec<String>,
-    pub result: Value,
-    pub message: Option<String>,
-    pub tone: Option<String>,
-    pub open_lua: Option<String>,
-    pub ui_tree: Option<Value>,
 }
 
 /// Runs hot-editable Lua 5.4 scripts and ad-hoc debug snippets on top of `PilotEngine`.
@@ -200,25 +167,34 @@ impl LuaRunner {
         )
         .map_err(|e| PilotError::Other(format!("register pilot module: {e}")))?;
 
-        // Register `require("pilot")` and also bind global `pilot` for fast snippet debugging.
-        let loaded: Table = lua
-            .globals()
-            .get::<Table>("package")
-            .and_then(|p| p.get::<Table>("loaded"))
-            .map_err(|e| PilotError::Other(e.to_string()))?;
-        loaded
-            .set("pilot", pilot_mod.clone())
-            .map_err(|e| PilotError::Other(e.to_string()))?;
-        lua.globals()
-            .set("pilot", pilot_mod)
-            .map_err(|e| PilotError::Other(e.to_string()))?;
+        register_pilot_global(&lua, pilot_mod)?;
+        let failure = |err: mlua::Error| {
+            // Capture Lua's traceback before mapping guard/handoff errors back to their typed codes.
+            let detail = format!("{label}: {err}");
+            let err = map_lua_err(err);
+            let state = self.engine.state_store();
+            let _ = self.engine.tracer().record_step(
+                "lua", "script_error", json!({"script": label}), false, 0,
+                &state.current(), Some(err.code().into()), detail.clone(),
+            );
+            if !matches!(err, PilotError::Cancelled) {
+                let _ = self.engine.tracer().record_incident(
+                    &detail, &state.recent_snapshots(), &state.recent_events(), None,
+                );
+            }
+            err
+        };
 
-        let chunk_val: LuaValue = lua
-            .load(code)
-            .set_name(label)
-            .eval_async()
-            .await
-            .map_err(map_lua_err)?;
+        // mlua's REPL prepends `return `, allowing Lua to optimize away the
+        // caller of a bare async action. Parentheses retain its source line.
+        // Only retry compilation, never execution of a submitted command.
+        let chunk = if invoke_module_run {
+            lua.load(code).set_name(label).into_function()
+        } else {
+            lua.load(format!("return ({code}\n)")).set_name(label).into_function()
+                .or_else(|_| lua.load(code).set_name(label).into_function())
+        }.map_err(failure)?;
+        let chunk_val: LuaValue = chunk.call_async(()).await.map_err(failure)?;
 
         let final_val = if invoke_module_run {
             if let LuaValue::Table(ref tbl) = chunk_val {
@@ -226,10 +202,7 @@ impl LuaRunner {
                     let ctx = lua
                         .to_value(&json!({ "args": args, "script": label }))
                         .map_err(map_lua_err)?;
-                    run_fn
-                        .call_async::<LuaValue>(ctx)
-                        .await
-                        .map_err(map_lua_err)?
+                    run_fn.call_async::<LuaValue>(ctx).await.map_err(failure)?
                 } else {
                     chunk_val
                 }
@@ -240,17 +213,34 @@ impl LuaRunner {
             chunk_val
         };
 
-        let result_json = serde_json::to_value(&final_val).unwrap_or(Value::Null);
-        let collected_logs = logs.lock().unwrap().clone();
-        Ok(LuaRunOutput {
-            script: label.to_string(),
-            logs: collected_logs,
-            result: result_json,
-        })
+        Ok(output(label, &logs, &final_val))
     }
 
-    /// Statically discovers manifests (`id`, `name`, `configSchema`, `ui`) from all Lua scripts
-    /// under `scripts_dir` using an offline, bridge-less sandbox VM.
+    /// Evaluate a strategy against captured data, never against the running game.
+    pub fn eval_offline(&self, code: &str, snapshot: &Value) -> PilotResult<LuaRunOutput> {
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        let lua = self.local_vm(Arc::clone(&logs))?;
+        lua.globals().set("snapshot", lua.to_value(snapshot).map_err(map_lua_err)?)
+            .map_err(map_lua_err)?;
+        let value: LuaValue = lua.load(code).set_name("<offline>").eval().map_err(map_lua_err)?;
+        Ok(output("<offline>", &logs, &value))
+    }
+
+    fn local_vm(&self, logs: Arc<Mutex<Vec<String>>>) -> PilotResult<Lua> {
+        let libs = StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::UTF8
+            | StdLib::COROUTINE | StdLib::PACKAGE;
+        let lua = Lua::new_with(libs, LuaOptions::default()).map_err(map_lua_err)?;
+        for name in ["dofile", "loadfile"] {
+            lua.globals().set(name, LuaValue::Nil).map_err(map_lua_err)?;
+        }
+        configure_package_path(&lua, &self.scripts_dir).map_err(map_lua_err)?;
+        let module = build_base_module(&lua, Arc::clone(&self.config_store), logs, false)
+            .map_err(map_lua_err)?;
+        register_pilot_global(&lua, module)?;
+        Ok(lua)
+    }
+
+    /// Only runnable modules appear in the task list. Helpers remain editable in Studio.
     pub fn discover_manifests(&self) -> PilotResult<Vec<ScriptManifest>> {
         let entries = self.list_scripts()?;
         let mut manifests = Vec::new();
@@ -272,13 +262,7 @@ impl LuaRunner {
 
     fn inspect_script_manifest(&self, entry: &ScriptEntry) -> PilotResult<Option<ScriptManifest>> {
         let source = fs::read_to_string(&entry.abs_path)?;
-        let lua = Lua::new();
-        let logs = Arc::new(Mutex::new(Vec::<String>::new()));
-        configure_package_path(&lua, &self.scripts_dir)
-            .map_err(|e| PilotError::Other(format!("lua package.path: {e}")))?;
-        let pilot_mod = build_local_pilot_module(&lua, Arc::clone(&self.config_store), logs)
-            .map_err(|e| PilotError::Other(format!("register local pilot: {e}")))?;
-        register_pilot_global(&lua, pilot_mod)?;
+        let lua = self.local_vm(Arc::new(Mutex::new(Vec::new())))?;
 
         let chunk_val: LuaValue = lua
             .load(&source)
@@ -290,23 +274,10 @@ impl LuaRunner {
             return Ok(None);
         };
 
-        let id = tbl
-            .get::<Option<String>>("id")
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        let has_schema = tbl
-            .get::<LuaValue>("configSchema")
-            .map(|v| matches!(v, LuaValue::Table(_)))
-            .unwrap_or(false);
-        let has_ui = tbl
-            .get::<LuaValue>("ui")
-            .map(|v| matches!(v, LuaValue::Table(_)))
-            .unwrap_or(false);
-
-        if id.is_empty() && !has_schema && !has_ui {
+        if tbl.get::<mlua::Function>("run").is_err() {
             return Ok(None);
         }
+        let id = tbl.get::<Option<String>>("id").map_err(map_lua_err)?.unwrap_or_default();
 
         let effective_id = if id.is_empty() {
             entry
@@ -333,48 +304,6 @@ impl LuaRunner {
             _ => (Vec::new(), Value::Object(Map::new())),
         };
 
-        let ui = match tbl.get::<LuaValue>("ui") {
-            Ok(LuaValue::Table(utbl)) => {
-                let has_render = utbl.get::<mlua::Function>("render").is_ok();
-                if has_render {
-                    let title = utbl
-                        .get::<Option<String>>("title")
-                        .ok()
-                        .flatten()
-                        .unwrap_or_else(|| name.clone());
-                    let subtitle = utbl.get::<Option<String>>("subtitle").ok().flatten();
-                    let icon = utbl.get::<Option<String>>("icon").ok().flatten();
-                    let placement = utbl
-                        .get::<Option<String>>("placement")
-                        .ok()
-                        .flatten()
-                        .or_else(|| Some("sidebar".to_string()));
-                    let poll_ms = utbl.get::<Option<u64>>("pollMs").ok().flatten();
-                    let order = utbl.get::<Option<i32>>("order").ok().flatten();
-                    let mut live_readers = Vec::new();
-                    if let Ok(LuaValue::Table(rtbl)) = utbl.get::<LuaValue>("liveReaders") {
-                        for rv in rtbl.sequence_values::<String>().flatten() {
-                            if is_allowed_ui_reader(&rv) {
-                                live_readers.push(rv);
-                            }
-                        }
-                    }
-                    Some(ScriptUiDescriptor {
-                        title,
-                        subtitle,
-                        icon,
-                        placement,
-                        poll_ms,
-                        live_readers,
-                        order,
-                    })
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        };
-
         Ok(Some(ScriptManifest {
             id: effective_id,
             name,
@@ -384,309 +313,16 @@ impl LuaRunner {
             config_namespace,
             config_schema,
             config_defaults,
-            ui,
         }))
     }
-
-    /// Renders a Mode-2 script SDUI tree in an offline, fast, bridge-less Lua VM.
-    /// When `connected == true` and the script declares allowlisted `ui.liveReaders`,
-    /// Rust fetches those read-only snapshots concurrently before invoking `ui.render(ctx)`.
-    pub async fn render_script_ui(
-        &self,
-        rel_or_abs: &str,
-        snapshot: Value,
-        connected: bool,
-        busy: bool,
-    ) -> PilotResult<Value> {
-        let path = resolve_script_path(&self.scripts_dir, rel_or_abs)?;
-        let source = fs::read_to_string(&path)?;
-        let label = path
-            .strip_prefix(&self.scripts_dir)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .replace('\\', "/");
-
-        // Pre-scan declared liveReaders synchronously so we can await bridge reads
-        // concurrently (bounded by a 3.5s wall-clock cap) without holding a non-Send Lua VM across `.await`.
-        let readers = self.extract_ui_live_readers(&source, &label);
-        let mut live_map = Map::new();
-        if connected && !readers.is_empty() {
-            let mut set = tokio::task::JoinSet::new();
-            for method in readers {
-                let engine = Arc::clone(&self.engine);
-                set.spawn(async move {
-                    let res = engine
-                        .call(&method, json!({}), 3_000, false, "ui-render")
-                        .await;
-                    (method, res)
-                });
-            }
-            let _ = tokio::time::timeout(Duration::from_millis(3_500), async {
-                while let Some(joined) = set.join_next().await {
-                    if let Ok((method, Ok(val))) = joined {
-                        live_map.insert(method, val);
-                    }
-                }
-            })
-            .await;
-            set.abort_all();
-        }
-        let exam_session = serde_json::to_value(self.engine.exam_session_info())
-            .unwrap_or(Value::Null);
-        let scripts_list = self
-            .list_scripts()
-            .ok()
-            .and_then(|v| serde_json::to_value(v).ok())
-            .unwrap_or_else(|| json!([]));
-
-        let lua = Lua::new();
-        let logs = Arc::new(Mutex::new(Vec::<String>::new()));
-        configure_package_path(&lua, &self.scripts_dir)
-            .map_err(|e| PilotError::Other(format!("lua package.path: {e}")))?;
-        let pilot_mod = build_local_pilot_module(&lua, Arc::clone(&self.config_store), logs)
-            .map_err(|e| PilotError::Other(format!("register local pilot: {e}")))?;
-        register_pilot_global(&lua, pilot_mod)?;
-
-        let chunk_val: LuaValue = lua.load(&source).set_name(&label).eval().map_err(map_lua_err)?;
-        let LuaValue::Table(tbl) = chunk_val else {
-            return Err(PilotError::Other(format!(
-                "script '{label}' did not return a module table"
-            )));
-        };
-
-        let ui_tbl = tbl
-            .get::<Table>("ui")
-            .map_err(|_| PilotError::Other(format!("script '{label}' does not define ui")))?;
-        let render_fn = ui_tbl
-            .get::<mlua::Function>("render")
-            .map_err(|_| PilotError::Other(format!("script '{label}' ui has no render()")))?;
-
-        let cfg_val = self.load_module_config(&tbl, &label)?;
-        let ctx = lua
-            .to_value(&json!({
-                "script": label,
-                "config": cfg_val,
-                "snapshot": snapshot,
-                "connected": connected,
-                "busy": busy,
-                "live": Value::Object(live_map),
-                "examSession": exam_session,
-                "scripts": scripts_list,
-            }))
-            .map_err(map_lua_err)?;
-
-        let tree_val: LuaValue = render_fn.call(ctx).map_err(map_lua_err)?;
-        let mut tree_json = serde_json::to_value(&tree_val).unwrap_or(Value::Null);
-        normalize_sdui_tree(&mut tree_json);
-        Ok(tree_json)
-    }
-
-    fn extract_ui_live_readers(&self, source: &str, label: &str) -> Vec<String> {
-        let mut out = Vec::new();
-        let lua = Lua::new();
-        let logs = Arc::new(Mutex::new(Vec::<String>::new()));
-        if configure_package_path(&lua, &self.scripts_dir).is_err() {
-            return out;
-        }
-        let Ok(pilot_mod) = build_local_pilot_module(&lua, Arc::clone(&self.config_store), logs)
-        else {
-            return out;
-        };
-        if register_pilot_global(&lua, pilot_mod).is_err() {
-            return out;
-        }
-        if let Ok(LuaValue::Table(tbl)) = lua.load(source).set_name(label).eval::<LuaValue>() {
-            if let Ok(LuaValue::Table(utbl)) = tbl.get::<LuaValue>("ui") {
-                if let Ok(LuaValue::Table(rtbl)) = utbl.get::<LuaValue>("liveReaders") {
-                    for rv in rtbl.sequence_values::<String>().flatten() {
-                        if is_allowed_ui_reader(&rv) && !out.contains(&rv) {
-                            out.push(rv);
-                        }
-                    }
-                }
-            }
-        }
-        out
-    }
-
-    /// Executes a Mode-2 `ui.on_action(ctx, action, payload)` callback with full guarded `pilot.*`
-    /// capabilities, then re-renders the updated SDUI tree in one round-trip.
-    pub async fn invoke_script_ui_action(
-        &self,
-        rel_or_abs: &str,
-        action: &str,
-        payload: Value,
-        confirm_danger: bool,
-        snapshot: Value,
-        connected: bool,
-    ) -> PilotResult<UiActionOutput> {
-        let path = resolve_script_path(&self.scripts_dir, rel_or_abs)?;
-        let source = fs::read_to_string(&path)?;
-        let label = path
-            .strip_prefix(&self.scripts_dir)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .replace('\\', "/");
-
-        let lua = Lua::new();
-        let logs = Arc::new(Mutex::new(Vec::<String>::new()));
-        configure_package_path(&lua, &self.scripts_dir)
-            .map_err(|e| PilotError::Other(format!("lua package.path: {e}")))?;
-
-        let pilot_mod = build_pilot_module(
-            &lua,
-            Arc::clone(&self.engine),
-            Arc::clone(&self.config_store),
-            Arc::clone(&logs),
-            confirm_danger,
-        )
-        .map_err(|e| PilotError::Other(format!("register pilot module: {e}")))?;
-        register_pilot_global(&lua, pilot_mod)?;
-
-        let chunk_val: LuaValue = lua
-            .load(&source)
-            .set_name(&label)
-            .eval_async()
-            .await
-            .map_err(map_lua_err)?;
-        let LuaValue::Table(tbl) = chunk_val else {
-            return Err(PilotError::Other(format!(
-                "script '{label}' did not return a module table"
-            )));
-        };
-
-        let ui_tbl = tbl
-            .get::<Table>("ui")
-            .map_err(|_| PilotError::Other(format!("script '{label}' does not define ui")))?;
-        let on_action_fn = ui_tbl.get::<mlua::Function>("on_action").map_err(|_| {
-            PilotError::Other(format!("script '{label}' ui has no on_action()"))
-        })?;
-
-        let cfg_val = self.load_module_config(&tbl, &label)?;
-        let ctx = lua
-            .to_value(&json!({
-                "script": label,
-                "config": cfg_val,
-                "snapshot": snapshot,
-                "connected": connected,
-                "args": payload,
-            }))
-            .map_err(map_lua_err)?;
-        let payload_lua = lua.to_value(&payload).map_err(map_lua_err)?;
-
-        let action_res: LuaValue = on_action_fn
-            .call_async::<LuaValue>((ctx, action.to_string(), payload_lua))
-            .await
-            .map_err(map_lua_err)?;
-        let result_json = serde_json::to_value(&action_res).unwrap_or(Value::Null);
-        let message = result_json
-            .get("message")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-        let tone = result_json
-            .get("tone")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-        let open_lua = result_json
-            .get("openLua")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-
-        let fresh_snap = serde_json::to_value(self.engine.state_store().current())
-            .unwrap_or(Value::Null);
-        let ui_tree = self
-            .render_script_ui(&label, fresh_snap, connected, false)
-            .await
-            .ok();
-        let collected_logs = logs.lock().unwrap().clone();
-
-        Ok(UiActionOutput {
-            script: label,
-            action: action.to_string(),
-            logs: collected_logs,
-            result: result_json,
-            message,
-            tone,
-            open_lua,
-            ui_tree,
-        })
-    }
-
-    fn load_module_config(&self, tbl: &Table, label: &str) -> PilotResult<Value> {
-        let id = tbl
-            .get::<Option<String>>("id")
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| label.trim_end_matches(".lua").replace('/', "."));
-        let ns = tbl
-            .get::<Option<String>>("configNamespace")
-            .ok()
-            .flatten()
-            .unwrap_or(id);
-        let defaults = match tbl.get::<LuaValue>("configSchema") {
-            Ok(LuaValue::Table(stbl)) => {
-                let (_, defs) = parse_schema_table(&stbl)?;
-                Some(defs)
-            }
-            _ => None,
-        };
-        self.config_store
-            .load_merged(&ns, defaults.as_ref(), None, false)
-    }
 }
 
-fn normalize_sdui_tree(val: &mut Value) {
-    const ARRAY_KEYS: &[&str] = &[
-        "children",
-        "items",
-        "tiles",
-        "pills",
-        "badges",
-        "options",
-        "rows",
-        "columnsSpec",
-        "steps",
-        "candidates",
-    ];
-    match val {
-        Value::Object(map) => {
-            for (k, v) in map.iter_mut() {
-                if ARRAY_KEYS.contains(&k.as_str()) {
-                    if let Value::Object(m) = v {
-                        if m.is_empty() {
-                            *v = Value::Array(Vec::new());
-                            continue;
-                        }
-                    }
-                }
-                normalize_sdui_tree(v);
-            }
-        }
-        Value::Array(arr) => {
-            for item in arr.iter_mut() {
-                normalize_sdui_tree(item);
-            }
-        }
-        _ => {}
+fn output(label: &str, logs: &Mutex<Vec<String>>, value: &LuaValue) -> LuaRunOutput {
+    LuaRunOutput {
+        script: label.into(),
+        logs: std::mem::take(&mut *logs.lock().unwrap()),
+        result: serde_json::to_value(value).unwrap_or(Value::Null),
     }
-}
-
-fn is_allowed_ui_reader(method: &str) -> bool {
-    matches!(
-        method,
-        "produce_state"
-            | "produce_catalog"
-            | "produce_prepare_state"
-            | "produce_schedule"
-            | "produce_options"
-            | "produce_drink_max"
-            | "exam_state"
-            | "daily_state"
-            | "club_state"
-            | "pvp_state"
-            | "capsule_state"
-            | "account"
-    )
 }
 
 fn register_pilot_global(lua: &Lua, pilot_mod: Table) -> PilotResult<()> {
@@ -720,34 +356,7 @@ fn build_pilot_module(
     logs: Arc<Mutex<Vec<String>>>,
     default_confirm: bool,
 ) -> LuaResult<Table> {
-    let m = lua.create_table()?;
-    m.set("config", build_config_table(lua, config_store)?)?;
-
-    // Logging
-    {
-        let logs_c = Arc::clone(&logs);
-        m.set(
-            "log",
-            lua.create_function(move |_, args: MultiValue| {
-                let msg = join_lua_args(args);
-                info!(target: "lua", "{msg}");
-                logs_c.lock().unwrap().push(msg);
-                Ok(())
-            })?,
-        )?;
-    }
-    {
-        let logs_c = Arc::clone(&logs);
-        m.set(
-            "warn",
-            lua.create_function(move |_, args: MultiValue| {
-                let msg = format!("[WARN] {}", join_lua_args(args));
-                warn!(target: "lua", "{msg}");
-                logs_c.lock().unwrap().push(msg);
-                Ok(())
-            })?,
-        )?;
-    }
+    let m = build_base_module(lua, config_store, logs, true)?;
 
     // Local observations only: never RPCs or parameters of a game action.
     for (name, method) in [
@@ -816,7 +425,7 @@ fn build_pilot_module(
                     let eng = Arc::clone(&eng);
                     async move {
                         let p = match params {
-                            Some(v) => serde_json::to_value(&v).unwrap_or(json!({})),
+                            Some(v) => serde_json::to_value(&v).map_err(mlua::Error::external)?,
                             None => json!({}),
                         };
                         let timeout_ms = opts
@@ -883,24 +492,18 @@ fn build_pilot_module(
         )?;
     }
 
-    // pilot.time
-    let time_tbl = lua.create_table()?;
-    time_tbl.set(
-        "now_local",
-        lua.create_function(|lua, ()| {
-            let now = Local::now();
-            lua.to_value(&json!({
-                "hour": now.hour(),
-                "minute": now.minute(),
-                "second": now.second(),
-                "timestampMs": now.timestamp_millis(),
-            }))
-        })?,
-    )?;
-    m.set("time", time_tbl)?;
-
     // pilot.wait
     let wait_tbl = lua.create_table()?;
+    {
+        let eng = Arc::clone(&engine);
+        wait_tbl.set(
+            "change",
+            lua.create_async_function(move |_, timeout_ms: u64| {
+                let eng = Arc::clone(&eng);
+                async move { eng.wait_change(timeout_ms).await.map_err(mlua::Error::external) }
+            })?,
+        )?;
+    }
     {
         let eng = Arc::clone(&engine);
         wait_tbl.set(
@@ -1008,65 +611,9 @@ fn build_pilot_module(
     }
     m.set("nav", nav_tbl)?;
 
-    // pilot.read (typed convenience wrappers)
-    let read_tbl = lua.create_table()?;
-    for method in [
-        "account",
-        "item_list",
-        "daily_state",
-        "shop_list",
-        "exchange_list",
-        "exchange_items",
-        "mission_list",
-        "gift_list",
-        "pvp_state",
-        "club_state",
-        "capsule_state",
-        "support_list",
-        "layout",
-        "find",
-        "produce_state",
-        "produce_catalog",
-        "produce_prepare_state",
-        "produce_schedule",
-        "produce_options",
-        "produce_event",
-        "produce_reward",
-        "produce_shop",
-        "produce_outing",
-        "produce_cards",
-        "produce_drink_max",
-        "exam_state",
-        "exam_hand",
-        "exam_forecast",
-        "exam_result",
-    ] {
-        let eng = Arc::clone(&engine);
-        let mname = method.to_string();
-        read_tbl.set(
-            method,
-            lua.create_async_function(move |lua, params: Option<LuaValue>| {
-                let eng = Arc::clone(&eng);
-                let mname = mname.clone();
-                async move {
-                    let p = match params {
-                        Some(v) => serde_json::to_value(&v).unwrap_or(json!({})),
-                        None => json!({}),
-                    };
-                    let v = eng
-                        .call(&mname, p, 10_000, false, "lua")
-                        .await
-                        .map_err(mlua::Error::external)?;
-                    lua.to_value(&v)
-                }
-            })?,
-        )?;
-    }
-    m.set("read", read_tbl)?;
+    m.set("read", bridge_methods(lua, &engine, pilot_core::guard::READ_METHODS, 10_000, false)?)?;
 
-    // pilot.act (guarded write convenience wrappers)
-    let act_tbl = lua.create_table()?;
-    for method in [
+    let actions = &[
         "click_path",
         "tap_path",
         "invoke_callback",
@@ -1074,7 +621,6 @@ fn build_pilot_module(
         "sheet_confirm",
         "sheet_close",
         "loading_hide",
-        "adv",
         "daily_collect_money",
         "work_select",
         "work_start",
@@ -1084,7 +630,6 @@ fn build_pilot_module(
         "shop_buy_item",
         "exchange_enter",
         "exchange_buy",
-        "exchange_reset",
         "pvp_enter",
         "pvp_auto_set",
         "pvp_challenge",
@@ -1115,29 +660,8 @@ fn build_pilot_module(
         "exam_drink",
         "exam_end_turn",
         "exam_select_cards",
-    ] {
-        let eng = Arc::clone(&engine);
-        let mname = method.to_string();
-        act_tbl.set(
-            method,
-            lua.create_async_function(move |lua, params: Option<LuaValue>| {
-                let eng = Arc::clone(&eng);
-                let mname = mname.clone();
-                async move {
-                    let p = match params {
-                        Some(v) => serde_json::to_value(&v).unwrap_or(json!({})),
-                        None => json!({}),
-                    };
-                    let v = eng
-                        .call(&mname, p, 12_000, default_confirm, "lua")
-                        .await
-                        .map_err(mlua::Error::external)?;
-                    lua.to_value(&v)
-                }
-            })?,
-        )?;
-    }
-    m.set("act", act_tbl)?;
+    ];
+    m.set("act", bridge_methods(lua, &engine, actions, 12_000, default_confirm)?)?;
 
     // pilot.solver (direct gakumas-engine seedlock-fast / open-gnrpa + stateful ExamSession)
     let solver_tbl = lua.create_table()?;
@@ -1248,7 +772,33 @@ fn parse_live_exam_step_options(opts_val: Option<LuaValue>) -> LuaResult<LiveExa
     }
 }
 
-fn build_config_table(lua: &Lua, store: Arc<ScriptConfigStore>) -> LuaResult<Table> {
+fn bridge_methods(
+    lua: &Lua,
+    engine: &Arc<PilotEngine>,
+    methods: &[&'static str],
+    timeout_ms: u64,
+    confirm: bool,
+) -> LuaResult<Table> {
+    let table = lua.create_table()?;
+    for &method in methods {
+        let engine = Arc::clone(engine);
+        table.set(method, lua.create_async_function(move |lua, params: Option<LuaValue>| {
+            let engine = Arc::clone(&engine);
+            async move {
+                let params = match params {
+                    Some(v) => serde_json::to_value(&v).map_err(mlua::Error::external)?,
+                    None => json!({}),
+                };
+                let value = engine.call(method, params, timeout_ms, confirm, "lua")
+                    .await.map_err(mlua::Error::external)?;
+                lua.to_value(&value)
+            }
+        })?)?;
+    }
+    Ok(table)
+}
+
+fn build_config_table(lua: &Lua, store: Arc<ScriptConfigStore>, writable: bool) -> LuaResult<Table> {
     let tbl = lua.create_table()?;
 
     // pilot.config.load(namespace, defaults?, args_override?)
@@ -1272,7 +822,7 @@ fn build_config_table(lua: &Lua, store: Arc<ScriptConfigStore>) -> LuaResult<Tab
                         Some(v) => Some(serde_json::to_value(&v).unwrap_or(json!({}))),
                     };
                     let val = st
-                        .load_merged(&ns, defs_json.as_ref(), args_json.as_ref(), true)
+                        .load_merged(&ns, defs_json.as_ref(), args_json.as_ref(), writable)
                         .map_err(mlua::Error::external)?;
                     lua.to_value(&val)
                 },
@@ -1294,7 +844,7 @@ fn build_config_table(lua: &Lua, store: Arc<ScriptConfigStore>) -> LuaResult<Tab
                         Some(v) => Some(serde_json::to_value(&v).unwrap_or(json!({}))),
                     };
                     let val = st
-                        .load_merged(&ns, Some(&defs), args_json.as_ref(), true)
+                        .load_merged(&ns, Some(&defs), args_json.as_ref(), writable)
                         .map_err(mlua::Error::external)?;
                     lua.to_value(&val)
                 },
@@ -1314,6 +864,31 @@ fn build_config_table(lua: &Lua, store: Arc<ScriptConfigStore>) -> LuaResult<Tab
                 }
             })?,
         )?;
+    }
+
+    {
+        let st = Arc::clone(&store);
+        tbl.set("exists", lua.create_function(move |_, ns: String| {
+            st.exists(&ns).map_err(mlua::Error::external)
+        })?)?;
+    }
+    {
+        let st = Arc::clone(&store);
+        tbl.set("list", lua.create_function(move |lua, ()| {
+            lua.to_value(&st.list().map_err(mlua::Error::external)?)
+        })?)?;
+    }
+    tbl.set("array", lua.create_function(|lua, t: Option<Table>| {
+        let arr = match t {
+            Some(arr) => arr,
+            None => lua.create_table()?,
+        };
+        arr.set_metatable(Some(lua.array_metatable()));
+        Ok(arr)
+    })?)?;
+
+    if !writable {
+        return Ok(tbl);
     }
 
     // pilot.config.save(namespace, data) -> true
@@ -1342,17 +917,6 @@ fn build_config_table(lua: &Lua, store: Arc<ScriptConfigStore>) -> LuaResult<Tab
         )?;
     }
 
-    // pilot.config.exists(namespace) -> bool
-    {
-        let st = Arc::clone(&store);
-        tbl.set(
-            "exists",
-            lua.create_function(move |_, ns: String| {
-                st.exists(&ns).map_err(mlua::Error::external)
-            })?,
-        )?;
-    }
-
     // pilot.config.delete(namespace) -> bool
     {
         let st = Arc::clone(&store);
@@ -1364,64 +928,31 @@ fn build_config_table(lua: &Lua, store: Arc<ScriptConfigStore>) -> LuaResult<Tab
         )?;
     }
 
-    // pilot.config.list() -> string[]
-    {
-        let st = Arc::clone(&store);
-        tbl.set(
-            "list",
-            lua.create_function(move |lua, ()| {
-                let list = st.list().map_err(mlua::Error::external)?;
-                lua.to_value(&list)
-            })?,
-        )?;
-    }
-
-    // pilot.config.array(tbl?) -> Lua table marked with array metatable so empty `{}` serializes as `[]`
-    {
-        tbl.set(
-            "array",
-            lua.create_function(|lua, t: Option<Table>| {
-                let arr = t.unwrap_or_else(|| lua.create_table().unwrap());
-                arr.set_metatable(Some(lua.array_metatable()));
-                Ok(arr)
-            })?,
-        )?;
-    }
-
     Ok(tbl)
 }
 
-/// Offline, bridge-less `pilot` module used during static manifest discovery and `ui.render(ctx)`.
-fn build_local_pilot_module(
+fn build_base_module(
     lua: &Lua,
     config_store: Arc<ScriptConfigStore>,
     logs: Arc<Mutex<Vec<String>>>,
+    live: bool,
 ) -> LuaResult<Table> {
     let m = lua.create_table()?;
-    m.set("config", build_config_table(lua, config_store)?)?;
+    m.set("config", build_config_table(lua, config_store, live)?)?;
 
-    {
-        let logs_c = Arc::clone(&logs);
-        m.set(
-            "log",
-            lua.create_function(move |_, args: MultiValue| {
-                logs_c.lock().unwrap().push(join_lua_args(args));
-                Ok(())
-            })?,
-        )?;
-    }
-    {
-        let logs_c = Arc::clone(&logs);
-        m.set(
-            "warn",
-            lua.create_function(move |_, args: MultiValue| {
-                logs_c
-                    .lock()
-                    .unwrap()
-                    .push(format!("[WARN] {}", join_lua_args(args)));
-                Ok(())
-            })?,
-        )?;
+    for name in ["log", "warn"] {
+        let logs = Arc::clone(&logs);
+        m.set(name, lua.create_function(move |_, args: MultiValue| {
+            let msg = join_lua_args(args);
+            if name == "warn" {
+                if live { warn!(target: "lua", "{msg}"); }
+                logs.lock().unwrap().push(format!("[WARN] {msg}"));
+            } else {
+                if live { info!(target: "lua", "{msg}"); }
+                logs.lock().unwrap().push(msg);
+            }
+            Ok(())
+        })?)?;
     }
 
     let time_tbl = lua.create_table()?;
@@ -1437,30 +968,11 @@ fn build_local_pilot_module(
             Ok(t)
         })?,
     )?;
+    let start = Instant::now();
+    time_tbl.set("monotonic_ms", lua.create_function(move |_, ()| {
+        Ok(start.elapsed().as_millis() as u64)
+    })?)?;
     m.set("time", time_tbl)?;
-
-    let blocked_fn = lua.create_function(|_, _: MultiValue| -> LuaResult<LuaValue> {
-        Err(mlua::Error::external(PilotError::Other(
-            "bridge calls are disabled during manifest inspection / ui.render; move game actions into ui.on_action".into(),
-        )))
-    })?;
-    for name in ["call", "state", "sleep", "recover", "handoff"] {
-        m.set(name, blocked_fn.clone())?;
-    }
-
-    // Stub namespaces (`nav`, `read`, `act`, `wait`, `solver`) with __index returning `blocked_fn`
-    // so module imports succeed cleanly while accidental calls inside `ui.render` fail clearly.
-    let stub_mt = lua.create_table()?;
-    stub_mt.set(
-        "__index",
-        lua.create_function(move |_, (_t, _k): (Table, LuaValue)| Ok(blocked_fn.clone()))?,
-    )?;
-    for ns in ["nav", "read", "act", "wait", "solver"] {
-        let sub = lua.create_table()?;
-        sub.set_metatable(Some(stub_mt.clone()));
-        m.set(ns, sub)?;
-    }
-
     Ok(m)
 }
 
@@ -1703,6 +1215,14 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), "SAFETY_BLOCKED");
+
+        let log = tmp.join("runs").join(runner.engine.tracer().current_run_id()).join("steps.jsonl");
+        let steps = fs::read_to_string(log).unwrap();
+        let failure: Value = serde_json::from_str(steps.lines().last().unwrap()).unwrap();
+        assert_eq!(failure["errorCode"], "SAFETY_BLOCKED");
+        assert_eq!(failure["screen"], "home");
+        let summary = failure["summary"].as_str().unwrap();
+        assert!(summary.lines().any(|s| s.contains("<snippet>") && s.contains(":2:")), "{summary}");
 
         let _ = fs::remove_dir_all(&tmp);
     }
@@ -1968,8 +1488,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lua_config_manifest_and_sdui_roundtrip_work() {
-        let tmp = std::env::temp_dir().join(format!("pilot_lua_sdui_{}", std::process::id()));
+    async fn script_config_applies_transient_overrides_without_persisting_them() {
+        let tmp = std::env::temp_dir().join(format!("pilot_lua_overrides_{}", std::process::id()));
         let scripts_dir = tmp.join("scripts");
         fs::create_dir_all(scripts_dir.join("daily")).unwrap();
 
@@ -1978,35 +1498,13 @@ local pilot = require("pilot")
 local M = {
   id = "daily.demo_shop",
   name = "演示商店",
-  description = "测试配置与 SDUI",
+  description = "测试配置",
   configSchema = {
     { key = "mode", label = "模式", type = "select", default = "recommended",
       options = { { value = "recommended", label = "仅推荐" }, { value = "custom", label = "自定义" } } },
     { key = "whitelist", label = "白名单", type = "string_list", default = {} },
     { key = "enabled", label = "启用", type = "boolean", default = true },
   },
-}
-M.ui = {
-  title = "演示商店面板",
-  icon = "shopping-bag",
-  render = function(ctx)
-    return {
-      type = "card",
-      title = "模式: " .. tostring(ctx.config.mode),
-      children = {
-        { type = "text", text = "count=" .. tostring(#(ctx.config.whitelist or {})) },
-      },
-    }
-  end,
-  on_action = function(ctx, action, payload)
-    if action == "add_item" then
-      local cfg = pilot.config.from_schema(M.id, M.configSchema)
-      table.insert(cfg.whitelist, payload.name)
-      pilot.config.save(M.id, cfg)
-      return { message = "added " .. payload.name, tone = "success" }
-    end
-    return { message = "noop" }
-  end,
 }
 M.run = function(ctx)
   local cfg = pilot.config.from_schema(M.id, M.configSchema, ctx.args)
@@ -2033,38 +1531,11 @@ return M
         assert_eq!(manifests[0].id, "daily.demo_shop");
         assert_eq!(manifests[0].config_schema.len(), 3);
         assert_eq!(manifests[0].config_defaults["whitelist"], json!([]));
-        assert_eq!(
-            manifests[0].ui.as_ref().unwrap().title,
-            "演示商店面板"
-        );
+        runner.config_store().save("daily.demo_shop", &json!({
+            "mode": "recommended", "whitelist": ["Vocal Note"]
+        })).unwrap();
 
-        // 2. Render offline SDUI
-        let tree0 = runner
-            .render_script_ui("daily/demo_shop.lua", json!({}), false, false)
-            .await
-            .unwrap();
-        assert_eq!(tree0["title"], "模式: recommended");
-        assert_eq!(tree0["children"][0]["text"], "count=0");
-
-        // 3. Invoke action -> mutates config + returns updated SDUI tree
-        let act = runner
-            .invoke_script_ui_action(
-                "daily/demo_shop.lua",
-                "add_item",
-                json!({ "name": "Vocal Note" }),
-                false,
-                json!({}),
-                false,
-            )
-            .await
-            .unwrap();
-        assert_eq!(act.message.as_deref(), Some("added Vocal Note"));
-        assert_eq!(
-            act.ui_tree.as_ref().unwrap()["children"][0]["text"],
-            "count=1"
-        );
-
-        // 4. Script run respects ctx.args > persisted config > defaults
+        // Script run respects ctx.args > persisted config > defaults.
         let run_out = runner
             .run_script("daily/demo_shop.lua", json!({ "mode": "custom" }), false)
             .await
@@ -2072,12 +1543,17 @@ return M
         assert_eq!(run_out.result["mode"], "custom");
         assert_eq!(run_out.result["whitelist"], json!(["Vocal Note"]));
         assert_eq!(run_out.result["enabled"], true);
+        assert_eq!(runner.config_store().load_raw("daily.demo_shop").unwrap().unwrap()["mode"], "recommended");
+
+        fs::write(scripts_dir.join("daily/demo_shop.lua"), "return { run = function() return 42 end }").unwrap();
+        let edited = runner.run_script("daily/demo_shop.lua", json!({}), false).await.unwrap();
+        assert_eq!(edited.result, 42);
 
         let _ = fs::remove_dir_all(&tmp);
     }
 
-    #[tokio::test]
-    async fn real_daily_shop_script_renders_sdui_and_handles_config_actions() {
+    #[test]
+    fn offline_preview_uses_only_supplied_data_and_read_only_config() {
         let tmp = std::env::temp_dir().join(format!("pilot_real_shop_{}", std::process::id()));
         let scripts_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()
@@ -2097,77 +1573,17 @@ return M
         let eng = PilotEngine::new(cfg, mock, HandoffMode::CliFailFast).unwrap();
         let runner = LuaRunner::new(eng, &scripts_dir);
 
-        // Seed a fake synced catalog so the toggle list renders
-        runner
-            .config_store()
-            .save(
-                "daily.shop.catalog",
-                &json!({
-                    "updatedAt": "12:00:00",
-                    "count": 2,
-                    "items": [
-                        { "id": "ex-1", "name": "ボーカルノート", "recommended": true, "soldOut": false },
-                        { "id": "ex-2", "name": "マニーパック", "recommended": false, "soldOut": false }
-                    ]
-                }),
-            )
-            .unwrap();
+        let preview = runner.eval_offline(r#"
+            local cfg = pilot.config.load("daily.shop", {limit = 4})
+            pilot.log("budget", snapshot.balance)
+            return {count = math.min(cfg.limit, snapshot.balance // snapshot.price)}
+        "#, &json!({"balance": 35, "price": 10})).unwrap();
+        assert_eq!(preview.result["count"], 3);
+        assert_eq!(preview.logs, ["budget 35"]);
+        assert!(runner.eval_offline("pilot.act.sheet_confirm()", &json!({})).is_err());
+        assert!(runner.eval_offline("pilot.config.save('daily.shop', {})", &json!({})).is_err());
+        assert!(!runner.config_store().exists("daily.shop").unwrap());
 
-        let tree = runner
-            .render_script_ui("daily/shop.lua", json!({}), false, false)
-            .await
-            .unwrap();
-        assert_eq!(tree["type"], "column");
-
-        let r1 = runner
-            .invoke_script_ui_action(
-                "daily/shop.lua",
-                "set_mode",
-                json!({ "value": "custom" }),
-                false,
-                json!({}),
-                false,
-            )
-            .await
-            .unwrap();
-        assert_eq!(r1.tone.as_deref(), Some("success"));
-
-        let r2 = runner
-            .invoke_script_ui_action(
-                "daily/shop.lua",
-                "toggle_whitelist",
-                json!({ "name": "ボーカルノート", "checked": true }),
-                false,
-                json!({}),
-                false,
-            )
-            .await
-            .unwrap();
-        assert!(r2.ui_tree.is_some());
-
-        let r3 = runner
-            .invoke_script_ui_action(
-                "daily/shop.lua",
-                "add_keyword",
-                json!({ "value": "ノート" }),
-                false,
-                json!({}),
-                false,
-            )
-            .await
-            .unwrap();
-        assert_eq!(r3.tone.as_deref(), Some("success"));
-
-        let persisted = runner
-            .config_store()
-            .load_raw("daily.shop")
-            .unwrap()
-            .unwrap();
-        assert_eq!(persisted["dailyBuyMode"], "custom");
-        assert_eq!(persisted["whitelist"], json!(["ボーカルノート"]));
-        assert_eq!(persisted["keywords"], json!(["ノート"]));
-
-        // Also verify produce/run_produce.lua Lua SDUI + club/work manifests!
         let manifests = runner.discover_manifests().unwrap();
         let club_m = manifests.iter().find(|m| m.id == "daily.club").unwrap();
         assert!(club_m.config_schema.iter().any(|f| f.key == "requestItem"));
@@ -2188,121 +1604,12 @@ return M
             .config_schema
             .iter()
             .any(|f| matches!(f.key.as_str(), "scenario" | "solverMode")));
-        let prod_ui = prod_m.ui.as_ref().expect("produce.run must expose Lua SDUI");
-        assert_eq!(prod_ui.title, "培育 & 考试");
-        assert_eq!(prod_ui.placement.as_deref(), Some("sidebar"));
-        assert_eq!(prod_ui.poll_ms, Some(2200));
-        assert!(prod_ui.live_readers.contains(&"produce_state".to_string()));
-        assert!(prod_ui.live_readers.contains(&"exam_state".to_string()));
-        assert!(prod_ui.live_readers.contains(&"produce_catalog".to_string()));
-        assert!(prod_ui.live_readers.contains(&"produce_schedule".to_string()));
-        assert!(prod_ui.live_readers.contains(&"produce_options".to_string()));
-        assert!(prod_ui.live_readers.contains(&"produce_drink_max".to_string()));
-
-        let prod_tree = runner
-            .render_script_ui("produce/run_produce.lua", json!({}), false, false)
-            .await
-            .unwrap();
-        assert_eq!(prod_tree["type"], "column");
-        let controls = prod_tree.to_string();
-        assert!(!controls.contains("set_solver_mode") && !controls.contains("set_scenario"));
-        assert!(controls.contains("set_budget"));
-        let top_children = prod_tree["children"]
-            .as_array()
-            .expect("top-level children must be array");
-        assert!(
-            top_children
-                .iter()
-                .any(|n| n["type"] == "card" && n["title"] == "开局剧本 & 角色选择"),
-            "expected prepare card in produce tree"
-        );
-        let split_node = top_children
-            .iter()
-            .find(|n| n["type"] == "split")
-            .expect("split node present");
-        // Verify empty Lua tables inside SDUI (e.g. hand tiles when not in exam) are normalized to JSON arrays []
-        let right_children = split_node["right"]["children"]
-            .as_array()
-            .expect("right children must be array");
-        let hand_grid = right_children
-            .iter()
-            .find(|n| n["type"] == "tile_grid")
-            .expect("tile_grid present");
-        assert!(
-            hand_grid["tiles"].is_array(),
-            "empty Lua tiles table must normalize to JSON array, got: {}",
-            hand_grid["tiles"]
-        );
-        // Verify Stamina DP visualization card renders with stamina_chart node (steps + candidates)
-        let dp_card = top_children
-            .iter()
-            .find(|n| n["type"] == "card" && n["title"] == "体力动态规划（DP）轨迹可视化")
-            .expect("DP visualization card present");
-        let dp_chart = dp_card["children"]
-            .as_array()
-            .and_then(|arr| arr.iter().find(|n| n["type"] == "stamina_chart"))
-            .expect("stamina_chart node present");
-        assert!(
-            dp_chart["steps"].as_array().map_or(0, |a| a.len()) >= 2,
-            "stamina_chart should render planned DP steps, got: {}",
-            dp_chart
-        );
-        assert!(
-            dp_chart["candidates"].as_array().map_or(0, |a| a.len()) >= 2,
-            "stamina_chart should render Day-0 DP candidate comparisons, got: {}",
-            dp_chart
-        );
-
-        let p_act = runner
-            .invoke_script_ui_action(
-                "produce/run_produce.lua",
-                "set_budget",
-                json!({ "value": 1200 }),
-                false,
-                json!({}),
-                false,
-            )
-            .await
-            .unwrap();
-        assert_eq!(p_act.tone.as_deref(), Some("info"));
-
-        let s_act = runner
-            .invoke_script_ui_action(
-                "produce/run_produce.lua",
-                "set_produce_id",
-                json!({ "value": "produce-006", "produceGroupId": "produce_group-001" }),
-                false,
-                json!({}),
-                false,
-            )
-            .await
-            .unwrap();
-        assert_eq!(s_act.tone.as_deref(), Some("success"));
-
-        let c_act = runner
-            .invoke_script_ui_action(
-                "produce/run_produce.lua",
-                "set_target_idol_card",
-                json!({ "characterId": "hski", "idolCardId": "p_card-hski-3-001" }),
-                false,
-                json!({}),
-                false,
-            )
-            .await
-            .unwrap();
-        assert_eq!(c_act.tone.as_deref(), Some("success"));
-
-        let prod_cfg = runner
-            .config_store()
-            .load_raw("produce.run")
-            .unwrap()
-            .unwrap();
-        assert_eq!(prod_cfg["solverBudgetMs"], 1200);
-        assert_eq!(prod_cfg["produceGroupId"], "produce_group-001");
-        assert_eq!(prod_cfg["produceId"], "produce-006");
-        assert!(prod_cfg.get("scenario").is_none() && prod_cfg.get("solverMode").is_none());
-        assert_eq!(prod_cfg["targetCharacterId"], "hski");
-        assert_eq!(prod_cfg["targetIdolCardId"], "p_card-hski-3-001");
+        let shop = manifests.iter().find(|m| m.id == "daily.shop").unwrap();
+        assert_eq!(shop.config_defaults["whitelist"], json!([]));
+        let preview = runner.eval_offline("return require('produce.preview')(snapshot)", &json!({})).unwrap();
+        assert_eq!(preview.result["live"], false);
+        assert!(preview.result["dp"]["plan"].as_array().unwrap().len() >= 2);
+        assert!(preview.result["dp"]["candidates"].as_array().unwrap().len() >= 2);
 
         let _ = fs::remove_dir_all(&tmp);
     }
@@ -2336,19 +1643,6 @@ return M
             err.to_string().contains("invalid exam solve options"),
             "unexpected error: {err}"
         );
-    }
-
-    #[test]
-    fn normalize_sdui_tree_converts_empty_steps_and_candidates_to_arrays() {
-        let lua = Lua::new();
-        let val: LuaValue = lua
-            .load(r#"return { type = "stamina_chart", steps = {}, candidates = {} }"#)
-            .eval()
-            .unwrap();
-        let mut tree = serde_json::to_value(&val).unwrap();
-        normalize_sdui_tree(&mut tree);
-        assert_eq!(tree["steps"], json!([]));
-        assert_eq!(tree["candidates"], json!([]));
     }
 
     /// Thin wrapper around `MockBackend` that dismisses the `produce_drink_max` sheet
@@ -3096,15 +2390,10 @@ return M
             "stamina-costing text '体力-5' must not get a recovery bonus"
         );
 
-        // Restore active DrinkMax mock before testing live SDUI preview rendering.
-        mock.set_response("produce_drink_max", drink_max_active)
-            .await;
-
-        // Verify connected `render_script_ui` fetches produce_state/schedule/options/drink_max
-        // concurrently and renders real live stamina instead of falling back to offline preview!
-        mock.set_response(
-            "produce_state",
-            json!({
+        // The strategy preview uses captured data and never navigates or discards.
+        let snapshot = json!({
+            "produce_drink_max": drink_max_active,
+            "produce_state": {
                 "inProgress": true,
                 "produceName": "レジェンド",
                 "characterName": "葛城 リーリヤ",
@@ -3118,12 +2407,8 @@ return M
                 "refreshRecoveryPermil": 700,
                 "selectableOptions": ["EventSchool|event"],
                 "drinks": [], "drinkLimit": 3, "isDrinkMax": false
-            }),
-        )
-        .await;
-        mock.set_response(
-            "produce_options",
-            json!({
+            },
+            "produce_options": {
                 "scheduleScreenOpen": true,
                 "pendingStepNumber": 1,
                 "refreshAvailable": false,
@@ -3131,12 +2416,8 @@ return M
                 "cells": [
                     { "index": 1, "stepType": "EventSchool", "kind": "event", "parameterType": "Unknown", "selectable": true }
                 ]
-            }),
-        )
-        .await;
-        mock.set_response(
-            "produce_schedule",
-            json!({
+            },
+            "produce_schedule": {
                 "inProgress": true,
                 "pendingStepNumber": 1,
                 "refreshRecoveryPermil": 700,
@@ -3145,40 +2426,14 @@ return M
                     { "stepNumber": 2, "stepTypes": ["LessonVocalNormal|lesson", "Refresh|refresh"] },
                     { "stepNumber": 3, "stepTypes": ["AuditionMid1|exam"] }
                 ]
-            }),
-        )
-        .await;
-        let live_tree = runner
-            .render_script_ui("produce/run_produce.lua", json!({}), true, false)
-            .await
-            .unwrap();
-        let live_children = live_tree["children"]
-            .as_array()
-            .expect("live tree children must be array");
-        let live_dp_card = live_children
-            .iter()
-            .find(|n| n["type"] == "card" && n["title"] == "体力动态规划（DP）轨迹可视化")
-            .expect("live DP card present");
-        assert!(
-            live_dp_card["badge"]
-                .as_str()
-                .unwrap_or("")
-                .starts_with("实况规划"),
-            "expected live DP badge, got: {}",
-            live_dp_card
-        );
-        let live_chart = live_dp_card["children"]
-            .as_array()
-            .and_then(|arr| arr.iter().find(|n| n["type"] == "stamina_chart"))
-            .expect("live stamina_chart present");
-        assert_eq!(live_chart["currentStamina"], 33);
-        assert_eq!(live_chart["maxStamina"], 33);
-        assert!(
-            live_children
-                .iter()
-                .any(|n| n["type"] == "card" && n["title"] == "饮料超限智能丢弃预览（DrinkMax）"),
-            "expected live DrinkMax preview card"
-        );
+            }
+        });
+        let preview = runner.eval_offline("return require('produce.preview')(snapshot)", &snapshot).unwrap();
+        assert_eq!(preview.result["live"], true);
+        assert_eq!(preview.result["dp"]["currentStamina"], 33);
+        assert_eq!(preview.result["dp"]["maxStamina"], 33);
+        assert_eq!(preview.result["overflow"]["discardSlots"], json!([2]));
+        assert_eq!(mock.recorded_calls().await, calls);
 
         let _ = fs::remove_dir_all(&tmp);
     }

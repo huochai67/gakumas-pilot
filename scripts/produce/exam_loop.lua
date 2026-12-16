@@ -148,7 +148,7 @@ function M.run(ctx)
             if layer:find("ProduceDrinkConfirmSheet") or layer:find("TurnEndConfirm")
                 or (pending and lastOp == "end" and layer:find("SkipConfirm")) or layer:find("SimpleSheet") then
                 pilot.log("[exam] confirming foreground sheet: " .. layer)
-                pilot.act.sheet_confirm()
+                pilot.act.sheet_confirm({ expectedLayer = layer })
                 pilot.sleep(500)
             end
         end
@@ -278,7 +278,7 @@ function M.run(ctx)
                 local stAfterDrink = pilot.state()
                 if stAfterDrink.layersActive and tostring(stAfterDrink.topLayer or ""):find("DrinkConfirm") then
                     pilot.log("[exam] confirming ProduceDrinkConfirmSheet")
-                    pilot.act.sheet_confirm()
+                    pilot.act.sheet_confirm({ expectedLayer = stAfterDrink.topLayer })
                     pilot.sleep(400)
                 end
             elseif op == "select" then

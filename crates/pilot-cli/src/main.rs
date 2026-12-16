@@ -54,7 +54,7 @@ enum Commands {
     },
     /// List discovered Lua scripts under scripts/.
     Scripts,
-    /// List discovered script manifests (configSchema & SDUI panels).
+    /// List runnable tasks and their configuration schemas.
     Manifests,
     /// Inspect or modify managed script configs under config/.
     Config {
@@ -72,6 +72,9 @@ enum Commands {
     /// Evaluate an inline Lua 5.4 snippet for rapid debugging.
     Eval {
         code: String,
+        /// Evaluate offline with this JSON file as `snapshot`. No game connection or writes.
+        #[arg(long, conflicts_with = "confirm_danger")]
+        snapshot: Option<PathBuf>,
         #[arg(long)]
         confirm_danger: bool,
     },
@@ -154,9 +157,9 @@ async fn main() -> ExitCode {
 
     // 1. Auto-attach to running Tauri GUI control socket unless `--direct`.
     if !cli.direct {
-        let ctrl = ControlClient::new(&cfg.control_addr);
-        if ctrl.is_gui_online().await {
-            if let Some(req) = to_control_request(&cli.cmd) {
+        if let Some(req) = to_control_request(&cli.cmd) {
+            let ctrl = ControlClient::new(&cfg.control_addr);
+            if ctrl.is_gui_online().await {
                 match ctrl.send(req).await {
                     Ok(resp) => return print_control_response(resp),
                     Err(e) => return print_err(&e),
@@ -280,12 +283,26 @@ async fn main() -> ExitCode {
         }
         Commands::Eval {
             code,
+            snapshot,
             confirm_danger,
         } => {
-            if let Err(e) = engine.connect().await {
-                return print_err(&e);
-            }
-            match runner.eval_snippet(&code, confirm_danger).await {
+            let result = if let Some(path) = snapshot {
+                let data = match std::fs::read(path) {
+                    Ok(data) => data,
+                    Err(e) => return print_err(&e.into()),
+                };
+                let snapshot = match serde_json::from_slice(&data) {
+                    Ok(data) => data,
+                    Err(e) => return print_err(&PilotError::Json(e)),
+                };
+                runner.eval_offline(&code, &snapshot)
+            } else {
+                if let Err(e) = engine.connect().await {
+                    return print_err(&e);
+                }
+                runner.eval_snippet(&code, confirm_danger).await
+            };
+            match result {
                 Ok(out) => print_ok(serde_json::to_value(out).unwrap_or(Value::Null)),
                 Err(e) => print_err(&e),
             }
@@ -377,7 +394,8 @@ fn to_control_request(cmd: &Commands) -> Option<ControlRequest> {
             confirm_danger,
         } => Some(ControlRequest::CallBridge {
             method: method.clone(),
-            params: serde_json::from_str(params).unwrap_or_else(|_| json!({})),
+            // Invalid JSON must take the normal CLI parse-error path, not issue a default action.
+            params: serde_json::from_str(params).ok()?,
             confirm_danger: *confirm_danger,
         }),
         Commands::Scripts => Some(ControlRequest::ListScripts),
@@ -387,11 +405,13 @@ fn to_control_request(cmd: &Commands) -> Option<ControlRequest> {
             confirm_danger,
         } => Some(ControlRequest::RunScript {
             script: script.clone(),
-            args: serde_json::from_str(args).unwrap_or_else(|_| json!({})),
+            args: serde_json::from_str(args).ok()?,
             confirm_danger: *confirm_danger,
         }),
+        Commands::Eval { snapshot: Some(_), .. } => None,
         Commands::Eval {
             code,
+            snapshot: None,
             confirm_danger,
         } => Some(ControlRequest::EvalLua {
             code: code.clone(),
@@ -404,6 +424,19 @@ fn to_control_request(cmd: &Commands) -> Option<ControlRequest> {
             out_path: out.as_ref().map(|p| p.display().to_string()),
         }),
         Commands::MasterSync { .. } | Commands::Manifests | Commands::Config { .. } => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_catalog_only_request_cannot_turn_into_a_default_shop_run() {
+        let cmd = Cli::try_parse_from([
+            "gkpilot", "run", "daily/shop.lua", "--args", r#"{"syncCatalog":true"#,
+        ]).unwrap().cmd;
+        assert!(to_control_request(&cmd).is_none());
     }
 }
 

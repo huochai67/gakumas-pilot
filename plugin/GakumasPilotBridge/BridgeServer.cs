@@ -114,10 +114,10 @@ namespace GakumasPilotBridge
             using (var reader = new StreamReader(stream, new UTF8Encoding(false)))
             using (var writer = new StreamWriter(stream, new UTF8Encoding(false)) { AutoFlush = true })
             {
-                _clients[cid] = writer;
                 try
                 {
                     SendHello(writer);
+                    _clients[cid] = writer;
                     while (_running && tcp.Connected)
                     {
                         string line = await reader.ReadLineAsync();
@@ -150,7 +150,7 @@ namespace GakumasPilotBridge
             var hello = new
             {
                 type = "hello",
-                protocolVersion = 1,
+                protocolVersion = 2,
                 pluginVersion = BridgePlugin.PluginVersion,
                 appVersion = MainThreadPump.CachedAppVersion ?? "",
                 masterHash = MainThreadPump.CachedMasterHash ?? "",

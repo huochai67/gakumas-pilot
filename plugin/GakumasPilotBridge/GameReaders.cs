@@ -21,6 +21,7 @@ namespace GakumasPilotBridge
         public string screenState { get; set; }
         public string topLayer { get; set; }
         public bool layersActive { get; set; }
+        public bool sheetReady { get; set; }
         public bool loading { get; set; }
         public bool errorSheetActive { get; set; }
         public bool advActive { get; set; }
@@ -60,6 +61,8 @@ namespace GakumasPilotBridge
                     {
                         var it = tl.TryCast<Il2CppSystem.Object>()?.GetIl2CppType();
                         dto.topLayer = (it != null && !string.IsNullOrEmpty(it.Name)) ? it.Name : tl.GetType().Name;
+                        if (dto.topLayer.EndsWith("SheetPresenter", StringComparison.Ordinal))
+                            dto.sheetReady = PresenterUtil.IsSheetReady(tl.TryCast<Campus.Common.ScreenLayerPresenterBase>());
                     }
                 }
 
@@ -151,34 +154,30 @@ namespace GakumasPilotBridge
             return "";
         }
 
+        // Actions must bind to the same foreground screen used by the state
+        // reader. Unity also keeps presenters from covered screens alive.
+        internal static Qua.UI.ScreenPresenterBase TopScreen()
+        {
+            var scene = Campus.Common.CampusScenePresenterBase.Instance;
+            if (scene == null) return null;
+            var children = scene.Children;
+            for (int i = (children?.Count ?? 0) - 1; i >= 0; i--)
+            {
+                var win = children[i];
+                if (win == null || !win.gameObject.activeInHierarchy) continue;
+                var top = win.TopScreen;
+                if (top != null && top.gameObject.activeInHierarchy) return top;
+            }
+            var screen = scene.TopScreen;
+            return screen != null && screen.gameObject.activeInHierarchy ? screen : null;
+        }
+
         internal static string DetectScreenState()
         {
             try
             {
-                var scene = Campus.Common.CampusScenePresenterBase.Instance;
-                if (scene != null)
-                {
-                    var children = scene.Children;
-                    if (children != null)
-                    {
-                        for (int i = children.Count - 1; i >= 0; i--)
-                        {
-                            var win = children[i];
-                            if (win == null || !win.gameObject.activeInHierarchy) continue;
-                            var ts = win.TopScreen;
-                            if (ts != null && ts.gameObject.activeInHierarchy)
-                            {
-                                var st = ExtractScreenStateName(ts);
-                                if (!string.IsNullOrEmpty(st)) return st;
-                            }
-                        }
-                    }
-                    if (scene.TopScreen != null && scene.TopScreen.gameObject.activeInHierarchy)
-                    {
-                        var st = ExtractScreenStateName(scene.TopScreen);
-                        if (!string.IsNullOrEmpty(st)) return st;
-                    }
-                }
+                string state = ExtractScreenStateName(TopScreen());
+                if (!string.IsNullOrEmpty(state)) return state;
             }
             catch { }
             if (GoNamedActive("WorkStateList") || GoNamedActive("WorkTop")) return "WorkTop";
@@ -332,6 +331,14 @@ namespace GakumasPilotBridge
             return new { count = items.Count, items };
         }
 
+        internal static string MissionCategory(Campus.OutGame.MissionTopScreenPresenter screen)
+        {
+            var model = screen?._model;
+            int index = screen?._tab?.CurrentIndex ?? -1;
+            return index >= 0 && model?.TabParams?.ContainsKey(index) == true
+                ? Campus.OutGame.MissionTopScreenModel.GetTabType(index).ToString() : "";
+        }
+
         internal static object ReadMissionList(string categoryFilter)
         {
             var items = new List<object>();
@@ -355,125 +362,8 @@ namespace GakumasPilotBridge
                 }
             }
             catch { }
-            return new { count = items.Count, items };
-        }
-
-        internal static object ReadShopList()
-        {
-            var items = new List<object>();
-            string source = "";
-            try
-            {
-                // 1. Prefer active ShopListScreenPresenter (パック購入 / weekly & daily free packs)
-                var listPresenters = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.ShopListScreenPresenter>();
-                if (listPresenters != null)
-                {
-                    for (int pi = 0; pi < listPresenters.Length; pi++)
-                    {
-                        var lp = listPresenters[pi];
-                        if (lp == null || !lp.gameObject.activeInHierarchy || lp._premiumProductGridList?.ItemModels == null) continue;
-                        source = "ShopList";
-                        var models = lp._premiumProductGridList.ItemModels;
-                        for (int i = 0; i < 200; i++)
-                        {
-                            Campus.OutGame.ShopProductMenuListItemModel m;
-                            try { m = models[i]; } catch { break; }
-                            if (m?.ShopItem == null) break;
-                            int effectivePrice = m.ShopItem.IsFree
-                                ? 0
-                                : Math.Max(
-                                    Math.Max(m.ShopItem.Price, m.ShopItem.TotalJewelQuantity),
-                                    Math.Max(m.ShopItem.PaidOnlyJewelQuantity, m.ShopItem.ConsumptionResourceQuantity));
-                            items.Add(new
-                            {
-                                id = m.ShopItem.Id ?? "",
-                                name = m.ShopItem.Name ?? "",
-                                isFree = m.ShopItem.IsFree,
-                                price = effectivePrice,
-                                jewelCost = m.ShopItem.TotalJewelQuantity + m.ShopItem.PaidOnlyJewelQuantity,
-                                soldOut = m.IsSoldOut,
-                                unlocked = m.IsUnlocked,
-                                recommended = false
-                            });
-                        }
-                        break;
-                    }
-                }
-
-                // 2. Fallback: active ShopJewelScreenPresenter (ジュエル購入)
-                if (items.Count == 0)
-                {
-                    var jewelPresenters = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.ShopJewelScreenPresenter>();
-                    if (jewelPresenters != null)
-                    {
-                        for (int pi = 0; pi < jewelPresenters.Length; pi++)
-                        {
-                            var jp = jewelPresenters[pi];
-                            if (jp == null || !jp.gameObject.activeInHierarchy || jp._jewelProductGridList?.ItemModels == null) continue;
-                            source = "ShopJewel";
-                            var models = jp._jewelProductGridList.ItemModels;
-                            for (int i = 0; i < 200; i++)
-                            {
-                                Campus.OutGame.ShopProductMenuListItemModel m;
-                                try { m = models[i]; } catch { break; }
-                                if (m?.ShopItem == null) break;
-                                int effectivePrice = m.ShopItem.IsFree
-                                    ? 0
-                                    : Math.Max(
-                                        Math.Max(m.ShopItem.Price, m.ShopItem.TotalJewelQuantity),
-                                        Math.Max(m.ShopItem.PaidOnlyJewelQuantity, m.ShopItem.ConsumptionResourceQuantity));
-                                items.Add(new
-                                {
-                                    id = m.ShopItem.Id ?? "",
-                                    name = m.ShopItem.Name ?? "",
-                                    isFree = m.ShopItem.IsFree,
-                                    price = effectivePrice,
-                                    jewelCost = m.ShopItem.TotalJewelQuantity + m.ShopItem.PaidOnlyJewelQuantity,
-                                    soldOut = m.IsSoldOut,
-                                    unlocked = m.IsUnlocked,
-                                    recommended = false
-                                });
-                            }
-                            break;
-                        }
-                    }
-                }
-            }
-            catch { }
-            return new { source, count = items.Count, items };
-        }
-
-        internal static object ReadExchangeItems()
-        {
-            var items = new List<object>();
-            try
-            {
-                var daily = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.ExchangeDailyListScreenPresenter>();
-                if (daily != null && daily.Length > 0 && daily[0]._model != null)
-                {
-                    var infos = daily[0]._model.ExchangeInfoList;
-                    if (infos != null)
-                    {
-                        for (int k = 0; k < 20; k++)
-                        {
-                            Campus.Common.Proto.Client.Api.ExchangeInfo info;
-                            try { info = infos[k]; } catch { break; }
-                            if (info == null) break;
-                            if (info.Id != daily[0]._model.CurrentExchangeId) continue;
-                            for (int i = 0; i < 200; i++)
-                            {
-                                Campus.Common.Proto.Client.Api.ExchangeItem it;
-                                try { it = info.Items[i]; } catch { break; }
-                                if (it == null) break;
-                                bool soldOut = it.ExchangeLimit > 0 && it.ExchangedCount >= it.ExchangeLimit;
-                                items.Add(new { id = it.Id ?? "", name = it.Name ?? "", soldOut, recommended = it.IsShowRecommendLabel });
-                            }
-                        }
-                    }
-                }
-            }
-            catch { }
-            return new { count = items.Count, items };
+            var activeCategory = MissionCategory(TopScreen()?.TryCast<Campus.OutGame.MissionTopScreenPresenter>());
+            return new { count = items.Count, items, activeCategory };
         }
 
         internal static object ReadPvpState()
@@ -610,7 +500,7 @@ namespace GakumasPilotBridge
             _ => null
         };
 
-        internal static IEnumerable<(string kind, Campus.OutGame.CoinGashaListItemModelBase item, long coinBalance, int drawCost)>
+        internal static IEnumerable<(string kind, Campus.OutGame.CoinGashaListItemModelBase item, long coinBalance, int drawCost, int maxDrawCount)>
             CapsuleMachines(Campus.OutGame.CoinGashaTopScreenPresenter screen, string requestedKind = null)
         {
             var list = screen?._coinGashaListPresenter;
@@ -631,16 +521,18 @@ namespace GakumasPilotBridge
                 int cost = button.Quantity;
                 string currency = button.ResourceId;
                 if (cost <= 0 || string.IsNullOrEmpty(currency)) continue;
-                yield return (kind, item, inventory?.GetItemQuantity(currency) ?? 0, cost);
+                var draw = item.GashaButtonInfo?.TryCast<Campus.Common.Data.IGashaButtonInfo>();
+                int maxDrawCount = draw?.IsDrawable == true ? Math.Min(draw.MaxDrawCount, button.MaxDrawCount) : 0;
+                yield return (kind, item, inventory?.GetItemQuantity(currency) ?? 0, cost, maxDrawCount);
             }
         }
 
         internal static object ReadCapsuleState()
         {
             var machines = new List<object>();
-            var screen = UnityEngine.Object.FindObjectOfType<Campus.OutGame.CoinGashaTopScreenPresenter>();
-            foreach (var (kind, item, coinBalance, drawCost) in CapsuleMachines(screen))
-                machines.Add(new { kind, unlocked = !item.IsLock, coinBalance, drawCost });
+            var screen = TopScreen()?.TryCast<Campus.OutGame.CoinGashaTopScreenPresenter>();
+            foreach (var (kind, item, coinBalance, drawCost, maxDrawCount) in CapsuleMachines(screen))
+                machines.Add(new { kind, unlocked = !item.IsLock, coinBalance, drawCost, maxDrawCount });
             return new { machines };
         }
 
@@ -661,7 +553,14 @@ namespace GakumasPilotBridge
                 }
             }
             catch { }
-            return new { count = cards.Count, cards };
+            var detail = TopScreen()?.TryCast<Campus.OutGame.CardSupportCardDetailScreenPresenter>();
+            var card = detail?._model?.CurrentUserCard?.TryCast<Campus.Common.Data.IUserCardInfo>();
+            return new
+            {
+                count = cards.Count, cards,
+                detailCardId = card?.CardId ?? "",
+                enhanceReady = GameActions.EnhanceReady(detail)
+            };
         }
 
         internal static object FindMatches(string pattern)
@@ -722,10 +621,16 @@ namespace GakumasPilotBridge
             string path = parentPath.Length == 0 ? name : parentPath + "/" + name;
             string text = "";
             try { var tmp = t.gameObject.GetComponent<TMPro.TMP_Text>(); if (tmp != null) text = tmp.text ?? ""; } catch { }
-            bool clickable = false;
-            try { clickable = t.gameObject.GetComponent<Campus.Common.CampusButton>() != null || t.gameObject.GetComponent<UnityEngine.UI.Button>() != null; } catch { }
+            var campus = t.GetComponent<Campus.Common.CampusButton>();
+            var button = campus == null ? t.GetComponent<UnityEngine.UI.Button>() : null;
+            bool clickable = campus != null || button != null;
             if (clickable || !string.IsNullOrEmpty(text))
-                nodes.Add(new { path, name, active, text, clickable });
+            {
+                bool interactable = active && (campus != null
+                    ? campus.IsEnabled && !campus.IsDisabled
+                    : button != null && button.isActiveAndEnabled && button.IsInteractable());
+                nodes.Add(new { path, name, active, text, clickable, interactable });
+            }
             for (int i = 0; i < t.childCount; i++)
                 WalkLayout(t.GetChild(i), path, depth + 1, includeInactive, nodes);
         }

@@ -1,5 +1,5 @@
 -- 0-LLM Produce & Exam strategy configuration.
--- Edit freely in the GUI Lua editor; changes take effect immediately on next run.
+-- Changes take effect on the next run.
 
 local pilot = require("pilot")
 
@@ -339,12 +339,12 @@ M.defaults = {
     },
 }
 
-function M.resolve(args, produceState)
+-- An explicit saved snapshot lets callers reproduce decisions without reading disk.
+function M.resolve(args, produceState, saved)
     local cfg = {}
     for k, v in pairs(M.defaults) do cfg[k] = v end
 
-    local saved = nil
-    if pilot and pilot.config and pilot.config.read then
+    if saved == nil and pilot and pilot.config and pilot.config.read then
         local ok, s = pcall(pilot.config.read, M.namespace)
         if ok and type(s) == "table" then
             saved = s

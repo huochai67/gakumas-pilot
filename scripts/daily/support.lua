@@ -1,60 +1,64 @@
 local pilot = require("pilot")
-local common = require("lib.common")
+local dialog = require("lib.dialog")
+local mission = require("lib.mission")
+local nav = require("lib.nav")
+local ui = require("lib.ui")
+
+local function support_mission(m)
+  return m.title and m.title:find("サポート", 1, true) and m.title:find("強化", 1, true)
+end
+
+local function lowest_card()
+  local best
+  for _, card in ipairs(pilot.read.support_list().cards) do
+    if card.level < card.maxLevel and (not best or card.level < best.level) then best = card end
+  end
+  return best
+end
 
 return {
   id = "daily.support",
   name = "支援卡强化（最低等级 +1）",
   run = function(ctx)
-    -- Skip if daily support enhance mission already done (unless forced)
-    if not (ctx.args and ctx.args.force) then
-      local ml = pilot.read.mission_list({ category = "Daily" })
-      for _, m in ipairs(ml.items or {}) do
-        if m.title and (m.title:find("サポート") and m.title:find("強化")) and (m.receivable or m.received) then
-          pilot.log("Daily support upgrade mission already done; skipping.")
-          return { skipped = true, reason = "daily_mission_done" }
-        end
+    nav.ensure_ready()
+    if not (ctx.args and ctx.args.force) and mission.daily_done(support_mission) then
+      return { skipped = true, reason = "daily_mission_done" }
+    end
+    nav.goto_screen("support")
+    local card = lowest_card()
+    if not card then return { upgraded = false } end
+
+    local function upgrade(execute)
+      return pilot.act.support_upgrade({ cardId = card.id, level = card.level, execute = execute })
+    end
+    local function wait_detail(enhance)
+      return ui.wait_until(function()
+        local st = pilot.state()
+        if st.screen ~= "support_detail" or st.loading or st.layersActive then return false end
+        local detail = pilot.read.support_list()
+        return detail.detailCardId == card.id and (not enhance or detail.enhanceReady)
+      end, 8000, enhance and "support enhancement" or "support detail")
+    end
+
+    local result = upgrade(false) -- open the selected card
+    local upgraded = false
+    if ui.requested(result) and wait_detail(false) then
+      result = upgrade(false) -- open the enhancement controls
+      if ui.requested(result) and wait_detail(true) then
+        -- The bridge checks card identity, +1 level and ordinary materials at
+        -- the point of execution. Never accept a generic resource dialog.
+        result = upgrade(true)
+        upgraded = ui.requested(result) and dialog.wait_result(function()
+          for _, current in ipairs(pilot.read.support_list().cards) do
+            if current.id == card.id then return current.level == card.level + 1 end
+          end
+        end) == true
       end
     end
-
-    common.goto_screen("support")
-    pilot.sleep(800)
-    local cards = pilot.read.support_list()
-    local list = cards.cards or cards or {}
-    local candidate = nil
-    for _, c in ipairs(list) do
-      if (c.level or 0) < (c.maxLevel or 0) then
-        if candidate == nil or (c.level or 0) < (candidate.level or 0) then
-          candidate = c
-        end
-      end
-    end
-    if candidate == nil then
-      pilot.log("No non-maxed support cards to upgrade.")
-      return { upgraded = false }
-    end
-
-    pilot.log("Opening lowest support card: " .. tostring(candidate.name) .. " Lv." .. tostring(candidate.level))
-    -- Step 1: open detail screen
-    pilot.act.support_upgrade()
-    pilot.sleep(900)
-    pilot.wait.loading_done(10000)
-
-    -- Step 2: invoke EnhanceButton on detail screen
-    local res = pilot.act.support_upgrade()
-    pilot.sleep(700)
-    -- Step 3: confirm enhance sheet ExecuteButton
-    pilot.act.sheet_confirm()
-    pilot.sleep(900)
-    pilot.wait.loading_done(10000)
-    common.close_modals(3)
-
-    -- Respect support_detail safety rule: exit via BackButton before home jump.
     local st = pilot.state()
-    if st.screen == "support_detail" then
-      pilot.act.click_path({ path = "BackButton" })
-      pilot.sleep(700)
-      pilot.wait.loading_done(10000)
+    if st.screen == "support_detail" and not st.loading and not st.layersActive then
+      nav.leave_support_detail()
     end
-    return { upgraded = true, card = candidate.name, detail = res }
+    return { upgraded = upgraded, card = card.name, detail = result }
   end,
 }

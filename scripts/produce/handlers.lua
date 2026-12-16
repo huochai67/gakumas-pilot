@@ -151,7 +151,7 @@ function M.handle_drink_max(cfg, ps)
         dm = pilot.read.produce_drink_max()
     end
 
-    if not dm or not dm.active or #(dm.items or {}) == 0 then
+    if not dm or not dm.active or dm.ready == false or #(dm.items or {}) == 0 then
         pilot.warn("[produce.drink_max] produce_drink_max unreadable/empty after retries")
         return false, "produce_drink_max unreadable/empty"
     end
@@ -1106,10 +1106,10 @@ function M.handle_shop(shop, cfg, ps, trace)
                 pilot.sleep(350)
                 local st = pilot.state()
                 if st.errorSheetActive then break end
-                if st.layersActive and tostring(st.topLayer or ""):find("Confirm") then
+                if st.layersActive and tostring(st.topLayer or ""):find("ShopConfirm") then
                     pilot.sleep(350)
                     if row then row.decision.confirmRequested = true end
-                    local cf = pilot.act.sheet_confirm()
+                    local cf = pilot.act.sheet_confirm({ expectedLayer = st.topLayer })
                     if row then row.decision.confirmMessage = cf and cf.message end
                     pilot.log("[produce.shop] confirm -> " .. tostring(cf and cf.message or ""))
                     confirmed = true
@@ -1147,8 +1147,8 @@ function M.handle_shop(shop, cfg, ps, trace)
     pilot.act.produce_shop_exit()
     pilot.sleep(1000)
     local stExit = pilot.state()
-    if stExit.layersActive then
-        pilot.act.sheet_confirm()
+    if stExit.layersActive and stExit.topLayer and (stExit.topLayer:find("SimpleSheet") or stExit.topLayer:find("^ScheduleShopExit")) then
+        pilot.act.sheet_confirm({ expectedLayer = stExit.topLayer })
         pilot.sleep(1200)
     end
     pcall(function() pilot.wait.event("state_changed", { timeout_ms = 6000 }) end)
@@ -1266,7 +1266,7 @@ function M.handle_customize(cards, progress)
             if st.layersActive and st.topLayer and st.topLayer ~= "(none)" then
                 if not customizeSheets[st.topLayer] then break end
                 pilot.log("[produce.customize] confirming sheet: " .. tostring(st.topLayer))
-                pilot.act.sheet_confirm()
+                pilot.act.sheet_confirm({ expectedLayer = st.topLayer })
                 pilot.sleep(700)
                 break
             end

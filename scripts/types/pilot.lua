@@ -9,6 +9,7 @@
 ---@field screenState? string
 ---@field topLayer? string
 ---@field layersActive? boolean
+---@field sheetReady? boolean
 ---@field loading? boolean
 ---@field errorSheetActive? boolean
 ---@field advActive? boolean
@@ -17,11 +18,59 @@
 ---@field frameCount? integer
 ---@field tsMs integer
 
+---@class ActionResult
+---@field status "requested"|"pending"|"completed"|"unavailable"|"blocked"|"failed" A requested input is not a receipt.
+---@field message string
+
+---@class LayoutNode
+---@field path string
+---@field name string
+---@field text string
+---@field active boolean
+---@field clickable? boolean
+---@field interactable? boolean
+
+---@class ExchangeItem
+---@field id string
+---@field name string
+---@field price integer
+---@field currencyId string
+---@field balance integer
+---@field limit integer Zero denotes an unlimited offer.
+---@field maxQuantity integer Maximum units authorized per order at the quoted unit price.
+---@field exchangedCount integer
+---@field recommended boolean
+---@field soldOut boolean
+---@field unlocked? boolean
+
+---@class ExchangeSnapshot
+---@field type? "daily"|"event"
+---@field status "completed"|"unavailable"
+---@field message? string
+---@field exchangeId string
+---@field items ExchangeItem[]
+---@field count integer
+
+---@class ExchangeOptions
+---@field exchangeId string
+---@field priority string[] Exact item IDs or unique full names, highest priority first.
+---@field reserve? integer Minimum balance per currency.
+---@field buyUntilLimit? boolean Unlimited offers are bought at most once.
+
+---@class ExchangeQuote
+---@field itemId string
+---@field exchangeId string
+---@field price integer Unit price.
+---@field quantity integer Exact units to submit in this order.
+---@field currencyId string
+---@field reserve integer
+
 ---@class PilotNav
----@field goto_screen fun(screen: string): table
----@field go_home fun(): table
+---@field goto_screen fun(screen: string): ActionResult
+---@field go_home fun(): ActionResult
 
 ---@class PilotWait
+---@field change fun(timeout_ms: integer): boolean False on timeout; cancellation raises.
 ---@field event fun(kind: string, opts?: { screen?: string, timeout_ms?: integer }): GameSnapshot
 ---@field screen fun(name: string, timeout_ms?: integer): GameSnapshot
 ---@field loading_done fun(timeout_ms?: integer): GameSnapshot
@@ -29,19 +78,22 @@
 
 ---@class PilotRead
 ---@field account fun(): table
----@field item_list fun(): table
+---@field state fun(): GameSnapshot
+---@field screenshot fun(): { width: integer, height: integer, pngBase64: string }
 ---@field daily_state fun(): table
 ---@field shop_list fun(): table
----@field exchange_list fun(): table
----@field exchange_items fun(): table
----@field mission_list fun(params?: { category?: string }): table
+---@field exchange_items fun(): ExchangeSnapshot
+---@field mission_list fun(params?: { category?: string }): { items: table[], activeCategory?: string, count: integer }
 ---@field gift_list fun(): table
 ---@field pvp_state fun(): table
 ---@field club_state fun(): table
----@field capsule_state fun(): table
+---@field capsule_state fun(): {machines: {kind: string, unlocked: boolean, coinBalance: integer, drawCost: integer, maxDrawCount: integer}[]}
 ---@field support_list fun(): table
----@field layout fun(params?: { includeInactive?: boolean }): table
----@field find fun(params: { pattern: string }): table
+---@field layout fun(params?: { includeInactive?: boolean }): { nodes: LayoutNode[], count: integer }
+---@field find fun(params: { pattern: string }): { matches: LayoutNode[], count: integer }
+---@field produce_catalog fun(): table
+---@field produce_prepare_state fun(): table
+---@field produce_drink_max fun(): table
 ---@field produce_state fun(params?: { includeDeckContext?: boolean, includeDeckForecast?: boolean, includeEvaluation?: boolean }): table
 ---@field produce_schedule fun(): table
 ---@field produce_options fun(): table
@@ -56,37 +108,37 @@
 ---@field exam_result fun(): table
 
 ---@class PilotAct
----@field click_path fun(params: { path: string }): table
----@field tap_path fun(params: { path: string }): table
----@field invoke_callback fun(params: { path: string }): table
----@field tap_at fun(params: { x: number, y: number }): table
----@field sheet_confirm fun(): table
----@field sheet_close fun(): table
----@field loading_hide fun(): table
----@field adv fun(params: { op: string, value?: boolean }): table
----@field daily_collect_money fun(): table
----@field work_select fun(params: { work: string }): table
----@field work_start fun(params?: { durationIndex?: integer, characterId?: string }): table
----@field gift_receive fun(params?: { giftId?: string }): table
----@field mission_receive fun(): table
----@field shop_enter fun(params?: { target?: string }): table
----@field shop_buy_item fun(params: { itemId?: string, name?: string, freeOnly?: boolean, price?: integer }): table
----@field exchange_enter fun(params: { type: string, exchangeId?: string }): table
----@field exchange_buy fun(params: { itemId?: string, name?: string, type?: string }): table
----@field exchange_reset fun(): table
----@field pvp_enter fun(): table
----@field pvp_auto_set fun(): table
----@field pvp_challenge fun(params: { rival: string }): table
----@field club_enter fun(): table
----@field club_receive fun(): table
----@field club_request fun(): table
----@field club_select_item fun(params: { itemId?: string, name?: string, index?: integer }): table
----@field club_donate fun(): table
----@field capsule_enter fun(): table
----@field capsule_draw fun(params: { kind: string }): table
----@field support_enter fun(): table
----@field support_upgrade fun(): table
+---@field click_path fun(params: { path: string, expectedLayer?: string }): ActionResult
+---@field tap_path fun(params: { path: string, expectedLayer?: string }): ActionResult
+---@field invoke_callback fun(params: { path: string, expectedLayer?: string }): ActionResult
+---@field tap_at fun(params: { x: number, y: number }): ActionResult
+---@field sheet_confirm fun(params?: { expectedLayer?: string, itemId?: string, exchangeId?: string, price?: integer, quantity?: integer, currencyId?: string, reserve?: integer, kind?: string, drawCount?: integer, drawCost?: integer }): ActionResult
+---@field sheet_close fun(params?: { expectedLayer?: string }): ActionResult
+---@field loading_hide fun(): ActionResult
+---@field daily_collect_money fun(): ActionResult
+---@field work_select fun(params: { work: string }): ActionResult
+---@field work_start fun(params?: { durationIndex?: integer, characterId?: string }): ActionResult
+---@field gift_receive fun(params?: { giftId?: string }): ActionResult
+---@field mission_receive fun(params: { category: "Daily"|"Weekly" }): ActionResult
+---@field shop_enter fun(params?: { target?: string }): ActionResult
+---@field shop_buy_item fun(params: { itemId: string, freeOnly: boolean, price: integer }): ActionResult
+---@field exchange_enter fun(params: { type: "daily"|"event", exchangeId?: string }): ActionResult
+---@field exchange_buy fun(params: ExchangeQuote): ActionResult
+---@field pvp_enter fun(): ActionResult
+---@field pvp_auto_set fun(): ActionResult
+---@field pvp_challenge fun(params: { rival: string }): ActionResult
+---@field club_enter fun(): ActionResult
+---@field club_receive fun(): ActionResult
+---@field club_request fun(): ActionResult
+---@field club_select_item fun(params: { itemId?: string, name?: string, index?: integer }): ActionResult
+---@field club_donate fun(): ActionResult
+---@field capsule_enter fun(): ActionResult
+---@field capsule_draw fun(params: { kind: string }): ActionResult
+---@field support_enter fun(): ActionResult
+---@field support_upgrade fun(params: {cardId: string, level: integer, execute?: boolean}): ActionResult
 ---@field produce_enter fun(): table
+---@field produce_select_scenario fun(params: {produceId?: string, produceGroupId?: string, scenario?: string}): table
+---@field produce_select_idol fun(params: {idolCardId?: string, characterId?: string, confirm?: boolean, confirmOnly?: boolean}): table
 ---@field produce_step_choose fun(params: { step?: string, index?: integer, planning?: table }): table
 ---@field produce_event_choose fun(params: { index: integer, planning?: table }): table
 ---@field produce_reward_action fun(params: { action: string, index?: integer }): table
@@ -96,7 +148,7 @@
 ---@field produce_shop_exit fun(): table
 ---@field produce_outing_choose fun(params: { businessType?: string, index?: integer }): table
 ---@field produce_customize_choose fun(params: { customizeIndex: integer, phase: string, cardNumber: integer, cardCount: integer, remaining: integer }): table
----@field produce_drink_max_discard fun(params?: { index?: integer }): table
+---@field produce_drink_max_discard fun(params: { index?: integer, indices?: integer[], keepIndices?: integer[] }): table
 ---@field exam_start fun(): table
 ---@field exam_play fun(params?: { index?: integer }): table
 ---@field exam_drink fun(params: { index: integer }): table
@@ -120,6 +172,7 @@
 ---@field solve_live_exam fun(opts?: { mode?: string, budgetMs?: integer, threads?: integer, resetSession?: boolean }): table
 
 ---@class PilotTime
+---@field monotonic_ms fun(): integer
 ---@field now_local fun(): { hour: integer, minute: integer, second: integer, timestampMs: integer }
 
 ---@class PilotConfigApi
@@ -170,6 +223,10 @@
 ---@field act PilotAct
 ---@field solver PilotSolver
 ---@field time PilotTime
+
+--- JSON supplied by the offline evaluator, not present in live runs.
+---@type any
+snapshot = nil
 
 ---@type PilotApi
 pilot = {}

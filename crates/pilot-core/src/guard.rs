@@ -131,43 +131,18 @@ impl SafetyGuard {
     }
 }
 
+/// Side-effect-free bridge calls. Also the complete set exposed by `pilot.read`.
+pub const READ_METHODS: &[&str] = &[
+    "state", "account", "daily_state", "shop_list", "exchange_items", "mission_list",
+    "gift_list", "pvp_state", "club_state", "capsule_state", "support_list", "layout",
+    "find", "screenshot", "produce_state", "produce_catalog", "produce_prepare_state",
+    "produce_schedule", "produce_options", "produce_event", "produce_reward", "produce_shop",
+    "produce_outing", "produce_cards", "produce_drink_max", "exam_state", "exam_hand",
+    "exam_forecast", "exam_result",
+];
+
 pub fn is_read_only_method(method: &str) -> bool {
-    matches!(
-        method,
-        "state"
-            | "account"
-            | "item_list"
-            | "daily_state"
-            | "shop_list"
-            | "exchange_list"
-            | "exchange_items"
-            | "mission_list"
-            | "gift_list"
-            | "pvp_state"
-            | "club_state"
-            | "capsule_state"
-            | "support_list"
-            | "layout"
-            | "find"
-            | "screenshot"
-            | "debug_button"
-            | "produce_state"
-            | "produce_catalog"
-            | "produce_prepare_state"
-            | "produce_schedule"
-            | "produce_options"
-            | "produce_event"
-            | "produce_reward"
-            | "produce_shop"
-            | "produce_outing"
-            | "produce_cards"
-            | "produce_drink_max"
-            | "exam_state"
-            | "exam_hand"
-            | "exam_forecast"
-            | "exam_result"
-            | "master_info"
-    )
+    READ_METHODS.contains(&method)
 }
 
 fn is_navigation_only_method(method: &str) -> bool {
@@ -187,10 +162,9 @@ fn is_navigation_only_method(method: &str) -> bool {
 fn is_jewel_spend_method(method: &str, params: &Value) -> bool {
     match method {
         "shop_buy_item" => {
-            // Allow explicitly tagged free packs (price == 0 or free == true).
-            let is_free = params.get("freeOnly").and_then(|v| v.as_bool()) == Some(true)
-                || params.get("price").and_then(|v| v.as_i64()) == Some(0);
-            !is_free
+            // A zero display price alone does not rule out a separate jewel cost.
+            params.get("freeOnly").and_then(Value::as_bool) != Some(true)
+                || params.get("price").is_some_and(|price| price.as_i64() != Some(0))
         }
         "gasha_draw" | "ap_recover_jewel" => true,
         _ => false,
@@ -241,6 +215,10 @@ mod tests {
             is_recovery_action: false,
         };
         assert_eq!(guard.check(&free, &st), SafetyDecision::Allow);
+        for params in [json!({"price": 0}), json!({"price": 20, "freeOnly": true})] {
+            let ambiguous = ActionRequest { params: &params, ..free.clone() };
+            assert!(matches!(guard.check(&ambiguous, &st), SafetyDecision::Block { .. }));
+        }
     }
 
     #[test]

@@ -1,5 +1,7 @@
 using System;
 using System.Reflection;
+using Campus.Common;
+using UnityEngine.EventSystems;
 
 namespace GakumasPilotBridge
 {
@@ -71,30 +73,6 @@ namespace GakumasPilotBridge
             catch { return Il2CppSystem.Threading.CancellationToken.None; }
         }
 
-        internal static bool TryInvoke(object target, string methodName, out string error, params object[] args)
-        {
-            error = "";
-            if (target == null) { error = "target null"; return false; }
-            int argc = args != null ? args.Length : 0;
-            MethodInfo match = null;
-            for (var t = target.GetType(); t != null && match == null; t = t.BaseType)
-            {
-                try
-                {
-                    foreach (var m in t.GetMethods(Flags | BindingFlags.DeclaredOnly))
-                    {
-                        if (m.Name != methodName) continue;
-                        if (m.GetParameters().Length == argc) { match = m; break; }
-                    }
-                }
-                catch { }
-            }
-            if (match == null) { error = methodName + " not found"; return false; }
-            try { match.Invoke(target, args); return true; }
-            catch (TargetInvocationException te) { error = te.InnerException?.Message ?? te.Message; return false; }
-            catch (Exception e) { error = e.Message; return false; }
-        }
-
         internal static string GetIl2CppTypeName(object obj)
         {
             if (obj == null) return "";
@@ -134,11 +112,71 @@ namespace GakumasPilotBridge
             try
             {
                 if (!sheet.gameObject.activeInHierarchy) return false;
-                if (sheet is Campus.Common.ScreenLayerPresenterBase slp && slp.IsClosing) return false;
+                if (sheet is ScreenLayerPresenterBase slp && slp.IsClosing) return false;
                 var cv = GetSheetCommonView(sheet);
-                return cv != null && cv.GetProgress() >= 0.999f;
+                if (cv == null || cv.GetProgress() < 0.999f) return false;
+
+                // The animation can finish before the transition releases input.
+                // Wait here, before Lua sends a single confirm/close request.
+                if (!CampusBlockingManager.ExistInstance) return true;
+                var blocking = CampusBlockingManager.Instance;
+                if (blocking.IsBlockingActive(BlockingOrder.DialogFrontBlocking)) return false;
+                if (!blocking.IsBlockingActive(BlockingOrder.DialogBackBlocking)) return true;
+                var button = cv.ExecuteButton;
+                if (button == null || !button.gameObject.activeInHierarchy) button = cv.CancelButton;
+                return button == null || !button.gameObject.activeInHierarchy || HitsButton(button);
             }
             catch { return false; }
+        }
+
+        // Sheet checks run on Unity's main thread, including the snapshot pump.
+        private static EventSystem _hitEvents;
+        private static PointerEventData _hitPointer;
+        private static Il2CppSystem.Collections.Generic.List<RaycastResult> _hits;
+
+        // Sorting orders from different canvases are not a hit test. Let Unity
+        // resolve the first receiver at the centre of the actual touch area.
+        // RaycastAll only queries input; it never dispatches a click.
+        private static bool HitsButton(CampusButton button)
+        {
+            var events = EventSystem.current;
+            var area = button._touchArea ?? button.GetComponent<UnityEngine.RectTransform>();
+            if (events == null || area == null || !area.gameObject.activeInHierarchy) return false;
+            var raycaster = area.GetComponentInParent<UnityEngine.UI.GraphicRaycaster>();
+            if (raycaster == null || !raycaster.isActiveAndEnabled) return false;
+            var center = area.rect.center;
+            var world = area.TransformPoint(new UnityEngine.Vector3(center.x, center.y, 0));
+            var point = UnityEngine.RectTransformUtility.WorldToScreenPoint(raycaster.eventCamera, world);
+            if (_hitEvents != events)
+            {
+                _hitPointer = new PointerEventData(events) { pointerId = -1 };
+                _hitEvents = events;
+            }
+            _hitPointer.position = point;
+            _hits ??= new Il2CppSystem.Collections.Generic.List<RaycastResult>();
+            events.RaycastAll(_hitPointer, _hits);
+            if (_hits.Count == 0) return false;
+            var first = _hits[0].gameObject;
+            _hits.Clear();
+            return first != null && first.GetComponentInParent<CampusButton>() == button;
+        }
+
+        private static bool IsBehindSheetButton(CampusBlockingView mask, UnityEngine.Transform target)
+        {
+            var top = ScreenLayerManager.Instance?.GetTopLayer()?.TryCast<ScreenLayerPresenterBase>();
+            if (top == null || top.IsClosing || !top.gameObject.activeInHierarchy || GameReaders.DetectLoading())
+                return false;
+            if (!CampusBlockingManager.ExistInstance) return false;
+            var manager = CampusBlockingManager.Instance;
+            if (manager.IsBlockingActive(BlockingOrder.DialogFrontBlocking) ||
+                !manager._blocking.TryGetValue(BlockingOrder.DialogBackBlocking, out var back) ||
+                back?.TryCast<CampusBlockingPresenter>()?._view != mask)
+                return false;
+            var view = GetSheetCommonView(top);
+            if (view == null || view.GetProgress() < 0.999f) return false;
+            var button = target.GetComponent<CampusButton>();
+            return button != null && (button == view.ExecuteButton || button == view.CancelButton)
+                && HitsButton(button);
         }
 
         private static UnityEngine.Canvas ResolveEffectiveCanvas(UnityEngine.Transform t)
@@ -255,13 +293,21 @@ namespace GakumasPilotBridge
                             if (!IsBlockingCanvasInteractive(bv.transform)) continue;
                             if (IsCanvasAtOrAbove(bc, targetCanvas))
                             {
+                                // DialogBackBlocking shields the page underneath, not
+                                // necessarily the active sheet. Never exempt the page,
+                                // another sheet, or a button behind a real foreground hit.
+                                if (IsBehindSheetButton(bv, target)) continue;
                                 blocker = "CampusBlocking(" + bv.gameObject.name + ")";
                                 return true;
                             }
                         }
                     }
                 }
-                catch { }
+                catch (Exception e)
+                {
+                    blocker = "could not resolve foreground input: " + e.Message;
+                    return true;
+                }
 
                 try
                 {
@@ -283,36 +329,32 @@ namespace GakumasPilotBridge
             return false;
         }
 
+        internal static ActionResult Press(Campus.Common.CampusButton cb, string prefix, string unavailable)
+        {
+            if (cb == null || !cb.gameObject.activeInHierarchy) return ActionResult.Unavailable(unavailable);
+            if (!cb.IsEnabled || cb.IsDisabled) return ActionResult.Blocked("blocked: disabled " + cb.gameObject.name);
+            if (IsBlockedByOverlay(cb.transform, out var blocker))
+                return ActionResult.Blocked("blocked: " + blocker + " on " + cb.gameObject.name);
+            string name = cb.gameObject.name;
+            var callback = cb.onClickedCallback;
+            if (callback != null)
+            {
+                callback.Invoke();
+                return ActionResult.Requested(prefix + "ButtonBase.onClickedCallback on " + name);
+            }
+            var gestureCallback = cb.GetLongTapGesture()?.onClickedCallback;
+            if (gestureCallback == null) return ActionResult.Unavailable(unavailable);
+            gestureCallback.Invoke();
+            return ActionResult.Requested(prefix + "LongTapGesture.onClickedCallback on " + name);
+        }
+
         internal static bool InvokeCampusButton(Campus.Common.CampusButton cb, out string detail)
         {
-            detail = "";
-            if (cb == null) return false;
-            try
-            {
-                if (!cb.gameObject.activeInHierarchy || !cb.IsEnabled || cb.IsDisabled) return false;
-                if (IsBlockedByOverlay(cb.transform, out var blocker))
-                {
-                    detail = "blocked: " + blocker + " on " + cb.gameObject.name;
-                    return false;
-                }
-                var prop = typeof(Qua.UI.ButtonBase).GetProperty("onClickedCallback", Flags);
-                if (prop != null && prop.GetValue(cb, null) is Il2CppSystem.Action cbk)
-                {
-                    cbk.Invoke();
-                    detail = "ButtonBase.onClickedCallback on " + cb.gameObject.name;
-                    return true;
-                }
-                var gesture = cb.GetLongTapGesture();
-                if (gesture != null && gesture.onClickedCallback != null)
-                {
-                    gesture.onClickedCallback.Invoke();
-                    detail = "LongTapGesture.onClickedCallback on " + cb.gameObject.name;
-                    return true;
-                }
-            }
-            catch (Exception e) { detail = e.Message; }
-            return false;
+            var result = Press(cb, "", "");
+            detail = result.message;
+            return result.status == "requested";
         }
+
         internal static bool ClickSheetExecute(UnityEngine.Component sheet, out string detail)
         {
             detail = "";
@@ -321,23 +363,15 @@ namespace GakumasPilotBridge
             return cv != null && InvokeCampusButton(cv.ExecuteButton, out detail);
         }
 
-        internal static bool ClickSheetCancel(UnityEngine.Component sheet, out string detail)
-        {
-            detail = "";
-            if (!IsSheetReady(sheet)) return false;
-            var cv = GetSheetCommonView(sheet);
-            return cv != null && InvokeCampusButton(cv.CancelButton, out detail);
-        }
-
-        internal static string DismissLoading()
+        internal static ActionResult DismissLoading()
         {
             try
             {
                 bool active = Campus.Common.LoadingManager.IsActive;
                 if (active) Campus.Common.LoadingManager.HideImmediate();
-                return active ? "hid loading overlay" : "loading already idle";
+                return active ? ActionResult.Requested("hid loading overlay") : ActionResult.Completed("loading already idle");
             }
-            catch (Exception e) { return "loading_hide failed: " + e.Message; }
+            catch (Exception e) { return ActionResult.Failed("loading_hide failed: " + e.Message); }
         }
     }
 }

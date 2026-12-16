@@ -8,7 +8,6 @@ import {
   LayoutDashboard,
   Plug,
   PlugZap,
-  Puzzle,
   Rocket,
   Settings,
   ShoppingBag,
@@ -32,7 +31,8 @@ import { LuaStudioView } from "./views/LuaStudioView";
 import { InspectorView } from "./views/InspectorView";
 import { SettingsView } from "./views/SettingsView";
 import { ScriptConfigView } from "./views/ScriptConfigView";
-import { ScriptUiView } from "./views/ScriptUiView";
+import { ProduceView } from "./views/ProduceView";
+import { ShopView } from "./views/ShopView";
 
 type NavKey =
   | "overview"
@@ -41,34 +41,24 @@ type NavKey =
   | "lua"
   | "inspector"
   | "settings"
-  | `ext:${string}`;
+  | "produce.run"
+  | "daily.shop";
 
 const NAV_ITEMS: {
-  id: Exclude<NavKey, `ext:${string}`>;
+  id: NavKey;
   label: string;
   sub: string;
   icon: React.ComponentType<{ className?: string }>;
 }[] = [
-  { id: "overview", label: "总览 & 日常", sub: "控制中心与日常闭环", icon: LayoutDashboard },
+  { id: "overview", label: "总览 & 任务", sub: "日常与限时活动", icon: LayoutDashboard },
+  { id: "produce.run", label: "培育 & 考试", sub: "开局设置、规划与实况", icon: Sparkles },
+  { id: "daily.shop", label: "商店策略", sub: "每日兑换与免费礼包", icon: ShoppingBag },
   { id: "configs", label: "脚本配置", sub: "声明式策略与 JSON", icon: SlidersHorizontal },
   { id: "runs", label: "运行记录", sub: "任务轨迹与排障导出", icon: Clock },
   { id: "lua", label: "Lua 策略台", sub: "热重载编辑器与调试", icon: Code2 },
-  { id: "inspector", label: "事件 & 原语", sub: "NDJSON 流与直调台", icon: Activity },
+  { id: "inspector", label: "游戏检查器", sub: "控件、状态对比与事件", icon: Activity },
   { id: "settings", label: "设置 & 护栏", sub: "SafetyGuard 与定时", icon: Settings },
 ];
-
-function resolveExtensionIcon(icon?: string | null) {
-  switch (icon) {
-    case "shopping-bag":
-      return ShoppingBag;
-    case "sparkles":
-      return Sparkles;
-    case "sliders":
-      return SlidersHorizontal;
-    default:
-      return Puzzle;
-  }
-}
 
 export default function App() {
   const [nav, setNav] = useState<NavKey>("overview");
@@ -80,6 +70,8 @@ export default function App() {
   const [editorCode, setEditorCode] = useState<string>("");
   const [savedCode, setSavedCode] = useState<string>("");
   const [luaOutput, setLuaOutput] = useState<LuaRunOutput | null>(null);
+  const [luaError, setLuaError] = useState<string | null>(null);
+  const [snapshot, setSnapshot] = useState<string | null>(null);
   const [events, setEvents] = useState<BridgeEvent[]>([]);
   const [config, setConfig] = useState<PilotConfig | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -106,8 +98,9 @@ export default function App() {
 
   const reloadManifests = useCallback(async () => {
     try {
-      const m = await api.listScriptManifests();
-      setManifests(m);
+      const [files, tasks] = await Promise.all([api.listScripts(), api.listScriptManifests()]);
+      setScripts(files);
+      setManifests(tasks);
     } catch (e) {
       notify(`扫描脚本 Schema 失败: ${e}`, "error");
     }
@@ -150,15 +143,22 @@ export default function App() {
       notify(`需要人工接管 [${ev.payload.kind}]: ${ev.payload.reason}`, "error");
       api.getStatus().then(setStatus).catch(() => {});
     });
+    let rescan: number | undefined;
+    const unlistenScripts = listen("pilot://scripts-changed", () => {
+      clearTimeout(rescan);
+      rescan = window.setTimeout(reloadManifests, 250);
+    });
     const timer = setInterval(() => {
       api.getStatus().then(setStatus).catch(() => {});
     }, 3000);
     return () => {
       clearInterval(timer);
+      clearTimeout(rescan);
+      unlistenScripts.then((f) => f());
       unlistenEv.then((f) => f());
       unlistenHo.then((f) => f());
     };
-  }, [loadAll, notify]);
+  }, [loadAll, notify, reloadManifests]);
 
   const devMode = Boolean(config?.developer_mode);
 
@@ -173,10 +173,11 @@ export default function App() {
       notify("请先在「设置 & 护栏」启用开发者选项以打开 Lua 策略台", "info");
       return;
     }
-    setSelectedScript(relPath);
-    if (switchTab) setNav("lua");
+    if (editorCode !== savedCode && !window.confirm("切换脚本会放弃未保存的编辑，确定继续？")) return;
     try {
-      const content = await api.readScript(relPath);
+      const content = relPath ? await api.readScript(relPath) : "";
+      setSelectedScript(relPath);
+      if (switchTab) setNav("lua");
       setEditorCode(content);
       setSavedCode(content);
     } catch (e) {
@@ -184,12 +185,18 @@ export default function App() {
     }
   };
 
-  const handleSaveScript = async () => {
+  const handleSaveScript = async (draftName: string) => {
+    if (!selectedScript && !/^[a-zA-Z0-9_-]{1,57}$/.test(draftName)) {
+      notify("请填写活动文件名（1–57 位英文、数字、下划线或短横线）", "error");
+      return;
+    }
+    const path = selectedScript || `events/${draftName}.lua`;
     try {
-      await api.saveScript(selectedScript, editorCode);
+      await api.saveScript(path, editorCode, !selectedScript);
+      setSelectedScript(path);
       setSavedCode(editorCode);
       await reloadManifests();
-      notify(`已保存并热重载: ${selectedScript}`, "success");
+      notify(`已保存并热重载: ${path}`, "success");
     } catch (e) {
       notify(`保存失败: ${e}`, "error");
     }
@@ -200,18 +207,25 @@ export default function App() {
     setNav("configs");
   };
 
-  const handleOpenExtension = (relPath: string) => {
-    setNav(`ext:${relPath}`);
-  };
-
   const handleRunScript = async (relPath: string, args?: unknown) => {
     setBusy(true);
+    setLuaError(null);
     notify(`开始执行: ${relPath}`, "info");
     try {
       const out = await api.runScript(relPath, args ?? {});
       setLuaOutput(out);
-      notify(`执行完成: ${relPath}`, "success");
+      const result = out.result as { status?: string; ok?: boolean } | null;
+      if (result?.status === "disabled") {
+        notify("任务未启用，请先填写活动配置。", "info");
+      } else if (result?.ok === false || (relPath === "daily/run_all.lua" &&
+        Object.values((out.result ?? {}) as Record<string, { ok: boolean }>).some((step) => step.ok === false))) {
+        notify(`任务存在未完成的步骤，请查看输出：${relPath}`, "error");
+      } else {
+        notify(`执行完成: ${relPath}`, "success");
+      }
     } catch (e) {
+      setLuaOutput(null);
+      setLuaError(String(e));
       notify(`执行失败: ${e}`, "error");
     } finally {
       setBusy(false);
@@ -219,13 +233,18 @@ export default function App() {
     }
   };
 
-  const handleEvalSnippet = async () => {
+  const handleEvalSnippet = async (code: string) => {
     setBusy(true);
+    setLuaError(null);
     try {
-      const out = await api.evalLua(editorCode);
+      const out = snapshot === null
+        ? await api.evalLua(code)
+        : await api.evalOffline(code, JSON.parse(snapshot));
       setLuaOutput(out);
       notify("代码片段执行完成", "success");
     } catch (e) {
+      setLuaOutput(null);
+      setLuaError(String(e));
       notify(`片段执行失败: ${e}`, "error");
     } finally {
       setBusy(false);
@@ -236,19 +255,10 @@ export default function App() {
     (item) => devMode || (item.id !== "lua" && item.id !== "inspector"),
   );
 
-  const extensionManifests = manifests
-    .filter((m) => m.ui && m.ui.placement !== "hidden")
-    .sort((a, b) => (a.ui?.order ?? 100) - (b.ui?.order ?? 100) || a.relPath.localeCompare(b.relPath));
-  const activeExtension = nav.startsWith("ext:")
-    ? extensionManifests.find((m) => `ext:${m.relPath}` === nav) ?? null
-    : null;
-
-  const currentNavMeta = activeExtension
-    ? {
-        label: activeExtension.ui?.title ?? activeExtension.name,
-        sub: activeExtension.ui?.subtitle ?? activeExtension.relPath,
-      }
-    : NAV_ITEMS.find((n) => n.id === nav) ?? NAV_ITEMS[0];
+  const currentNavMeta = NAV_ITEMS.find((n) => n.id === nav) ?? NAV_ITEMS[0];
+  const TaskView = nav === "produce.run" ? ProduceView : nav === "daily.shop" ? ShopView : null;
+  const task = TaskView && manifests.find((m) => m.id === nav);
+  const taskBusy = busy || Boolean(status?.runningTask);
 
   return (
     <div className="app-bg flex h-screen w-screen overflow-hidden text-zinc-100">
@@ -297,47 +307,6 @@ export default function App() {
             );
           })}
 
-          {extensionManifests.length > 0 && (
-            <div className="pt-3">
-              <div className="mb-1.5 px-3 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-                脚本扩展
-              </div>
-              <div className="space-y-1">
-                {extensionManifests.map((m) => {
-                  const key: NavKey = `ext:${m.relPath}`;
-                  const active = nav === key;
-                  const ExtIcon = resolveExtensionIcon(m.ui?.icon);
-                  return (
-                    <button
-                      key={key}
-                      onClick={() => setNav(key)}
-                      className={`group flex w-full items-center gap-3 rounded-xl px-3 py-2 text-left transition ${
-                        active
-                          ? "bg-gradient-to-r from-violet-500/20 to-rose-500/12 text-white ring-1 ring-violet-500/35"
-                          : "text-zinc-400 hover:bg-white/[0.045] hover:text-zinc-100"
-                      }`}
-                    >
-                      <ExtIcon
-                        className={`h-4 w-4 shrink-0 ${
-                          active
-                            ? "text-violet-300"
-                            : "text-zinc-500 group-hover:text-zinc-300"
-                        }`}
-                      />
-                      <div className="min-w-0">
-                        <div className="truncate text-xs font-semibold">
-                          {m.ui?.title ?? m.name}
-                        </div>
-                        <div className="truncate text-[10px] text-zinc-500">
-                          {m.ui?.subtitle ?? m.id}
-                        </div>
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          )}
         </nav>
 
         {/* Sidebar Connection Card */}
@@ -376,7 +345,7 @@ export default function App() {
             <span className="hidden text-xs text-zinc-500 sm:inline">
               {currentNavMeta.sub}
             </span>
-            {busy && (
+            {taskBusy && (
               <Badge tone="rose" dot pulse>
                 任务执行中
               </Badge>
@@ -463,10 +432,10 @@ export default function App() {
           {nav === "overview" && (
             <OverviewView
               status={status}
-              scripts={scripts}
               manifests={manifests}
-              busy={busy}
+              busy={taskBusy}
               luaOutput={luaOutput}
+              luaError={luaError}
               onRefresh={async () => {
                 try {
                   await api.refreshState();
@@ -477,8 +446,7 @@ export default function App() {
               }}
               onRunScript={handleRunScript}
               onOpenLua={devMode ? (p) => handleOpenScript(p, true) : undefined}
-              onOpenConfig={handleOpenConfig}
-              onOpenExtension={handleOpenExtension}
+              onOpenConfig={(m) => m.id === "daily.shop" ? setNav("daily.shop") : handleOpenConfig(m.relPath)}
               notify={notify}
             />
           )}
@@ -492,16 +460,19 @@ export default function App() {
                 notify("脚本配置 Schema 已刷新", "info");
               }}
               onOpenLua={devMode ? (p) => handleOpenScript(p, true) : undefined}
-              onOpenExtension={handleOpenExtension}
+              onOpenTask={setNav}
               notify={notify}
             />
           )}
 
-          {activeExtension && (
-            <ScriptUiView
-              manifest={activeExtension}
+          {TaskView && !task && (
+            <div className="text-sm text-zinc-400">找不到任务 {nav}。请检查脚本目录与 Lua 语法。</div>
+          )}
+          {TaskView && task && (
+            <TaskView
+              manifest={task}
               connected={Boolean(status?.connected)}
-              busy={busy}
+              busy={taskBusy}
               onRefreshStatus={refreshStatus}
               onOpenConfig={handleOpenConfig}
               onOpenLua={devMode ? (p) => handleOpenScript(p, true) : undefined}
@@ -517,18 +488,17 @@ export default function App() {
               selectedScript={selectedScript}
               editorCode={editorCode}
               dirty={editorCode !== savedCode}
-              busy={busy}
+              busy={taskBusy}
               luaOutput={luaOutput}
+              luaError={luaError}
+              snapshot={snapshot}
+              onSnapshot={setSnapshot}
               onSelectScript={(p) => handleOpenScript(p, false)}
               onChangeCode={setEditorCode}
               onSave={handleSaveScript}
               onRun={() => handleRunScript(selectedScript)}
               onEval={handleEvalSnippet}
-              onReloadList={async () => {
-                setScripts(await api.listScripts());
-                await reloadManifests();
-                notify("脚本列表与配置 Schema 已刷新", "info");
-              }}
+              onReloadList={reloadManifests}
             />
           )}
 
@@ -537,6 +507,15 @@ export default function App() {
               events={events}
               connected={Boolean(status?.connected)}
               onClearEvents={() => setEvents([])}
+              onUseSnapshot={(json) => {
+                setSnapshot(json);
+                if (editorCode === savedCode) {
+                  setSelectedScript("");
+                  setEditorCode("return snapshot");
+                  setSavedCode("");
+                }
+                setNav("lua");
+              }}
               notify={notify}
             />
           )}

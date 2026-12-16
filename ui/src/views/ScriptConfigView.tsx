@@ -18,12 +18,13 @@ interface ScriptConfigViewProps {
   initialScript?: string | null;
   onReloadManifests: () => Promise<void>;
   onOpenLua?: (relPath: string) => void;
-  onOpenExtension?: (relPath: string) => void;
+  onOpenTask: (id: "daily.shop" | "produce.run") => void;
   notify: (msg: string, level?: "info" | "success" | "error") => void;
 }
 
 const CATEGORY_LABELS: Record<string, string> = {
   daily: "日常自动化 (daily/)",
+  events: "限时活动 (events/)",
   produce: "培育与考试 (produce/)",
 };
 
@@ -32,7 +33,7 @@ export function ScriptConfigView({
   initialScript,
   onReloadManifests,
   onOpenLua,
-  onOpenExtension,
+  onOpenTask,
   notify,
 }: ScriptConfigViewProps) {
   const configurable = useMemo(
@@ -96,11 +97,13 @@ export function ScriptConfigView({
     [notify],
   );
 
+  const page = activeManifest?.id === "daily.shop" || activeManifest?.id === "produce.run"
+    ? activeManifest.id : null;
+
   useEffect(() => {
-    if (activeManifest) {
-      loadConfigFor(activeManifest);
-    }
-  }, [activeManifest, loadConfigFor]);
+    if (activeManifest) loadConfigFor(activeManifest);
+    // Re-scanning Lua files must not replace unsaved form or JSON edits.
+  }, [activeManifest?.relPath, activeManifest?.configNamespace, loadConfigFor]);
 
   const currentSerialized = useMemo(() => {
     if (mode === "json") return rawJson;
@@ -464,7 +467,6 @@ export function ScriptConfigView({
                       >
                         <div className="flex items-center justify-between gap-1.5">
                           <span className="truncate text-xs font-semibold">{m.name}</span>
-                          {m.ui && <Badge tone="indigo">面板</Badge>}
                         </div>
                         <span className="mt-0.5 truncate font-mono text-[10px] text-zinc-500">
                           config/{m.configNamespace}.json
@@ -504,9 +506,9 @@ export function ScriptConfigView({
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
-                {activeManifest.ui && onOpenExtension && (
+                {page && (
                   <button
-                    onClick={() => onOpenExtension(activeManifest.relPath)}
+                    onClick={() => onOpenTask(page)}
                     className="inline-flex items-center gap-1.5 rounded-lg border border-violet-500/35 bg-violet-500/15 px-2.5 py-1.5 text-xs font-medium text-violet-200 hover:bg-violet-500/25"
                   >
                     <ExternalLink className="h-3.5 w-3.5" /> 打开独立面板

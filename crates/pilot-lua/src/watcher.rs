@@ -20,6 +20,7 @@ impl ScriptWatcher {
 
         let mut watcher = RecommendedWatcher::new(
             move |res: Result<Event, notify::Error>| match res {
+                Ok(ev) if ev.kind.is_access() => {}
                 Ok(ev) => {
                     for p in ev.paths {
                         if p.extension().and_then(|e| e.to_str()) == Some("lua") {

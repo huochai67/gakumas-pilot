@@ -210,12 +210,18 @@ export function RunsView({ notify }: RunsViewProps) {
                           {s.screen}
                         </span>
                       )}
+                      {s.topLayer && s.topLayer !== "(none)" && (
+                        <span className="text-indigo-300">{s.topLayer}</span>
+                      )}
                       {s.errorCode && <Badge tone="rose">{s.errorCode}</Badge>}
                     </div>
                     <span className="text-[10.5px] text-zinc-500 tabular-nums">
                       {s.elapsedMs != null ? `${s.elapsedMs}ms` : ""}
                     </span>
                   </div>
+                  {s.summary && s.summary !== "ok" && (
+                    <pre className="mt-1.5 whitespace-pre-wrap break-words text-zinc-300">{s.summary}</pre>
+                  )}
                   {typeof s.params === "object" &&
                     s.params !== null &&
                     Object.keys(s.params as Record<string, unknown>).length > 0 && (

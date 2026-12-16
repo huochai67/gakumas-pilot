@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useImperativeHandle, useRef, type Ref } from "react";
 import { basicSetup } from "codemirror";
 import { EditorState } from "@codemirror/state";
 import { EditorView, keymap } from "@codemirror/view";
@@ -6,19 +6,35 @@ import { StreamLanguage } from "@codemirror/language";
 import { lua } from "@codemirror/legacy-modes/mode/lua";
 import { oneDark } from "@codemirror/theme-one-dark";
 
+export interface LuaEditorHandle {
+  selectedCode: () => string | null;
+}
+
 interface LuaEditorProps {
   value: string;
   onChange: (next: string) => void;
   onSave?: () => void;
+  ref: Ref<LuaEditorHandle>;
+  onSelection: (selected: boolean) => void;
 }
 
-export function LuaEditor({ value, onChange, onSave }: LuaEditorProps) {
+export function LuaEditor({ value, onChange, onSave, ref, onSelection }: LuaEditorProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const viewRef = useRef<EditorView | null>(null);
   const onChangeRef = useRef(onChange);
   const onSaveRef = useRef(onSave);
   onChangeRef.current = onChange;
   onSaveRef.current = onSave;
+
+  useImperativeHandle(ref, () => ({
+    selectedCode: () => {
+      const state = viewRef.current?.state;
+      if (!state || state.selection.main.empty) return null;
+      const { from, to } = state.selection.main;
+      // Keep traceback lines aligned with the file, including CRLF documents.
+      return "\n".repeat(state.doc.lineAt(from).number - 1) + state.sliceDoc(from, to);
+    },
+  }), []);
 
   useEffect(() => {
     if (!hostRef.current) return;
@@ -38,6 +54,9 @@ export function LuaEditor({ value, onChange, onSave }: LuaEditorProps) {
           },
         ]),
         EditorView.updateListener.of((update) => {
+          if (update.selectionSet || update.docChanged) {
+            onSelection(!update.state.selection.main.empty);
+          }
           if (update.docChanged) {
             onChangeRef.current(update.state.doc.toString());
           }
@@ -49,6 +68,7 @@ export function LuaEditor({ value, onChange, onSave }: LuaEditorProps) {
     return () => {
       view.destroy();
       viewRef.current = null;
+      onSelection(false);
     };
   }, []);
 

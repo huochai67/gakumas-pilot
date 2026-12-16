@@ -34,6 +34,12 @@ pub fn reduce_snapshot(prev: &GameSnapshot, incoming: &GameSnapshot) -> GameSnap
         screen_state: pick(&prev.screen_state, &incoming.screen_state),
         top_layer: pick(&prev.top_layer, &incoming.top_layer),
         layers_active: pick_bool(prev.layers_active, incoming.layers_active),
+        // A new layer must establish its own readiness, never inherit the old sheet's.
+        sheet_ready: if trust_ok && incoming.top_layer.is_some() && incoming.top_layer != prev.top_layer {
+            incoming.sheet_ready
+        } else {
+            pick_bool(prev.sheet_ready, incoming.sheet_ready)
+        },
         loading: pick_bool(prev.loading, incoming.loading),
         error_sheet_active: pick_bool(prev.error_sheet_active, incoming.error_sheet_active),
         adv_active: pick_bool(prev.adv_active, incoming.adv_active),
@@ -67,6 +73,8 @@ pub fn apply_event(prev: &GameSnapshot, ev: &BridgeEvent) -> GameSnapshot {
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
             patch.top_layer = p.get("topLayer").and_then(|v| v.as_str()).map(str::to_string);
+            patch.layers_active = p.get("layersActive").and_then(|v| v.as_bool());
+            patch.sheet_ready = p.get("sheetReady").and_then(|v| v.as_bool());
             patch.loading = p.get("loading").and_then(|v| v.as_bool());
             patch.error_sheet_active = p.get("errorSheetActive").and_then(|v| v.as_bool());
             patch.adv_active = p.get("advActive").and_then(|v| v.as_bool());
@@ -77,6 +85,7 @@ pub fn apply_event(prev: &GameSnapshot, ev: &BridgeEvent) -> GameSnapshot {
         BridgeEventKind::LayerChanged => {
             patch.top_layer = p.get("topLayer").and_then(|v| v.as_str()).map(str::to_string);
             patch.layers_active = p.get("layersActive").and_then(|v| v.as_bool());
+            patch.sheet_ready = p.get("sheetReady").and_then(|v| v.as_bool());
         }
         BridgeEventKind::ErrorSheet => {
             patch.error_sheet_active = p.get("active").and_then(|v| v.as_bool());
@@ -189,6 +198,21 @@ mod tests {
         assert_eq!(next.screen.as_deref(), Some("home"));
         assert_eq!(next.loading, Some(true));
         assert_eq!(next.ts_ms, 200);
+    }
+
+    #[test]
+    fn a_replacement_sheet_is_not_ready_until_observed() {
+        let initial = GameSnapshot {
+            top_layer: Some("Reward".into()), sheet_ready: Some(true), ..Default::default()
+        };
+        let mut ev = BridgeEvent {
+            seq: 1, ts_ms: 1, kind: BridgeEventKind::LayerChanged,
+            payload: serde_json::json!({"topLayer": "Confirm", "layersActive": true}),
+        };
+        let next = apply_event(&initial, &ev);
+        assert_eq!(next.sheet_ready, None);
+        ev.payload = serde_json::json!({"topLayer": "Confirm", "sheetReady": true});
+        assert_eq!(apply_event(&next, &ev).sheet_ready, Some(true));
     }
 
     #[test]

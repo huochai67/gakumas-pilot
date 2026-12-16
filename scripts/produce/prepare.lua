@@ -112,7 +112,7 @@ local function select_idol(cfg, want_card, want_char, confirm)
     end
 
     -- Never send a second selection to work around a delayed reactive update.
-    -- The bridge rechecks the ID on the UI thread immediately before clicking.
+    -- The bridge rechecks the ID on the game thread immediately before clicking.
     pilot.sleep(200)
     local success = false
     local finished, prep = wait_for_prepare(function(p, st)
@@ -238,7 +238,7 @@ function M.select_scenario_and_idol(cfg, opts)
         local ok_idol, prep_idol = wait_for_prepare(function(p, st)
             -- Auto-confirm any informational/tutorial sheet popped on entering a scenario
             if st and st.layersActive and st.topLayer and tostring(st.topLayer):find("SimpleSheet") then
-                pilot.act.sheet_confirm()
+                pilot.act.sheet_confirm({ expectedLayer = st.topLayer })
                 pilot.sleep(400)
                 return false
             end

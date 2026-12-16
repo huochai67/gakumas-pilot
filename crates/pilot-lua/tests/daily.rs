@@ -1,0 +1,375 @@
+use pilot_core::{HandoffMode, MockBackend, PilotConfig, PilotEngine};
+use pilot_lua::LuaRunner;
+use std::{fs, path::PathBuf, sync::Arc};
+
+async fn scenario(name: &str, code: &str) {
+    let tmp = std::env::temp_dir().join(format!("pilot_daily_{name}_{}", std::process::id()));
+    fs::create_dir_all(&tmp).unwrap();
+    let cfg = PilotConfig {
+        config_dir: tmp.join("config"),
+        runs_dir: tmp.join("runs"),
+        data_dir: tmp.join("data"),
+        master_pack_path: tmp.join("missing.gkmp"),
+        ..PilotConfig::default()
+    };
+    let backend = Arc::new(MockBackend::new());
+    let engine = PilotEngine::new(cfg, backend.clone(), HandoffMode::CliFailFast).unwrap();
+    let runner = LuaRunner::new(
+        engine,
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts"),
+    );
+    let clock = r#"
+        local now = 0
+        pilot.time.monotonic_ms = function() return now end
+        pilot.wait.change = function(ms) now = now + ms end
+        local requested = {status='requested', message='queued'}
+    "#;
+    let result = runner.eval_snippet(&format!("{clock}\n{code}"), false).await;
+    drop(runner);
+    fs::remove_dir_all(tmp).unwrap();
+    result.unwrap();
+    assert!(backend.recorded_calls().await.is_empty());
+}
+
+#[tokio::test]
+async fn wait_deadline_includes_reads_and_preserves_failures() {
+    scenario("wait", r#"
+        local ui = require('lib.ui')
+        local reads = 0
+        local found = ui.wait_until(function()
+            reads = reads + 1
+            if now == 410 then return 'ready' end
+            now = now + 40
+        end, 410)
+        assert(found == 'ready' and reads == 3)
+        assert(ui.wait_until(function() return false end, 35) == nil and now == 445)
+        local ok, err = pcall(ui.wait_until, function() error('read failed') end, 400)
+        assert(not ok and tostring(err):find('read failed', 1, true))
+        pilot.wait.change = function() error('cancelled') end
+        ok, err = pcall(ui.wait_until, function() return false end, 400)
+        assert(not ok and tostring(err):find('cancelled', 1, true))
+    "#).await;
+}
+
+#[tokio::test]
+async fn label_click_requires_one_enabled_button_with_an_unambiguous_path() {
+    scenario("label", r#"
+        local ui = require('lib.ui')
+        local button = {path='Screen/Claim',active=true,clickable=true,interactable=false}
+        local nodes = {
+            {path='Screen',active=true,clickable=true},
+            button,
+            {path='Screen/Claim/Text',active=true,text='Claim'},
+        }
+        pilot.read.layout = function() return {nodes=nodes} end
+        local clicks = {}
+        pilot.act.click_path = function(p)
+            clicks[#clicks+1] = p.path
+            return requested
+        end
+        assert(not ui.click_text('Claim'))
+        button.interactable = true
+        nodes[4] = button
+        assert(not ui.click_text('Claim'))
+        nodes[4] = {path='Other',active=true,clickable=true,text='Claim'}
+        assert(not ui.click_text('Claim'))
+        nodes[4].active = false
+        assert(ui.click_text('Claim'))
+        assert(#clicks == 1 and clicks[1] == 'Screen/Claim')
+    "#).await;
+}
+
+#[tokio::test]
+async fn capsule_uses_one_guarded_batch_per_kind_with_live_limits() {
+    scenario("capsule", r#"
+        local capsule = require('daily.capsule')
+        pilot.config.save(capsule.id, {kinds={'logic','sense','anomaly'}})
+        local screen, layer, opened = 'coin_gasha', nil, nil
+        local receipts, machines = {}, {
+            {kind='friend', unlocked=true, drawCost=5, coinBalance=50, maxDrawCount=10},
+            {kind='logic', unlocked=true, drawCost=5, coinBalance=19, maxDrawCount=10},
+            {kind='sense', unlocked=true, drawCost=1, coinBalance=80, maxDrawCount=4},
+            {kind='anomaly', unlocked=false, drawCost=1, coinBalance=80, maxDrawCount=10},
+        }
+        pilot.state = function() return {screen=screen, topLayer=layer, layersActive=layer~=nil, sheetReady=true} end
+        pilot.nav.goto_screen = function(target)
+            assert(screen == 'CoinGashaResult' and target == 'coin_gasha')
+            screen = target
+            return requested
+        end
+        pilot.read.capsule_state = function()
+            local rows = {}
+            for i,m in ipairs(machines) do
+                rows[i] = {}
+                for k,v in pairs(m) do rows[i][k] = v end
+            end
+            return {machines=rows}
+        end
+        pilot.act.capsule_draw = function(p)
+            assert(not opened and screen == 'coin_gasha')
+            layer, opened = 'HomeGashaItemConfirmSheetPresenter', p.kind
+            return requested
+        end
+        pilot.act.sheet_confirm = function(p)
+            assert(p.expectedLayer == layer and p.kind == opened)
+            local m = machines[opened == 'logic' and 2 or 3]
+            assert(p.drawCost == m.drawCost)
+            m.coinBalance = m.coinBalance - p.drawCost * p.drawCount
+            receipts[#receipts+1] = p.kind .. ':' .. p.drawCount
+            if opened == 'logic' then screen = 'CoinGashaResult' end
+            layer, opened = nil, nil
+            return requested
+        end
+        local first = capsule.run({})
+        assert(table.concat(first.drawn, ',') == 'logic,sense')
+        assert(first.counts.logic == 1 and first.counts.sense == 1)
+        local second = capsule.run({args={drawCount=7}})
+        assert(second.counts.logic == 2 and second.counts.sense == 4)
+        local third = capsule.run({args={drawCount=3}})
+        assert(third.counts.logic == nil and third.counts.sense == 3)
+        assert(table.concat(receipts, ',') == 'logic:1,sense:1,logic:2,sense:4,sense:3')
+        assert(machines[2].coinBalance == 4 and machines[3].coinBalance == 72)
+        assert(pilot.config.read(capsule.id).drawCount == 1)
+    "#).await;
+}
+
+#[tokio::test]
+async fn capsule_rejects_invalid_counts_and_stops_on_uncertain_debit() {
+    scenario("capsule_unverified", r#"
+        local capsule = require('daily.capsule')
+        local clicks, confirms, layer = 0, 0, nil
+        local row = {kind='friend', unlocked=true, drawCost=2, coinBalance=100}
+        pilot.state = function() return {screen='coin_gasha', topLayer=layer, layersActive=layer~=nil} end
+        pilot.read.capsule_state = function() return {machines={row}} end
+        pilot.act.capsule_draw = function()
+            clicks = clicks + 1
+            layer = 'HomeGashaItemConfirmSheetPresenter'
+            return requested
+        end
+        pilot.act.sheet_confirm = function()
+            confirms, layer = confirms + 1, nil
+            row.coinBalance = 98 -- only one draw debited instead of five
+            return requested
+        end
+        local ok, err = pcall(capsule.run, {args={drawCount=5}})
+        assert(not ok and tostring(err):find('GakumasPilotBridge.dll', 1, true))
+        row.maxDrawCount = 10
+        for _, count in ipairs({0, -1, 1.5, '3'}) do
+            assert(not pcall(capsule.run, {args={drawCount=count}}))
+        end
+        assert(clicks == 0)
+        assert(not pcall(capsule.run, {args={drawCount=5}}))
+        assert(clicks == 1 and confirms == 1)
+    "#).await;
+}
+
+#[tokio::test]
+async fn capsule_waits_for_input_and_surfaces_a_blocked_button_without_replaying() {
+    scenario("capsule_blocker", r#"
+        local capsule = require('daily.capsule')
+        local sheet = 'HomeGashaItemConfirmSheetPresenter'
+        local active, opens, confirms = false, 0, 0
+        local row = {kind='friend', unlocked=true, coinBalance=100, drawCost=10, maxDrawCount=10}
+        pilot.read.capsule_state = function() return {machines={row}} end
+        pilot.state = function()
+            return {screen='coin_gasha', layersActive=active, topLayer=active and sheet or '(none)',
+                sheetReady=active and now>=750}
+        end
+        pilot.act.capsule_draw = function()
+            opens, active = opens + 1, true
+            return requested
+        end
+        pilot.act.sheet_confirm = function(p)
+            assert(now>=750 and p.expectedLayer==sheet and p.drawCount==1 and p.drawCost==10)
+            confirms = confirms + 1
+            return {status='blocked',message='CampusBlocking(DialogFrontBlocking) on ExecuteButton'}
+        end
+        local ok, err = pcall(capsule.run, {})
+        assert(not ok and tostring(err):find('DialogFrontBlocking', 1, true), tostring(err))
+        -- A second invocation doesn't own the old confirmation.
+        ok, err = pcall(capsule.run, {})
+        assert(not ok and tostring(err):find(sheet, 1, true))
+        assert(opens==1 and confirms==1 and row.coinBalance==100)
+    "#).await;
+}
+
+#[tokio::test]
+async fn receipt_waits_for_the_cancel_button_and_never_confirms_a_blocked_close() {
+    scenario("receipt_input", r#"
+        local dialog = require('lib.dialog')
+        local layer = 'MissionReceiveResultSheetPresenter'
+        local closes = 0
+        pilot.state = function()
+            return {layersActive=true, topLayer=layer, sheetReady=now>=750}
+        end
+        pilot.act.sheet_close = function(p)
+            assert(now>=750 and p.expectedLayer==layer)
+            closes = closes + 1
+            return {status='blocked',message='DialogFrontBlocking on CancelButton'}
+        end
+        pilot.act.sheet_confirm = function() error('must not confirm when close was blocked') end
+        local _, reason = dialog.wait_result(function() return true end, 500)
+        assert(reason:find(layer,1,true) and closes==0)
+        assert(not dialog.dismiss_rewards() and closes==1)
+    "#).await;
+}
+
+#[tokio::test]
+async fn failed_back_navigation_prevents_home_jump() {
+    scenario("nav", r#"
+        local nav = require('lib.nav')
+        local screen = 'support_detail'
+        pilot.state = function() return {screen=screen} end
+        local back, jumps = 0, 0
+        pilot.act.click_path = function(p)
+            assert(p.path == 'BackButton')
+            back = back + 1
+            return requested
+        end
+        pilot.nav.goto_screen = function() jumps = jumps + 1; return requested end
+        assert(not pcall(nav.goto_screen, 'home'))
+        assert(back == 1 and jumps == 0)
+        screen = 'support'
+        assert(not pcall(nav.goto_screen, 'home'))
+        assert(jumps == 1)
+    "#).await;
+}
+
+#[tokio::test]
+async fn delayed_collection_never_resubmits_or_confirms_an_unknown_sheet() {
+    scenario("fee", r#"
+        local fee = require('daily.activity_fee')
+        local sent, layer = 0, nil
+        pilot.state = function() return {screen='home',layersActive=layer~=nil,topLayer=layer} end
+        pilot.read.daily_state = function()
+            return {moneyLastReceivedTime=100, moneyUnreceived=42, moneyReceivable=true}
+        end
+        pilot.act.daily_collect_money = function()
+            sent = sent + 1
+            if sent == 2 then layer = 'ShopProductConfirmSheetPresenter' end
+            return requested
+        end
+        assert(fee.run({}).collected == false and sent == 1)
+        assert(fee.run({}).collected == false and sent == 2)
+        layer = nil
+        pilot.act.daily_collect_money = function() return {status='unavailable'} end
+        local clicks = 0
+        pilot.act.click_path = function(p)
+            assert(p.path:match('/MoneyButton$'))
+            clicks = clicks + 1
+            return requested
+        end
+        pilot.read.daily_state = function()
+            return {moneyLastReceivedTime=100+clicks, moneyUnreceived=42, moneyReceivable=true}
+        end
+        assert(fee.run({}).collected and clicks == 1)
+    "#).await;
+}
+
+#[tokio::test]
+async fn rewards_are_drained_once_and_wrong_mission_tab_never_submits() {
+    scenario("mission", r#"
+        local layer, closing, received, overlays = nil, nil, false, 0
+        pilot.state = function()
+            if closing and now >= closing then layer, closing = nil, nil end
+            if received and not layer and overlays == 0 and now >= 750 then
+                layer = 'MissionReceiveRewardOverlayPresenter'
+            end
+            return {screen='mission',topLayer=layer,layersActive=layer~=nil,sheetReady=true}
+        end
+        pilot.read.mission_list = function(p)
+            local due = p.category == 'Weekly' or not received
+            return {activeCategory='Daily',items={{receivable=due}}}
+        end
+        pilot.act.mission_receive = function(p)
+            assert(not received and p.category == 'Daily')
+            received, layer = true, 'MissionReceiveResultSheetPresenter'
+            return requested
+        end
+        pilot.act.sheet_close = function(p)
+            assert(p.expectedLayer == layer and not closing)
+            closing = now + 500
+            return requested
+        end
+        pilot.read.layout = function()
+            return {nodes={{active=true,text='ウィークリー',path='CampusSimpleTabButtonGroup/Weekly/ButtonText'}}}
+        end
+        pilot.act.click_path = function(p)
+            if p.expectedLayer then
+                assert(p.expectedLayer == layer and layer == 'MissionReceiveRewardOverlayPresenter')
+                overlays, layer = overlays + 1, nil
+            else
+                assert(not layer and p.path:match('/Weekly$'))
+                -- A delivered tab click does not mean the model switched tabs.
+            end
+            return requested
+        end
+        local result = require('daily.missions').run({})
+        assert(overlays == 1 and not result.layersActiveAfter)
+        assert(result.dailyAfter == 0 and result.weeklyAfter == 1)
+    "#).await;
+}
+
+#[tokio::test]
+async fn confirmation_stops_on_layer_change_and_does_not_retry_a_pending_action() {
+    scenario("confirm", r#"
+        local dialog = require('lib.dialog')
+        local expected = 'WorkStartConfirmSheetPresenter'
+        local count = 0
+        pilot.act.sheet_confirm = function(p)
+            assert(p.expectedLayer == expected)
+            count = count + 1
+            return requested
+        end
+        pilot.state = function()
+            return {layersActive=true,topLayer=now==0 and expected or 'SimpleSheetPresenter',sheetReady=now>0}
+        end
+        assert(not dialog.confirm(expected) and count == 0)
+        pilot.state = function() return {layersActive=true,topLayer=expected,sheetReady=true} end
+        assert(not dialog.wait_result(function() return false end, 3000, expected))
+        assert(count == 1)
+
+        local switch = now + 250
+        pilot.state = function()
+            return {layersActive=now>=switch,topLayer=expected,sheetReady=true}
+        end
+        assert(not dialog.wait_result(function() return true end, 3000, expected))
+        assert(count == 1)
+    "#).await;
+}
+
+#[tokio::test]
+async fn support_requires_the_selected_card_and_an_observed_level_change() {
+    scenario("support", r#"
+        local screen, detail, ready = 'support', 'wrong', false
+        local executions = 0
+        pilot.state = function() return {screen=screen} end
+        pilot.read.support_list = function()
+            return {cards={{id='a',name='A',level=1,maxLevel=10}},
+                    detailCardId=detail,enhanceReady=ready}
+        end
+        pilot.act.support_upgrade = function(p)
+            assert(p.cardId == 'a' and p.level == 1)
+            if screen == 'support' then
+                assert(not p.execute)
+                screen = 'support_detail'
+            elseif p.execute then
+                assert(ready)
+                executions = executions + 1
+            else
+                assert(detail == 'a')
+                ready = true
+            end
+            return requested
+        end
+        pilot.act.click_path = function(p)
+            assert(p.path == 'BackButton')
+            screen = 'support'
+            return requested
+        end
+        local run = require('daily.support').run
+        assert(not run({args={force=true}}).upgraded and executions == 0)
+        detail = 'a'
+        assert(not run({args={force=true}}).upgraded and executions == 1)
+    "#).await;
+}
