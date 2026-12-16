@@ -1,7 +1,7 @@
 # gakumas-pilot
 
 面向《学园偶像大师》（Gakumas）的 **0-LLM 高速自动化自动驾驶仪**：
-- **Rust 单核引擎（`pilot-core`）**：统一 `State/Action` 抽象契约、不可绕过 `SafetyGuard` 安全护栏、轻量 `steps.jsonl` + 异常环形快照、直链 [`gakumas-engine`](../gakumas-engine)（Zero-NN `seedlock` 求解器与 `.gkmp` MasterPack 增量自编）。
+- **Rust 单核引擎（`pilot-core`）**：统一 `State/Action` 抽象契约、不可绕过 `SafetyGuard` 安全护栏、轻量 `steps.jsonl` + 异常环形快照、直链 [`gakumas-engine`](https://github.com/huochai67/gakumas-engine)（Zero-NN `seedlock` 求解器与 `.gkmp` MasterPack 增量自编）。
 - **Tauri 2 桌面 GUI + 同源 CLI（`gkpilot`）**：单核直嵌；GUI 运行时开放本地控制口（支持最小化到托盘），`gkpilot` CLI 自动附着复用会话避免并发抢占，未开 GUI 时独立无头直连游戏桥，适合外部 AI Agent 直接调用。
 - **Lua 5.4 任务脚本**：日常、活动和策略修改后下次运行生效。`configSchema` 自动生成配置表单；商店与培育实况由桌面端直接展示，不再读取脚本的 `ui` 字段。
 - **BepInEx 6 游戏桥（`GakumasPilotBridge.dll`）**：推送界面变化，提供游戏数据和操作。任务通过状态变化和限时复查确认结果。
@@ -23,7 +23,7 @@ Copy-Item plugin/bin/Release/net6.0/GakumasPilotBridge.dll "<GakumasRoot>\BepInE
 
 ### 2. 构建前端与 Rust 工作区
 
-将 `gakumas-engine` 的 `main` 工作树放在本项目同级（`../gakumas-engine`），需包含 `engine-deck`。首次升级后请更新桥接插件并运行 `gkpilot master-sync` 刷新规则包。培育中的纯技能卡奖励由内置 Mean 在点击前比较，结果随 `produce_deck_decision` 写入 `steps.jsonl`，不需要外部选卡程序或排行榜文件。
+Cargo 从 GitHub 拉取 `gakumas-engine` 的 `main` 分支，具体提交由 `Cargo.lock` 锁定，无需在本项目同级克隆引擎。首次升级后请更新桥接插件并运行 `gkpilot master-sync` 刷新规则包。培育中的纯技能卡奖励由内置 Mean 在点击前比较，结果随 `produce_deck_decision` 写入 `steps.jsonl`，不需要外部选卡程序或排行榜文件。
 
 ```powershell
 # 构建 React + Tailwind + CodeMirror 6 UI
