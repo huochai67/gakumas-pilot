@@ -956,7 +956,7 @@ checksum = "4ef6b89e5b37196644d8796de5268852ff179b44e96276cf4290264843743bb7"
 [[package]]
 name = "engine-bench"
 version = "0.6.0"
-source = "git+https://github.com/huochai67/gakumas-engine.git?branch=main#f5e0e446d8633621deee6a6084191389266f9bee"
+source = "git+https://github.com/huochai67/gakumas-engine.git?branch=main#43b37582d9388a8e37f5ada2d0c98c18ffcd8d70"
 dependencies = [
  "engine-core",
  "engine-corpus",
@@ -970,7 +970,7 @@ dependencies = [
 [[package]]
 name = "engine-contest"
 version = "0.6.0"
-source = "git+https://github.com/huochai67/gakumas-engine.git?branch=main#f5e0e446d8633621deee6a6084191389266f9bee"
+source = "git+https://github.com/huochai67/gakumas-engine.git?branch=main#43b37582d9388a8e37f5ada2d0c98c18ffcd8d70"
 dependencies = [
  "engine-contest-model",
  "engine-core",
@@ -982,7 +982,7 @@ dependencies = [
 [[package]]
 name = "engine-contest-model"
 version = "0.6.0"
-source = "git+https://github.com/huochai67/gakumas-engine.git?branch=main#f5e0e446d8633621deee6a6084191389266f9bee"
+source = "git+https://github.com/huochai67/gakumas-engine.git?branch=main#43b37582d9388a8e37f5ada2d0c98c18ffcd8d70"
 dependencies = [
  "serde",
 ]
@@ -990,7 +990,7 @@ dependencies = [
 [[package]]
 name = "engine-core"
 version = "0.6.0"
-source = "git+https://github.com/huochai67/gakumas-engine.git?branch=main#f5e0e446d8633621deee6a6084191389266f9bee"
+source = "git+https://github.com/huochai67/gakumas-engine.git?branch=main#43b37582d9388a8e37f5ada2d0c98c18ffcd8d70"
 dependencies = [
  "serde",
  "serde_json",
@@ -1002,7 +1002,7 @@ dependencies = [
 [[package]]
 name = "engine-corpus"
 version = "0.6.0"
-source = "git+https://github.com/huochai67/gakumas-engine.git?branch=main#f5e0e446d8633621deee6a6084191389266f9bee"
+source = "git+https://github.com/huochai67/gakumas-engine.git?branch=main#43b37582d9388a8e37f5ada2d0c98c18ffcd8d70"
 dependencies = [
  "cap-std",
  "crossbeam-channel",
@@ -1017,7 +1017,7 @@ dependencies = [
 [[package]]
 name = "engine-deck"
 version = "0.6.0"
-source = "git+https://github.com/huochai67/gakumas-engine.git?branch=main#f5e0e446d8633621deee6a6084191389266f9bee"
+source = "git+https://github.com/huochai67/gakumas-engine.git?branch=main#43b37582d9388a8e37f5ada2d0c98c18ffcd8d70"
 dependencies = [
  "engine-core",
  "rayon",
