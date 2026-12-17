@@ -166,7 +166,7 @@ namespace GakumasPilotBridge
                 case "club_enter": return GameActions.ScreenGoto("guild");
                 case "club_receive": return GameActions.ClubReceive();
                 case "club_request": return GameActions.ClubRequest();
-                case "club_select_item": return GameActions.ClubSelectItem(Str(p, "itemId"), Str(p, "name"), Int(p, "index", -1));
+                case "club_select_item": return GameActions.ClubSelectItem(Str(p, "itemId"), Str(p, "name"), Int(p, "index", -1), Int(p, "pickerId"));
                 case "club_donate": return GameActions.ClubDonate();
                 case "capsule_enter": return GameActions.ScreenGoto("coin_gasha");
                 case "capsule_draw": return GameActions.CapsuleDraw(Str(p, "kind", "friend"));

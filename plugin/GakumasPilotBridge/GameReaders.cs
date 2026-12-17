@@ -375,63 +375,30 @@ namespace GakumasPilotBridge
 
         internal static object ReadClubState()
         {
-            bool inClub = false, reqReceivable = false, reqActive = false;
-            int remDonations = 0;
-            try
-            {
-                inClub = Campus.Common.User.UserDataManager.UserGuild != null;
-                var presenters = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.GuildTopScreenPresenter>();
-                if (presenters != null && presenters.Length > 0)
-                {
-                    var model = PresenterUtil.ReadModel<Campus.OutGame.GuildTopScreenModel>(presenters[0]);
-                    if (model != null)
-                    {
-                        inClub = true;
-                        var st = PresenterUtil.ReactiveValue(PresenterUtil.Member(model, "UserDonationRequestState"))?.ToString() ?? "";
-                        reqReceivable = st == "RequestingAndCanReceive" || model.ReceivedDonationInfo != null;
-                        reqActive = st != "CanRequest";
-                    }
-                }
-                var dps = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.GuildTopScreenDonationPresenter>();
-                if (dps != null && dps.Length > 0)
-                {
-                    var dm = PresenterUtil.ReadModel<Campus.OutGame.GuildTopScreenDonationModel>(dps[0]);
-                    var cur = PresenterUtil.ReactiveValue(PresenterUtil.Member(dm, "CurrentUserDonation")) as Campus.OutGame.GuildTopScreenDonationModel.UserDonationModel;
-                    if (cur != null) remDonations = cur.RemainDonationCount;
-                }
-            }
-            catch { }
+            var guild = TopScreen()?.TryCast<Campus.OutGame.GuildTopScreenPresenter>();
+            var model = guild?._model;
+            var state = model?.UserDonationRequestState?.Value;
+            var inClub = model != null || Campus.Common.User.UserDataManager.UserGuild != null;
+            var reqReceivable = state == Campus.OutGame.GuildTopScreenModel.UserDonationRequestStateType.RequestingAndCanReceive
+                || model?.ReceivedDonationInfo != null;
+            var reqActive = state != Campus.OutGame.GuildTopScreenModel.UserDonationRequestStateType.CanRequest;
+            var remDonations = guild?._donation?._model?.CurrentUserDonation?.Value?.RemainDonationCount ?? 0;
+            var picker = Campus.Common.ScreenLayerManager.Instance?.GetTopLayer()
+                ?.TryCast<Campus.OutGame.GuildRequestItemSelectOverlayPresenter>();
+            var pickerReady = GameActions.ClubPickerReady(picker);
+            var selected = GameActions.ResolveResourceIdName(picker?.Model?.SelectedItem?.Value);
             var requestItems = new List<object>();
             try
             {
-                var overlays = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.GuildRequestItemSelectOverlayPresenter>();
-                if (overlays != null)
+                var items = picker?._list?.ItemModels;
+                for (int i = 0; i < (items?.Count ?? 0); i++)
                 {
-                    for (int o = 0; o < overlays.Length; o++)
-                    {
-                        if (overlays[o] == null || !overlays[o].gameObject.activeInHierarchy) continue;
-                        var ilist = overlays[o]._list?.ItemModels;
-                        if (ilist != null)
-                        {
-                            for (int i = 0; i < 64; i++)
-                            {
-                                Campus.OutGame.GuildRequestItemListItemModel entry;
-                                try { entry = ilist[i]; } catch { break; }
-                                if (entry == null) break;
-                                var (eid, ename) = GameActions.ResolveResourceIdName(entry.Item);
-                                requestItems.Add(new
-                                {
-                                    index = i,
-                                    itemId = eid,
-                                    name = ename,
-                                    selected = entry.IsSelected
-                                });
-                            }
-                        }
-                        break;
-                    }
+                    var entry = items[i];
+                    if (entry == null) continue;
+                    var (eid, ename) = GameActions.ResolveResourceIdName(entry.Item);
+                    requestItems.Add(new { index = i, itemId = eid, name = ename, selected = entry.IsSelected });
                 }
-                if (requestItems.Count == 0)
+                if (picker == null)
                 {
                     var allDon = Campus.Common.Master.MasterManager.GuildDonationItemMaster?.GetAllWithSortByKey(Campus.Common.Master.GuildDonationItemSortType.ItemId_Asc);
                     if (allDon != null)
@@ -453,7 +420,13 @@ namespace GakumasPilotBridge
                 }
             }
             catch { }
-            return new { inClub, requestReceivable = reqReceivable, requestActive = reqActive, remainingDonations = remDonations, requestItems };
+            return new
+            {
+                inClub, requestReceivable = reqReceivable, requestActive = reqActive,
+                requestState = state?.ToString(), requestItemId = model?.UserDonationRequest?.GuildDonationItemId,
+                remainingDonations = remDonations, requestItems, pickerReady,
+                pickerId = picker?.GetInstanceID(), selectedItemId = selected.id
+            };
         }
 
         // The mixed list includes event boxes. Only the standard draw button IDs

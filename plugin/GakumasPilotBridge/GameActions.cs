@@ -229,6 +229,14 @@ namespace GakumasPilotBridge
             string actual = PresenterUtil.GetIl2CppTypeName(sheet);
             string expected = BridgeDispatch.Str(p, "expectedLayer");
             if (expected.Length > 0 && actual != expected) return Blocked("top layer changed: " + actual);
+            // The request picker is an overlay, not a SheetView. Its Execute
+            // opens a nested sheet; bind both inputs to the same live selection.
+            if (confirm && (actual == nameof(GuildRequestItemSelectOverlayPresenter)
+                || actual == nameof(GuildRequestItemConfirmSheetPresenter)))
+            {
+                if (expected != actual) return Blocked("club request requires expectedLayer");
+                return ConfirmClubRequest(sheet, BridgeDispatch.Int(p, "pickerId"), BridgeDispatch.Str(p, "itemId"));
+            }
             if (!actual.EndsWith("SheetPresenter", StringComparison.Ordinal) || !PresenterUtil.IsSheetReady(sheet))
                 return Unavailable("NO_ACTIVE_SHEET");
             if (!confirm) return ExecuteSheet(sheet, false);
@@ -432,59 +440,75 @@ namespace GakumasPilotBridge
         internal static ActionResult ClubRequest()
         {
             var guild = GameReaders.TopScreen()?.TryCast<GuildTopScreenPresenter>();
-            if (guild == null) return Unavailable("GUILD_NOT_OPEN");
+            if (guild == null || GameReaders.DetectLoading() || ScreenLayerManager.Instance?.HasActive != false)
+                return Unavailable("GUILD_NOT_OPEN");
+            if (guild._model?.UserDonationRequestState?.Value != GuildTopScreenModel.UserDonationRequestStateType.CanRequest
+                || guild._model.ReceivedDonationInfo != null)
+                return Blocked("club request no longer available");
             guild.RequestDonationAsync(PresenterUtil.GetCt(guild));
             return Requested("club_request requested");
+        }
+
+        internal static bool ClubPickerReady(GuildRequestItemSelectOverlayPresenter picker)
+        {
+            var list = picker?._list;
+            var button = picker?._view?.CommonView?.ExecuteButton;
+            return picker != null && !picker.IsClosing && picker.Model?.IsExecuted == false
+                && list != null && list.IsInitialized && !list._isDoingSetItemModels && list.ItemModels?.Count > 0
+                && button != null && button.IsEnabled && !button.IsDisabled && !GameReaders.DetectLoading()
+                && ProduceBridge.IsCanvasChainReady(button.transform)
+                && !PresenterUtil.IsBlockedByOverlay(button.transform, out _);
+        }
+
+        private static ActionResult ConfirmClubRequest(ScreenLayerPresenterBase layer, int pickerId, string itemId)
+        {
+            var guild = GameReaders.TopScreen()?.TryCast<GuildTopScreenPresenter>();
+            if (pickerId == 0 || string.IsNullOrEmpty(itemId) || GameReaders.DetectLoading()
+                || guild?._model?.UserDonationRequestState?.Value != GuildTopScreenModel.UserDonationRequestStateType.CanRequest)
+                return Blocked("club request target missing or changed");
+            var sheet = layer.TryCast<GuildRequestItemConfirmSheetPresenter>();
+            var picker = layer.TryCast<GuildRequestItemSelectOverlayPresenter>();
+            if (sheet != null)
+            {
+                if (!PresenterUtil.IsSheetReady(sheet)) return Unavailable("club confirmation not ready");
+                var layers = ScreenLayerManager.Instance._layers;
+                for (int i = layers.Count - 1; i >= 0; i--)
+                {
+                    var candidate = layers[i]?.TryCast<GuildRequestItemSelectOverlayPresenter>();
+                    if (candidate != null && candidate.GetInstanceID() == pickerId) { picker = candidate; break; }
+                }
+            }
+            if (picker == null || picker.GetInstanceID() != pickerId || picker.IsClosing
+                || !picker.gameObject.activeInHierarchy || picker.Model?.IsExecuted != false)
+                return Blocked("club picker changed");
+            var (selected, name) = ResolveResourceIdName(picker.Model.SelectedItem?.Value);
+            if (selected != itemId) return Blocked("club request item changed");
+            if (sheet != null)
+            {
+                if (string.IsNullOrEmpty(name) || sheet._view?._name?.text != name)
+                    return Blocked("club request confirmation item changed");
+                return ExecuteSheet(sheet, true);
+            }
+            if (!ClubPickerReady(picker)) return Unavailable("club picker not ready");
+            return PresenterUtil.Press(picker._view.CommonView.ExecuteButton, "club request review: ", "club review unavailable");
         }
 
         internal static (string id, string name) ResolveResourceIdName(Campus.Common.Data.IResourceData res)
         {
             if (res == null) return ("", "");
-            try
-            {
-                var gdi = res.TryCast<Campus.Common.Proto.Client.Master.GuildDonationItem>();
-                if (gdi != null)
-                {
-                    var it = gdi.GetItem();
-                    return (gdi.ItemId ?? it?.Id ?? "", it?.Name ?? gdi.NameCache ?? gdi.ItemId ?? "");
-                }
-            }
-            catch { }
-            string rid = PresenterUtil.Member(res, "ResourceId")?.ToString()
-                ?? PresenterUtil.Member(res, "ItemId")?.ToString()
-                ?? PresenterUtil.Member(res, "Id")?.ToString()
-                ?? "";
-            string rname = PresenterUtil.Member(res, "Name")?.ToString()
-                ?? PresenterUtil.Member(res, "NameCache")?.ToString()
-                ?? "";
-            if (string.IsNullOrEmpty(rname) && !string.IsNullOrEmpty(rid))
-            {
-                try
-                {
-                    var allDon = Campus.Common.Master.MasterManager.GuildDonationItemMaster?.GetAllWithSortByKey(Campus.Common.Master.GuildDonationItemSortType.ItemId_Asc);
-                    if (allDon != null)
-                    {
-                        for (int k = 0; k < allDon.Count && k < 64; k++)
-                        {
-                            var d = allDon[k];
-                            if (d != null && string.Equals(d.ItemId, rid, StringComparison.OrdinalIgnoreCase))
-                            {
-                                rname = d.GetItem()?.Name ?? d.NameCache ?? rid;
-                                break;
-                            }
-                        }
-                    }
-                }
-                catch { }
-            }
-            return (rid, string.IsNullOrEmpty(rname) ? rid : rname);
+            // The picker exposes IResourceData. Its interface wrapper does not
+            // have an Id or Name property, even for ordinary item resources.
+            var item = Campus.Common.Data.ResourceDataExtensions.Item(res);
+            return (item?.Id ?? "", item?.Name ?? "");
         }
 
-        internal static ActionResult ClubSelectItem(string itemId, string name, int index)
+        internal static ActionResult ClubSelectItem(string itemId, string name, int index, int pickerId)
         {
             var active = ScreenLayerManager.Instance?.GetTopLayer()?.TryCast<GuildRequestItemSelectOverlayPresenter>();
             if (active == null || active.IsClosing || !active.gameObject.activeInHierarchy)
                 return Unavailable("CLUB_PICKER_NOT_OPEN");
+            if (pickerId != 0 && (active.GetInstanceID() != pickerId || !ClubPickerReady(active)))
+                return Blocked("club picker changed or not ready");
             var itemModels = active._list?.ItemModels;
             if (itemModels == null) return Unavailable("CLUB_PICKER_EMPTY");
 

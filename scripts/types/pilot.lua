@@ -382,7 +382,7 @@
 ---@field mission_list fun(params?: { category?: string }): { items: table[], activeCategory?: string, count: integer }
 ---@field gift_list fun(): table
 ---@field pvp_state fun(params?: {includeLineups?: boolean, includeMemories?: boolean, includeResult?: boolean}): PvpSnapshot
----@field club_state fun(): table
+---@field club_state fun(): {inClub:boolean, requestReceivable:boolean, requestActive:boolean, requestState?:string, requestItemId?:string, remainingDonations:integer, pickerReady:boolean, pickerId?:integer, selectedItemId:string, requestItems:{index:integer, itemId:string, name:string, selected:boolean}[]}
 ---@field capsule_state fun(): {machines: {kind: string, unlocked: boolean, coinBalance: integer, drawCost: integer, maxDrawCount: integer}[]}
 ---@field support_list fun(): table
 ---@field layout fun(params?: { includeInactive?: boolean }): { nodes: LayoutNode[], count: integer }
@@ -409,7 +409,7 @@
 ---@field tap_path fun(params: { path: string, expectedLayer?: string }): ActionResult
 ---@field invoke_callback fun(params: { path: string, expectedLayer?: string }): ActionResult
 ---@field tap_at fun(params: { x: number, y: number }): ActionResult
----@field sheet_confirm fun(params?: { expectedLayer?: string, itemId?: string, exchangeId?: string, price?: integer, quantity?: integer, currencyId?: string, reserve?: integer, kind?: string, drawCount?: integer, drawCost?: integer }): ActionResult
+---@field sheet_confirm fun(params?: { expectedLayer?: string, itemId?: string, pickerId?: integer, exchangeId?: string, price?: integer, quantity?: integer, currencyId?: string, reserve?: integer, kind?: string, drawCount?: integer, drawCost?: integer }): ActionResult
 ---@field sheet_close fun(params?: { expectedLayer?: string }): ActionResult
 ---@field loading_hide fun(): ActionResult
 ---@field daily_collect_money fun(): ActionResult
@@ -428,7 +428,7 @@
 ---@field club_enter fun(): ActionResult
 ---@field club_receive fun(): ActionResult
 ---@field club_request fun(): ActionResult
----@field club_select_item fun(params: { itemId?: string, name?: string, index?: integer }): ActionResult
+---@field club_select_item fun(params: { itemId?: string, name?: string, index?: integer, pickerId?: integer }): ActionResult
 ---@field club_donate fun(): ActionResult
 ---@field capsule_enter fun(): ActionResult
 ---@field capsule_draw fun(params: { kind: string }): ActionResult

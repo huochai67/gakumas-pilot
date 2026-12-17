@@ -3,7 +3,7 @@ local dialog = require("lib.dialog")
 local nav = require("lib.nav")
 local ui = require("lib.ui")
 
-local PICKER_EXECUTE = "Canvas/FrontUIContentArea/ButtonRoot/ExecuteButton"
+local CONFIRM = "GuildRequestItemConfirmSheetPresenter"
 local PICKER = "GuildRequestItemSelectOverlayPresenter"
 
 local ITEM_KEYWORDS = {
@@ -64,45 +64,87 @@ local function resolve_request_target(cfg)
   return ITEM_KEYWORDS[mode] or mode
 end
 
-local function request_item(target)
-  local result = pilot.act.club_request()
-  if not ui.requested(result) then return false end
-  if not ui.wait_until(function()
-    local st = pilot.state()
-    return not st.loading and st.layersActive and st.topLayer == PICKER
-  end, 5000, "club request picker") then return false end
+local function require_sent(result)
+  if not ui.requested(result) then error(result.message or result.status, 0) end
+end
 
-  local selected
-  if target then
-    local selection = pilot.act.club_select_item({ name = target, itemId = target })
-    if not ui.requested(selection) then
-      pilot.warn("Cannot select club request item: " .. tostring(selection.message))
-      return false
+local function wait_picker(picker_id, item_id)
+  local seen = picker_id
+  return assert(ui.wait_until(function()
+    local st = pilot.state()
+    if st.loading then return end
+    assert(st.screen == "guild" and not st.errorSheetActive, "社团界面已改变")
+    if not st.layersActive and not seen then return end
+    assert(st.topLayer == PICKER, "募集选物弹窗已改变：" .. tostring(st.topLayer))
+    local club = pilot.read.club_state()
+    if type(club.pickerId) ~= "number" then return end
+    seen = seen or club.pickerId
+    assert(seen == club.pickerId, "募集选物弹窗已更换")
+    if not club.pickerReady then return end
+    for _, item in ipairs(club.requestItems) do
+      if item.selected and item.itemId ~= "" and item.itemId == club.selectedItemId
+          and (not item_id or item.itemId == item_id) then return club end
     end
-    selected = ui.wait_until(function()
-      for _, item in ipairs(pilot.read.club_state().requestItems) do
-        if item.selected and (item.itemId:lower():find(target:lower(), 1, true)
-            or item.name:lower():find(target:lower(), 1, true)) then return item.itemId end
+  end, 5000, "募集物品和确定按钮就绪"), "未能确认募集物品或按钮仍被遮挡")
+end
+
+local function request_item(target)
+  require_sent(pilot.act.club_request())
+  local picker = wait_picker()
+  local selected = picker.selectedItemId
+  if target then
+    local key = target:lower()
+    local match
+    for _, item in ipairs(picker.requestItems) do
+      if item.itemId:lower() == key or item.name:lower() == key then match = item; break end
+      if not match and (item.itemId:lower():find(key, 1, true) or item.name:lower():find(key, 1, true)) then
+        match = item
       end
-    end, 3000, "selected club item")
-    if not selected then return false end
+    end
+    assert(match and match.itemId ~= "", "找不到募集物品：" .. target)
+    if selected ~= match.itemId then
+      require_sent(pilot.act.club_select_item({ itemId = match.itemId, pickerId = picker.pickerId }))
+      selected = wait_picker(picker.pickerId, match.itemId).selectedItemId
+    end
   end
 
-  if not ui.click(PICKER_EXECUTE, PICKER) then return false, selected end
-  if not ui.wait_until(function()
+  -- Opening the confirmation and publishing the request are separate inputs.
+  -- The picker can remain visible briefly while the confirmation closes.
+  local guards = { itemId = selected, pickerId = picker.pickerId }
+  require_sent(pilot.act.sheet_confirm({ expectedLayer = PICKER, itemId = selected, pickerId = picker.pickerId }))
+  assert(ui.wait_until(function()
     local st = pilot.state()
-    return not st.loading and st.topLayer ~= PICKER
-  end, 5000, "club picker exit") then return false, selected end
-  local active = dialog.wait_result(function()
-    return pilot.read.club_state().requestActive
-  end, 10000, "GuildRequestItemConfirmSheetPresenter")
-  return active == true, selected
+    if st.loading then return end
+    assert(st.screen == "guild" and not st.errorSheetActive, "募集确认界面已改变")
+    if st.topLayer == PICKER then return end
+    assert(st.topLayer == CONFIRM, "未找到募集确认弹窗：" .. tostring(st.topLayer))
+    return st.sheetReady == true
+  end, 5000, "募集确认弹窗"), "募集确认弹窗未就绪")
+  local sent, reply = dialog.confirm(CONFIRM, guards)
+  assert(sent, reply and reply.message or "募集确认弹窗已改变")
+  local active = ui.wait_until(function()
+    local st = pilot.state()
+    if st.loading then return end
+    assert(st.screen == "guild" and not st.errorSheetActive, "求助提交后社团界面已改变")
+    if st.layersActive then
+      assert(st.topLayer == PICKER or st.topLayer == CONFIRM, "求助后出现未知弹窗：" .. tostring(st.topLayer))
+      return
+    end
+    local club = pilot.read.club_state()
+    if club.inClub and club.requestActive and club.requestItemId == selected
+        and (club.requestState == "Requesting" or club.requestState == "RequestingAndCanReceive") then return true end
+  end, 10000, "社团求助生效")
+  assert(active, "未核实募集物品 " .. selected .. "，请手动检查，不会重复提交")
+  return selected
 end
 
 M.run = function(ctx)
   local cfg = pilot.config.from_schema(M.id, M.configSchema, ctx and ctx.args)
   nav.goto_screen("guild")
-  local club = pilot.read.club_state()
+  local club = assert(ui.wait_until(function()
+    local current = pilot.read.club_state()
+    if not current.inClub or current.requestState then return current end
+  end, 5000, "社团募集状态"), "无法读取社团募集状态，请检查游戏界面及游戏桥版本")
   if not club.inClub then return { skipped = true } end
 
   local received, requested, selected_item, donated = false, false, nil, 0
@@ -116,7 +158,24 @@ M.run = function(ctx)
   end
 
   if not club.requestReceivable and club.requestActive == false then
-    requested, selected_item = request_item(resolve_request_target(cfg))
+    local ok, item = pcall(function()
+      assert(club.requestState == "CanRequest" and club.pickerReady ~= nil,
+        "无法确认社团募集状态，请更新游戏桥并重启游戏")
+      return request_item(resolve_request_target(cfg))
+    end)
+    if not ok then
+      pilot.wait.change(0) -- Preserve cancellation before returning a handoff.
+      -- A lost reply may follow a successful publication. Observe only;
+      -- never issue another input to find out or continue into donations.
+      local read, current = pcall(pilot.read.club_state)
+      pilot.wait.change(0)
+      local reason = "社团求助未完成：" .. tostring(item)
+      pilot.warn(reason)
+      return { ok = false, status = "request_unverified", reason = reason, requiresHandoff = true,
+        received = received, requested = false, donated = 0,
+        requestState = read and current and current.requestState or nil }
+    end
+    requested, selected_item = true, item
   end
 
   if cfg.donateEnabled ~= false and not pilot.state().layersActive then

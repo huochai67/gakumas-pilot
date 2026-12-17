@@ -31,6 +31,105 @@ async fn scenario(name: &str, code: &str) {
     assert!(backend.recorded_calls().await.is_empty());
 }
 
+const CLUB: &str = r#"
+    local club = require('daily.club')
+    local picker, confirm = 'GuildRequestItemSelectOverlayPresenter', 'GuildRequestItemConfirmSheetPresenter'
+    local opened, reviewed, published, changes = 0, 0, 0, 0
+    local target, fault = 'a', nil
+    pilot.state = function()
+        local layer
+        if opened>0 then
+            if reviewed==0 then layer=picker
+            elseif published==0 then layer=fault=='unknown' and 'SimpleSheetPresenter' or confirm
+            elseif now<1750 then layer=picker end
+        end
+        return {screen='guild',screenState='GuildTop',layersActive=layer~=nil,topLayer=layer,
+            sheetReady=layer==confirm and now>=1250,loading=false}
+    end
+    pilot.read.club_state = function()
+        local active=published==1 and now>=2250
+        local selected=changes==1 and now>=1000 and 'b' or 'a'
+        return {inClub=true,requestReceivable=false,requestActive=active,
+            requestState=active and 'Requesting' or 'CanRequest',
+            requestItemId=active and (fault=='wrong_receipt' and 'other' or target),
+            remainingDonations=1, pickerId=fault=='replaced' and now>=500 and 8 or 7,
+            pickerReady=opened==1 and now>=750 and fault~='blocked',selectedItemId=selected,
+            requestItems={{itemId='a',name='ボーカル',selected=selected=='a'},
+                          {itemId='b',name='ダンス',selected=selected=='b'}}}
+    end
+    pilot.act.club_request=function() opened=opened+1; return requested end
+    pilot.act.club_select_item=function(p)
+        assert(now>=750 and p.itemId=='b' and p.pickerId==7)
+        changes=changes+1
+        return requested
+    end
+    pilot.act.sheet_confirm=function(p)
+        assert(p.itemId==target and p.pickerId==7)
+        if p.expectedLayer==picker then
+            assert(now>=750 and pilot.read.club_state().selectedItemId==p.itemId)
+            reviewed=reviewed+1
+            if fault=='rejected' then return {status='blocked',message='blocked: CampusBlocking(DialogBackBlocking)'} end
+        else
+            assert(p.expectedLayer==confirm and now>=1250)
+            published=published+1
+            if fault=='lost' then error('dispatched: timeout') end
+        end
+        return requested
+    end
+    pilot.act.club_donate=function() error('unexpected donation') end
+"#;
+
+#[tokio::test]
+async fn club_waits_for_interactive_picker_and_verifies_the_exact_request() {
+    for mode in ["auto", "dance"] {
+        scenario(&format!("club_{mode}"), &format!(r#"{CLUB}
+            target='{mode}'=='auto' and 'a' or 'b'
+            local out=club.run({{args={{requestItem='{mode}',donateEnabled=false}}}})
+            assert(out.requested and out.selectedItem==target and out.requestActive and now>=2250)
+            assert(opened==1 and reviewed==1 and published==1 and changes==(target=='a' and 0 or 1))
+        "#)).await;
+    }
+}
+
+#[tokio::test]
+async fn club_stops_on_blocked_or_changed_picker_and_never_replays_uncertain_requests() {
+    for fault in ["blocked", "rejected", "replaced", "unknown", "wrong_receipt", "lost"] {
+        scenario(&format!("club_{fault}"), &format!(r#"{CLUB}
+            fault='{fault}'
+            local out=club.run({{}})
+            assert(out.ok==false and out.requiresHandoff and out.donated==0)
+            assert(opened==1 and reviewed<=1 and published<=1)
+            if fault=='rejected' then assert(out.reason:find('DialogBackBlocking')) end
+            if fault=='lost' then assert(out.reason:find('dispatched')) end
+            if fault=='wrong_receipt' or fault=='lost' then assert(published==1) else assert(published==0) end
+            if fault=='blocked' or fault=='replaced' then assert(reviewed==0) end
+        "#)).await;
+    }
+}
+
+#[tokio::test]
+async fn club_does_not_reopen_an_active_request_or_swallow_cancellation() {
+    scenario("club_active", &format!(r#"{CLUB}
+        pilot.read.club_state = function()
+            if now<500 then return {{inClub=true,requestActive=true,remainingDonations=1}} end
+            return {{inClub=true,requestActive=true,requestReceivable=false,
+                requestState='Requesting',requestItemId='a',remainingDonations=1}}
+        end
+        local out=club.run({{args={{donateEnabled=false}}}})
+        assert(now>=500 and out.requestActive and not out.requested and out.donated==0 and opened==0)
+    "#)).await;
+    scenario("club_missing_state", &format!(r#"{CLUB}
+        pilot.read.club_state=function() return {{inClub=true,requestActive=true,remainingDonations=1}} end
+        local ok,err=pcall(club.run,{{}})
+        assert(not ok and tostring(err):find('无法读取社团募集状态') and opened==0)
+    "#)).await;
+    scenario("club_cancel", &format!(r#"{CLUB}
+        pilot.wait.change=function() error("cancelled") end
+        local ok,err=pcall(club.run,{{}})
+        assert(not ok and tostring(err):find('cancelled') and opened==1 and reviewed==0 and published==0)
+    "#)).await;
+}
+
 #[tokio::test]
 async fn wait_deadline_includes_reads_and_preserves_failures() {
     scenario("wait", r#"
