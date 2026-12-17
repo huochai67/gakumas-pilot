@@ -389,6 +389,32 @@
 ---@field completedTiers integer
 ---@field tiers AchievementTier[]
 
+---@class ProduceFormationResult : ActionResult
+---@field requestId? string
+
+---@class ProduceFormation
+---@field stage "support_select"|"memory_select"|"start_confirm"
+---@field produceId string
+---@field produceGroupId string
+---@field idolCardId string
+---@field characterId string
+---@field layer string
+---@field guard string
+---@field support? string
+---@field memory? string
+---@field supportRecommended boolean
+---@field memoryRecommended boolean
+---@field ap integer
+---@field apCost integer
+---@field canAuto boolean
+---@field canNext boolean
+---@field canContinue boolean
+---@field canStart boolean
+---@field problem? string
+---@field requestId? string
+---@field resultDeck? string
+---@field failure? string
+
 ---@class PilotRead
 ---@field tower_progress fun(): {userId: string, towers: {characterId: string, towerId: string, total: integer, completed: integer, stars: integer}[]}
 ---@field tower_state fun(params: {characterId: string}): TowerSnapshot Empty characterId only discovers the current TowerResult owner.
@@ -408,7 +434,7 @@
 ---@field layout fun(params?: { includeInactive?: boolean }): { nodes: LayoutNode[], count: integer }
 ---@field find fun(params: { pattern: string }): { matches: LayoutNode[], count: integer }
 ---@field produce_catalog fun(): table
----@field produce_prepare_state fun(): table
+---@field produce_prepare_state fun(params?: {includeFormation?: boolean}): {supportSelectOpen:boolean, memorySelectOpen:boolean, startConfirmOpen:boolean, formation?:ProduceFormation, [string]:any}
 ---@field produce_drink_max fun(): table
 ---@field produce_state fun(params?: { includeDeckContext?: boolean, includeDeckForecast?: boolean, includeEvaluation?: boolean }): table
 ---@field produce_schedule fun(): table
@@ -457,6 +483,7 @@
 ---@field produce_enter fun(): table
 ---@field produce_select_scenario fun(params: {produceId?: string, produceGroupId?: string, scenario?: string}): table
 ---@field produce_select_idol fun(params: {idolCardId?: string, characterId?: string, confirm?: boolean, confirmOnly?: boolean}): table
+---@field produce_formation fun(params: {op:"auto"|"next"|"continue_without_rental"|"start", stage:string, guard:string, expectedLayer:string, produceId:string, idolCardId:string, apCost?:integer}): ProduceFormationResult
 ---@field produce_step_choose fun(params: { step?: string, index?: integer, planning?: table }): table
 ---@field produce_event_choose fun(params: { index: integer, planning?: table }): table
 ---@field produce_reward_action fun(params: { action: string, index?: integer }): table

@@ -42,6 +42,7 @@ namespace GakumasPilotBridge
         {
             Interlocked.Increment(ref FrameCounter);
             Interlocked.Exchange(ref LastFrameUtcTicks, DateTime.UtcNow.Ticks);
+            ProduceFormation.PollRecommendation();
 
             if (string.IsNullOrEmpty(CachedAppVersion))
             {

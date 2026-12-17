@@ -716,6 +716,7 @@ fn build_pilot_module(
         "produce_enter",
         "produce_select_scenario",
         "produce_select_idol",
+        "produce_formation",
         "produce_step_choose",
         "produce_event_choose",
         "produce_reward_action",

@@ -2052,9 +2052,9 @@ namespace GakumasPilotBridge
                 ?? "";
         }
 
-        internal static object ReadProducePrepareState() => ReadPrepareSnapshot();
+        internal static object ReadProducePrepareState(bool includeFormation) => ReadPrepareSnapshot(includeFormation);
 
-        private static object ReadPrepareSnapshot()
+        private static object ReadPrepareSnapshot(bool includeFormation = false)
         {
             string screenState = GameReaders.DetectScreenState();
             bool topOpen = false;
@@ -2069,9 +2069,10 @@ namespace GakumasPilotBridge
             string selectedIdolCardName = "";
             bool selectedIdolDisabled = false;
             string selectedIdolDisableReason = "";
-            bool supportSelectOpen = false;
-            bool memorySelectOpen = false;
-            bool startConfirmOpen = false;
+            var screen = GameReaders.TopScreen();
+            bool supportSelectOpen = screen?.TryCast<Campus.OutGame.ProduceSupportCardSelectScreenPresenter>() != null;
+            bool memorySelectOpen = screen?.TryCast<Campus.OutGame.ProduceMemorySelectScreenPresenter>() != null;
+            bool startConfirmOpen = screen?.TryCast<Campus.OutGame.ProduceStartScreenPresenter>() != null;
 
             try
             {
@@ -2138,30 +2139,6 @@ namespace GakumasPilotBridge
             }
             catch { }
 
-            try
-            {
-                var sups = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.ProduceSupportCardSelectScreenPresenter>();
-                if (sups != null && sups.Length > 0 && sups[0] != null && sups[0].gameObject.activeInHierarchy)
-                    supportSelectOpen = true;
-            }
-            catch { }
-
-            try
-            {
-                var mems = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.ProduceMemorySelectScreenPresenter>();
-                if (mems != null && mems.Length > 0 && mems[0] != null && mems[0].gameObject.activeInHierarchy)
-                    memorySelectOpen = true;
-            }
-            catch { }
-
-            try
-            {
-                var starts = UnityEngine.Object.FindObjectsOfType<Campus.OutGame.ProduceStartScreenPresenter>();
-                if (starts != null && starts.Length > 0 && starts[0] != null && starts[0].gameObject.activeInHierarchy)
-                    startConfirmOpen = true;
-            }
-            catch { }
-
             return new
             {
                 screenState,
@@ -2179,7 +2156,9 @@ namespace GakumasPilotBridge
                 selectedIdolDisableReason,
                 supportSelectOpen,
                 memorySelectOpen,
-                startConfirmOpen
+                startConfirmOpen,
+                formation = includeFormation && (supportSelectOpen || memorySelectOpen || startConfirmOpen)
+                    ? ProduceFormation.Read() : null
             };
         }
 

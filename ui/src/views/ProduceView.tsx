@@ -61,7 +61,7 @@ async function readSnapshot(connected: boolean, namespace: string): Promise<Prod
 
 const actions = {
   produce: "启动培育闭环",
-  prepare: "选剧本 & 角色",
+  prepare: "仅准备阵容",
   exam: "仅打当前考试",
   solve: "单步预览",
   reset_session: "重置求解会话",
@@ -226,7 +226,7 @@ export function ProduceView({ manifest, connected, busy, onRefreshStatus, onOpen
           </div>
         </div>
       </Card>
-      <ProduceSetup catalog={catalog} config={config ?? {}} disabled={locked || !config} save={save} />
+      <ProduceSetup catalog={catalog} config={settings} schema={manifest.configSchema} disabled={locked || !config} save={save} />
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
         <ProduceStats state={state} scores={preview?.drinkScores} scripts={scripts} onOpenLua={onOpenLua} />
         <ExamBoard exam={exam} session={session} />

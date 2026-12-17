@@ -1,10 +1,13 @@
-import { Badge, Card, CardHeader } from "../components/ui";
+import type { ConfigFieldSchema } from "../api";
+import { Badge, Card, CardHeader, SwitchRow } from "../components/ui";
 
 export interface ProduceSettings {
   produceGroupId?: string;
   produceId?: string;
   targetCharacterId?: string;
   targetIdolCardId?: string;
+  autoSelectSupportCards?: boolean;
+  autoSelectMemoryCards?: boolean;
   solverBudgetMs?: number;
 }
 
@@ -70,9 +73,10 @@ const selectClass = "mt-1.5 block w-full rounded-lg border border-white/10 bg-[#
 const characterClass = "rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1 text-zinc-200 hover:border-rose-400/60 aria-pressed:border-rose-400 aria-pressed:bg-rose-500/20 aria-pressed:text-rose-200";
 const idolClass = "min-w-0 space-y-1.5 rounded-xl border border-white/[0.08] bg-black/25 p-3 text-left hover:border-indigo-400/60 aria-pressed:border-indigo-400 aria-pressed:bg-indigo-500/15";
 
-export function ProduceSetup({ catalog, config, disabled, save }: {
+export function ProduceSetup({ catalog, config, schema, disabled, save }: {
   catalog?: ProduceCatalog;
   config: ProduceSettings;
+  schema: ConfigFieldSchema[];
   disabled: boolean;
   save: (changes: ProduceSettings) => void;
 }) {
@@ -86,6 +90,8 @@ export function ProduceSetup({ catalog, config, disabled, save }: {
   const characterName = character?.name || idol?.characterName || characterId;
   const currentStage = stage(catalog?.prepare);
   const automatic = !config.targetIdolCardId;
+  const formation = schema.filter(({ key }) => key === "autoSelectSupportCards" || key === "autoSelectMemoryCards");
+  const autoStart = config.autoSelectSupportCards === true && config.autoSelectMemoryCards === true;
   const scenario = group
     ? `${group.name || group.id} · ${route?.name || config.produceId || "最高难度"}`
     : config.produceId || config.produceGroupId;
@@ -94,7 +100,7 @@ export function ProduceSetup({ catalog, config, disabled, save }: {
 
   return (
     <Card>
-      <CardHeader title="开局剧本 & 角色选择" subtitle="点选即保存，下次开局时自动选择" />
+      <CardHeader title="开局剧本、角色与编成" subtitle="点选即保存，下次开局时生效" />
       <fieldset disabled={disabled} className="min-w-0 space-y-3.5 p-4 text-[11px] text-zinc-400 disabled:opacity-65">
         <div className="flex flex-wrap gap-2">
           <Badge tone={scenario ? "indigo" : "neutral"}>{scenario || "剧本 自动"}</Badge>
@@ -172,6 +178,18 @@ export function ProduceSetup({ catalog, config, disabled, save }: {
             </div>}
           </>
         )}
+        {formation.length > 0 && <div className="border-t border-white/[0.07] pt-2">
+          <div className="grid gap-x-6 sm:grid-cols-2">
+            {formation.map(({ key, label }) => (
+              <SwitchRow key={key} label={label} checked={config[key as keyof ProduceSettings] === true}
+                onChange={(value) => save({ [key]: value })} />
+            ))}
+          </div>
+          <p>使用游戏推荐编成替换对应卡组，不租借回忆卡。「仅准备阵容」不会开始培育。</p>
+          <p className={autoStart ? "mt-1 text-amber-300" : "mt-1"}>
+            {autoStart ? "已开启自动开局，启动培育闭环将直接消耗 AP，无需再次确认。" : "两项都开启时，培育闭环会自动消耗 AP 开局。"}
+          </p>
+        </div>}
         {currentStage && <p className="rounded-xl border border-white/[0.07] bg-black/30 p-3 text-xs">当前游戏准备进度： <strong className="text-zinc-100">{currentStage}</strong></p>}
       </fieldset>
     </Card>

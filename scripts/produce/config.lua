@@ -53,6 +53,22 @@ M.schema = {
         default = "",
     },
     {
+        key = "autoSelectSupportCards",
+        label = "自动选择支援卡",
+        type = "boolean",
+        section = "开局配置",
+        description = "用游戏推荐编成替换当前支援卡。两项全开时，培育闭环将直接消耗 AP 开局。",
+        default = false,
+    },
+    {
+        key = "autoSelectMemoryCards",
+        label = "自动选择回忆卡",
+        type = "boolean",
+        section = "开局配置",
+        description = "用游戏推荐编成替换当前回忆卡，不租借回忆卡。两项全开时，培育闭环将直接消耗 AP 开局。",
+        default = false,
+    },
+    {
         key = "solverBudgetMs",
         label = "求解时间预算 (ms)",
         type = "integer",
@@ -273,6 +289,8 @@ M.defaults = {
     produceId = "",
     targetCharacterId = "",
     targetIdolCardId = "",
+    autoSelectSupportCards = false,
+    autoSelectMemoryCards = false,
 
     solverBudgetMs = 350,
     lessonUseDrinks = false,

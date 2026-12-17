@@ -166,7 +166,7 @@ function M.run(ctx)
         pilot.solver.exam_session_reset()
         return { ok = true }
     elseif mode == "prepare" then
-        return prepare.select_scenario_and_idol(config.resolve(args), { confirmIdol = true })
+        return prepare.run(config.resolve(args), false)
     elseif mode == "exam" or mode == "solve" then
         local ex = pilot.read.exam_state()
         if not ex or not ex.active then
@@ -204,6 +204,7 @@ function M.run(ctx)
     local hifRounds = {}
     local intervalClosed = false
     local stepsChosen = 0
+    local autoStarted = false
     local stallCount = 0
     local blockedTicks = 0
     local sameAdvSkipCount = 0
@@ -359,6 +360,10 @@ function M.run(ctx)
         end
         -- 0. Foreground modal/sheet guard (prevents clicking SkipButton behind SimpleSheet!)
         if st.layersActive and layer and layer ~= "(none)" then
+            if st.screen == "ProduceSupportCardSelect" or st.screen == "ProduceMemorySelect" or st.screen == "ProduceStart" then
+                pilot.handoff("produce_prepare_dialog", "请先处理开局弹窗：" .. layer)
+                goto continue_tick
+            end
             if layer:find("ProduceDrinkMax") then
                 pilot.log("[produce] foreground DrinkMax sheet -> smart discard")
                 local ok_dm, dm_msg = handlers.handle_drink_max(cfg, pilot.read.produce_state(), trace)
@@ -648,9 +653,9 @@ function M.run(ctx)
             }
         end
         if not ps or not ps.inProgress then
-            if stepsChosen == 0 and examsPlayed == 0 then
+            if stepsChosen == 0 and examsPlayed == 0 and not autoStarted then
                 pilot.log("[produce] no active produce run -> running scenario & idol selection")
-                local prep_res = prepare.select_scenario_and_idol(cfg, { confirmIdol = true })
+                local prep_res = prepare.run(cfg, true)
                 if not prep_res or not prep_res.ok then
                     local err_msg = tostring(prep_res and prep_res.message or "开局选剧本/角色失败")
                     trace:finish("incomplete", err_msg)
@@ -664,7 +669,11 @@ function M.run(ctx)
                     }
                 end
                 pilot.log("[produce] " .. tostring(prep_res.message))
-                pilot.handoff("produce_prepare_ready", "已完成剧本与角色选择，请在支援卡/回忆编成确认开始培育后继续")
+                if prep_res.started then
+                    autoStarted = true
+                else
+                    pilot.handoff("produce_prepare_ready", prep_res.handoff)
+                end
                 stallCount = 0
                 goto continue_tick
             end

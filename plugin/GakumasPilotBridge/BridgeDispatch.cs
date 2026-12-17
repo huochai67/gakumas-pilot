@@ -185,7 +185,7 @@ namespace GakumasPilotBridge
                 // Phase 2 (v1.1): Produce & Exam Readers
                 case "produce_state": return ProduceBridge.ReadProduceState(Bool(p, "includeDeckContext"), Bool(p, "includeEvaluation"), Bool(p, "includeDeckForecast"));
                 case "produce_catalog": return ProduceBridge.ReadProduceCatalog();
-                case "produce_prepare_state": return ProduceBridge.ReadProducePrepareState();
+                case "produce_prepare_state": return ProduceBridge.ReadProducePrepareState(Bool(p, "includeFormation"));
                 case "produce_schedule": return ProduceBridge.ReadProduceSchedule();
                 case "produce_options": return ProduceBridge.ReadProduceOptions();
                 case "produce_event": return ProduceBridge.ReadProduceEvent();
@@ -201,6 +201,7 @@ namespace GakumasPilotBridge
 
                 // Phase 2 (v1.1): Produce & Exam Actions
                 case "produce_enter": return Msg(ProduceBridge.ProduceEnter());
+                case "produce_formation": return ProduceFormation.Act(p);
                 case "produce_select_scenario": return Msg(ProduceBridge.ProduceSelectScenario(Str(p, "produceId"), Str(p, "produceGroupId"), Str(p, "scenario")));
                 case "produce_select_idol":
                 {

@@ -326,6 +326,7 @@ function M.select_scenario_and_idol(cfg, opts)
             stage = next_stage,
             error = (not ok_next) and "confirm_idol_timeout" or nil,
             scenarioResult = after_prep.selectedProduceId or cfg.produceId,
+            idolCardId = after_prep.selectedIdolCardId,
             idolResult = idol_msg,
             message = ok_next
                 and ("已完成剧本与角色选择：" .. idol_msg)
@@ -342,6 +343,12 @@ function M.select_scenario_and_idol(cfg, opts)
         idolCardName = after_prep.selectedIdolCardName or "",
         message = "已选定剧本与偶像卡：" .. idol_msg,
     }
+end
+
+function M.run(cfg, allow_start)
+    local result = M.select_scenario_and_idol(cfg, { confirmIdol = true })
+    if not result.ok then return result end
+    return require("produce.formation").run(cfg, result, allow_start)
 end
 
 return M

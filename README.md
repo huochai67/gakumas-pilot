@@ -60,6 +60,8 @@ cargo build --release --workspace
 
 ## 培育轨迹与求解偏差
 
+在「培育 & 考试」的开局配置中可分别开启「自动选择支援卡」和「自动选择回忆卡」，默认均关闭。游戏会用推荐编成替换对应卡组，回忆卡只用自有卡。手动步骤可在游戏中完成并进入下一页后继续。**两项都开启时，启动培育闭环会在核对两组编成后直接消耗 AP 开局，无需再次确认。**「仅准备阵容」始终停在开局前。需更新桥接插件和运行端，临时试用可执行 `gkpilot run produce/run_produce.lua --args '{"mode":"prepare","autoSelectSupportCards":true,"autoSelectMemoryCards":true}'`。
+
 完整培育会将游戏当前选中的照片保存为回忆。**游戏会删除其余未保存的照片**。脚本仅确认匹配的回忆保存弹窗，等待生成、关闭详情、处理奖励和成就、关闭已识别的排名提示并返回主页。保存请求只提交一次，未确认回忆或未回到主页会返回未完成。仅续跑结算时使用 `gkpilot run produce/run_produce.lua --args '{"mode":"settle","produceRunId":"原局号"}'`，此模式不会开新局。已经点过「生成」且正停在回忆展示动画时，增加参数 `"resumeAnimation":true`。
 
 使用新版 CLI 或桌面端运行 `produce/run_produce.lua`。脚本配置中的「记录培育轨迹和牌组决策」默认开启。双击 [tools/produce-report.html](tools/produce-report.html)，在浏览器中选择 `runs/<runId>` 单次运行目录，或导入「运行记录」导出的排障包。点击每日行动查看选项、属性、牌组、选卡评分与后续观测。页面在本地解析文件，旧版日志仅按原有字段显示。
