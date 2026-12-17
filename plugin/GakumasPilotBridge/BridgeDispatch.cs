@@ -223,8 +223,11 @@ namespace GakumasPilotBridge
                 case "exam_play": return Msg(ExamBridge.ExamPlay(Int(p, "index", -1)));
                 case "exam_drink": return Msg(ExamBridge.ExamDrink(Int(p, "index", 0)));
                 case "exam_end_turn": return Msg(ExamBridge.ExamEndTurn());
-                case "exam_select_cards": return Msg(ExamBridge.ExamSelectCards(
-                    IntList(p, "indices"), Int(p, "selectorId"), Bool(p, "confirmSelection")));
+                case "exam_select_cards":
+                    if (p.ValueKind == JsonValueKind.Object && p.TryGetProperty("selectionGuard", out _))
+                        return Msg(ExamBridge.ExamSelectionStep(p));
+                    return Msg(ExamBridge.ExamSelectCards(
+                        IntList(p, "indices"), Int(p, "selectorId"), Bool(p, "confirmSelection")));
 
                 default:
                     throw new InvalidOperationException("unknown bridge method: " + method);

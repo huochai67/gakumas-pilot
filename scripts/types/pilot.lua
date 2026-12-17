@@ -400,7 +400,7 @@
 ---@field produce_shop fun(): table
 ---@field produce_outing fun(): table
 ---@field produce_cards fun(): table
----@field exam_state fun(): table Includes opponents and selectOverlay.{selectorId,upgradeReady,changeReady} when available.
+---@field exam_state fun(): table Includes selectOverlay.{selectorId,upgradeReady,changeReady,selectionGuard,selectedCount,submitReady} and exam rows with selected, focused, restricted, bound and tapReady.
 ---@field exam_hand fun(): table
 ---@field exam_forecast fun(): table
 ---@field exam_result fun(): table
@@ -453,7 +453,7 @@
 ---@field exam_play fun(params?: { index?: integer }): table
 ---@field exam_drink fun(params: { index: integer }): table
 ---@field exam_end_turn fun(): table
----@field exam_select_cards fun(params: { indices: integer[], selectorId?: integer, confirmSelection?: boolean }): table
+---@field exam_select_cards fun(params: { indices?: integer[], selectorId?: integer, confirmSelection?: boolean, selectionGuard?: string, expectedLayer?: string, index?: integer, skipSelection?: boolean }): table
 
 ---@class PilotCardChoice
 ---@field index integer One-based reward slot, not an offset into scores.

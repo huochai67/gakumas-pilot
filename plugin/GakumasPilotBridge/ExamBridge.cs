@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Security.Cryptography;
+using System.Text.Json;
 using Campus.Common.Proto.Client.Enums;
 using Campus.InGame.Card;
 using Campus.InGame.Drink;
@@ -589,6 +591,109 @@ namespace GakumasPilotBridge
                 && !PresenterUtil.IsBlockedByOverlay(button.transform, out _);
         }
 
+        private static bool Focused(ProduceCardSelectorOverlayPresenter sel, ProduceCardGridListItemModel row) =>
+            row.IsFocus || sel._currentShowDescriptionCard?.Pointer == row.Card.Pointer;
+
+        // A card can be focused for inspection without being selected. Bind each
+        // input to the exact grid and selection observed on the previous read.
+        private static string SelectionGuard(ProduceCardSelectorOverlayPresenter sel)
+        {
+            var grid = sel._cardList;
+            if (grid == null || !grid.IsInitialized || grid._isDoingSetItemModels || grid.ItemModels == null)
+                return "";
+            var items = grid.ItemModels;
+            var rows = new List<object>(items.Count);
+            for (int i = 0; i < items.Count; i++)
+            {
+                var row = items[i];
+                var card = row?.Card?.TryCast<ExamCardData>();
+                if (card == null || string.IsNullOrEmpty(card.Guid)) return "";
+                rows.Add(new { card.Guid, card.Id, card.UpgradeCount, row.IsSelected, focused = Focused(sel, row), row.IsRestrict });
+            }
+            return Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new {
+                id = sel.GetInstanceID(), sel._selectCountMin, sel._selectCountMax, sel._descriptionText,
+                sel.SelectCount, rows
+            })));
+        }
+
+        internal static string ExamSelectionStep(JsonElement request)
+        {
+            try
+            {
+                var sel = FindActiveCardSelector();
+                var top = Campus.Common.ScreenLayerManager.Instance?.GetTopLayer();
+                var guard = BridgeDispatch.Str(request, "selectionGuard");
+                if (sel == null || top == null || top.Pointer != sel.Pointer
+                    || BridgeDispatch.Str(request, "expectedLayer") != nameof(ProduceCardSelectorOverlayPresenter)
+                    || PresenterUtil.GetIl2CppTypeName(sel) != BridgeDispatch.Str(request, "expectedLayer")
+                    || sel.GetInstanceID() != BridgeDispatch.Int(request, "selectorId")
+                    || GameReaders.TopScreen()?.TryCast<ExamScreenPresenter>() == null
+                    || GameReaders.DetectLoading() || GameReaders.GoNamedActive("ErrorSheet(Clone)"))
+                    return "NO_CARD_SELECTOR_ACTIVE";
+                if (guard.Length == 0 || guard != SelectionGuard(sel))
+                    return "card select NOT confirmed: selection changed";
+
+                var grid = sel._cardList;
+                var items = grid.ItemModels;
+                var indices = BridgeDispatch.IntList(request, "indices");
+                bool confirm = BridgeDispatch.Bool(request, "confirmSelection");
+                bool skip = BridgeDispatch.Bool(request, "skipSelection");
+                if (skip ? request.TryGetProperty("indices", out _) || !confirm :
+                    indices.Count == 0 || request.GetProperty("indices").GetArrayLength() != indices.Count)
+                    return "card select failed: invalid indices";
+                if (indices.Count < sel._selectCountMin || indices.Count > sel._selectCountMax)
+                    return "card select failed: invalid count";
+                var targets = new HashSet<int>();
+                int next = -1;
+                foreach (int i in indices)
+                {
+                    if ((uint)i >= (uint)items.Count || items[i].IsRestrict || !targets.Add(i))
+                        return $"card select failed: invalid row {i}";
+                    if (next < 0 && !items[i].IsSelected) next = i;
+                }
+                int selected = 0;
+                for (int i = 0; i < items.Count; i++)
+                {
+                    if (!items[i].IsSelected) continue;
+                    if (!targets.Contains(i)) return "card select NOT confirmed: different card selected";
+                    selected++;
+                }
+                if (selected != sel.SelectCount) return "card select NOT confirmed: count changed";
+                if (confirm)
+                {
+                    if (next >= 0 || selected != indices.Count)
+                        return $"card select NOT confirmed: selected={selected}, expected={indices.Count}";
+                    var common = sel._view?.CommonView;
+                    bool cancel = skip && !sel.IsValidCount();
+                    if (cancel && !sel._isCancelable) return "card select NOT confirmed: cannot skip";
+                    var button = cancel ? common?.CancelButton : common?.ExecuteButton;
+                    if ((!cancel && !sel.IsValidCount()) || button == null || !ProduceBridge.IsCanvasChainReady(button.transform))
+                        return "card select NOT confirmed: button not ready";
+                    if (!PresenterUtil.InvokeCampusButton(button, out var detail))
+                        return "card select NOT confirmed: button unavailable: " + detail;
+                    return $"card select confirmed via {(cancel ? "cancel" : "execute")} (selected={selected})";
+                }
+
+                if (next < 0 || next != BridgeDispatch.Int(request, "index", -1))
+                    return "card select NOT confirmed: target changed";
+                var row = items[next];
+                var cell = PresenterUtil.BoundCell(grid, row);
+                if (cell == null)
+                {
+                    grid.MoveScrollByHeadIndex(next);
+                    return $"card select scrolling: {next}";
+                }
+                if (cell.GetItemModel()?.Pointer != row.Pointer || row.IsSelected)
+                    return "card select NOT confirmed: grid binding changed";
+                if (!ProduceBridge.IsCanvasChainReady(cell.View?.Button?.transform))
+                    return "card select NOT confirmed: card button not ready";
+                if (!PresenterUtil.InvokeCampusButton(cell.View?.Button, out var reason))
+                    return "card select NOT confirmed: card button unavailable: " + reason;
+                return $"card select staged: row={next}, selected={sel.SelectCount}";
+            }
+            catch (Exception e) { return "exam_select_cards failed: " + e.Message; }
+        }
+
         internal static string ExamSelectCards(List<int> indices, int selectorId, bool confirmSelection, bool strict = false)
         {
             try
@@ -644,10 +749,10 @@ namespace GakumasPilotBridge
                     return "card select confirmed via preview button: " + detail;
                 }
 
-                int selected = 0;
+                int position = 0;
                 foreach (var (cell, row) in targets)
                 {
-                    int index = indices[selected++];
+                    int index = indices[position++];
                     if (row.IsSelected) continue;
                     if (cell != null)
                     {
@@ -667,12 +772,15 @@ namespace GakumasPilotBridge
                     else
                     {
                         row.IsSelected = true;
-                        row.SelectOrder = selected;
+                        row.SelectOrder = position;
                     }
                 }
 
                 if (preview) return "card select staged: waiting for preview";
                 try { sel.UpdateButtonState(); } catch { }
+                int selected = sel.SelectCount;
+                if (selected != indices.Count || targets.Exists(target => !target.row.IsSelected))
+                    return $"card select NOT confirmed: selected={selected}, expected={indices.Count}";
 
                 // Confirm selection (prefer the real Overlay ExecuteButton so native guards run)
                 if (sel.IsValidCount())
@@ -747,7 +855,20 @@ namespace GakumasPilotBridge
                     var card = row?.Card;
                     if (card == null) break; // Never shift indices relative to ExamSelectCards.
                     var ec = card.TryCast<ExamCardData>();
-                    if (ec != null) cards.Add(MapCard(ec));
+                    if (ec != null)
+                    {
+                        var mapped = MapCard(ec);
+                        mapped["restricted"] = row.IsRestrict;
+                        mapped["selected"] = row.IsSelected;
+                        mapped["focused"] = Focused(ov, row);
+                        var cell = PresenterUtil.BoundCell(ov._cardList, row);
+                        var button = cell?.View?.Button;
+                        mapped["bound"] = cell != null;
+                        mapped["tapReady"] = button != null && button.IsEnabled && !button.IsDisabled
+                            && ProduceBridge.IsCanvasChainReady(button.transform)
+                            && !PresenterUtil.IsBlockedByOverlay(button.transform, out _);
+                        cards.Add(mapped);
+                    }
                     else cards.Add(new
                     {
                         id = card.Id, name = card.Name, upgradeCount = card.UpgradeCount,
@@ -761,7 +882,17 @@ namespace GakumasPilotBridge
                 && SelectorConfirmReady(ov);
             bool changeReady = ov.TryCast<ProduceChangeCardSelectorOverlayPresenter>() != null
                 && SelectorConfirmReady(ov);
-            return new { active = true, selectorId = ov.GetInstanceID(), min, max, description = desc, cards, upgradeReady, changeReady };
+            if (cards.Count == 0 || cards[0] is not Dictionary<string, object>)
+                return new { active = true, selectorId = ov.GetInstanceID(), min, max, description = desc, cards, upgradeReady, changeReady };
+            string selectionGuard = cards.Count == ov._cardList?.ItemModels?.Count ? SelectionGuard(ov) : "";
+            var common = ov._view?.CommonView;
+            var submit = ov.IsValidCount() ? common?.ExecuteButton :
+                min == 0 && ov.SelectCount == 0 && ov._isCancelable ? common?.CancelButton : null;
+            bool submitReady = submit != null && submit.IsEnabled && !submit.IsDisabled
+                && ProduceBridge.IsCanvasChainReady(submit.transform)
+                && !PresenterUtil.IsBlockedByOverlay(submit.transform, out _);
+            return new { active = true, selectorId = ov.GetInstanceID(), min, max, description = desc, cards,
+                upgradeReady, changeReady, selectionGuard, selectedCount = ov.SelectCount, submitReady };
         }
 
         private static Dictionary<string, object> MapCard(ExamCardData c)

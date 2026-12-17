@@ -3,6 +3,7 @@
 
 local config = require("produce.config")
 local observations = require("produce.observations")
+local ui = require("lib.ui")
 
 local M = {}
 
@@ -84,9 +85,85 @@ local function same_prompt(a, b)
         or a.stamina ~= b.stamina or a.block ~= b.block then return false end
     local x, y = a.selectOverlay, b.selectOverlay
     if (x and x.active) ~= (y and y.active) then return false end
-    if x and x.active and (x.description ~= y.description or x.min ~= y.min
+    if x and x.active and (x.selectorId ~= y.selectorId or x.description ~= y.description or x.min ~= y.min
         or x.max ~= y.max or not same_cards(x.cards, y.cards)) then return false end
     return same_cards(a.hand, b.hand) and same_cards(a.drinks, b.drinks)
+end
+
+-- One solver decision may require focus, selection and a separate confirmation.
+-- Never replay a tap without seeing the corresponding change on the same row.
+function M.request_selection(expected, indices)
+    local sel = expected.selectOverlay
+    if not sel or not sel.active or not sel.selectorId or sel.selectorId == 0
+        or type(sel.selectionGuard) ~= "string" then
+        return false, "考试选卡状态不可用，请更新游戏桥"
+    end
+    if type(indices) ~= "table" or #indices < sel.min or #indices > sel.max then
+        return false, "无效的考试选卡数量"
+    end
+    local wanted = {}
+    for _, i in ipairs(indices) do
+        if math.type(i) ~= "integer" or not sel.cards[i+1] or wanted[i] or sel.cards[i+1].restricted then
+            return false, "无效的考试选卡位置：" .. tostring(i)
+        end
+        wanted[i] = true
+    end
+
+    local tapped, scrolled, sent = {}, {}, false
+    local reason = "等待考试选卡界面就绪"
+    local reply = ui.wait_until(function()
+        local live = pilot.read.exam_state()
+        if not live or not live.active or not same_prompt(expected, live) then
+            return "考试选卡界面已变化"
+        end
+        local grid = live.selectOverlay
+        if type(grid.selectionGuard) ~= "string" or grid.selectionGuard == "" then return nil end
+        local count = 0
+        for pos, card in ipairs(grid.cards) do
+            if card.selected == true then
+                if not wanted[pos-1] then return "出现非目标选中卡牌" end
+                count = count + 1
+            end
+        end
+        if count ~= grid.selectedCount then return nil end
+        local next_index
+        for _, i in ipairs(indices) do
+            local card = grid.cards[i+1]
+            if card.restricted then return "目标卡牌已受限" end
+            if card.selected ~= true then
+                next_index = i
+                reason = string.format("等待选中第 %d 号卡（已选 %d/%d）", i, count, #indices)
+                if card.selected ~= false or type(card.focused) ~= "boolean" then return nil end
+                if tapped[i] and (tapped[i] == "focused" or not card.focused) then return nil end
+                if not card.tapReady and (card.bound ~= false or scrolled[i]) then return nil end
+                break
+            end
+        end
+        if not next_index and not grid.submitReady then
+            reason = "等待考试选卡确认按钮就绪"
+            return nil
+        end
+        local st = pilot.state()
+        if st.loading or st.errorSheetActive or not st.layersActive then return nil end
+        if st.screen ~= "exam" or st.topLayer ~= "ProduceCardSelectorOverlayPresenter" then
+            return "考试选卡前景已变化"
+        end
+        local out = pilot.act.exam_select_cards({
+            selectorId = grid.selectorId, expectedLayer = st.topLayer, selectionGuard = grid.selectionGuard,
+            indices = #indices > 0 and indices or nil, index = next_index,
+            confirmSelection = next_index == nil, skipSelection = #indices == 0,
+        })
+        sent = true
+        local msg = tostring(out and out.message or "考试选卡无回执")
+        if next_index and msg:find("^card select staged:") then
+            tapped[next_index] = grid.cards[next_index+1].focused and "focused" or "initial"
+        elseif next_index and msg:find("^card select scrolling:") then
+            scrolled[next_index] = true
+        else
+            return msg
+        end
+    end, 8000, "考试选卡")
+    return sent, reply or reason
 end
 
 local function request_end(expected)
@@ -284,17 +361,12 @@ function M.run(ctx)
                     pilot.sleep(400)
                 end
             elseif op == "select" then
-                -- Let ProduceCardSelectorOverlay finish its OpenTransitionAsync & bind WaitSelectAsync before confirming
-                pilot.sleep(450)
-                local chkSel = pilot.read.exam_state()
-                if chkSel and chkSel.selectOverlay and chkSel.selectOverlay.active then
-                    local indices = action[2] or { 0 }
-                    local out = pilot.act.exam_select_cards({ indices = indices })
+                local sent
+                sent, lastReply = M.request_selection(ex, action[2])
+                if sent then
                     actionsTaken = actionsTaken + 1
-                    lastReply = tostring(out and out.message or "selected")
                 else
-                    lastReply = "select overlay already closed before confirm"
-                    trace:event({kind = "action_not_sent", turn = ex.currentTurn, reason = lastReply, state = chkSel})
+                    trace:event({kind = "action_not_sent", turn = ex.currentTurn, reason = lastReply, state = ex})
                 end
             elseif op == "end" then
                 local sent, rejectedState

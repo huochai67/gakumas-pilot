@@ -275,6 +275,87 @@ async fn exam_stall_hands_off_once_instead_of_replanning_an_unchanged_prompt() {
 }
 
 #[tokio::test]
+async fn exam_select_verifies_focus_and_exact_rows_before_one_confirmation() {
+    capture("exam_select", r#"
+        local exam = require('produce.exam_loop')
+        local layer = 'ProduceCardSelectorOverlayPresenter'
+        pilot.sleep=function() end
+        pilot.wait.exam_turn_ready=function() end
+        pilot.recover=function() end
+        pilot.read.produce_state=function() return {stepNumber=20} end
+        pilot.state=function() return {screen='exam',layersActive=true,topLayer=layer} end
+        local function run(mode, expected, failure)
+            local now, solves, done, handed = 0, 0, false, false
+            local log, selected, focused, pending, ready_at = {}, {}, nil, nil, 0
+            local function guard() return 'guard-'..#log end
+            pilot.time.monotonic_ms=function() return now end
+            pilot.wait.change=function(ms) now=now+ms end
+            pilot.read.exam_result=function() return {active=done,score=210} end
+            pilot.read.exam_state=function()
+                if pending and now>=pending.at then
+                    if mode=='wrong' then selected[0]=true
+                    elseif mode=='single' or focused==pending.i then
+                        selected[pending.i],focused=true,nil
+                        ready_at=now+750
+                    elseif mode~='unchanged' then focused=pending.i end
+                    pending=nil
+                end
+                local cards,count={},0
+                for i=0,10 do
+                    if selected[i] then count=count+1 end
+                    cards[i+1]={id='card',guid='guid'..i,selected=selected[i]==true,focused=i==focused,
+                        restricted=false,bound=true,tapReady=now>=250}
+                end
+                local grid={active=true,selectorId=-3052146,min=0,max=2,cards=cards,
+                    selectedCount=count,submitReady=not pending and now>=ready_at and (count>0 or mode=='skip'),
+                    selectionGuard=guard()}
+                if mode=='old' then grid.selectionGuard=nil end
+                if mode=='replaced' and #log>0 then grid.selectorId=-99; done=true end
+                if mode=='reordered' and #log>0 then cards[3].guid='replacement'; done=true end
+                return {active=true,isInitialized=true,currentTurn=4,score=0,stamina=25,selectOverlay=grid}
+            end
+            pilot.solver.exam_session_step=function()
+                solves=solves+1
+                assert(solves==1)
+                return {action={'select',mode=='skip' and {} or {8,2}}}
+            end
+            pilot.act.exam_select_cards=function(p)
+                assert(p.expectedLayer==layer and p.selectorId==-3052146 and p.selectionGuard==guard())
+                assert(not pending and not done)
+                if p.confirmSelection then
+                    assert(not p.index and now>=ready_at)
+                    if mode=='skip' then assert(p.skipSelection and not p.indices)
+                    else assert(selected[8] and selected[2] and not p.skipSelection) end
+                    log[#log+1]='confirm'
+                    done=mode~='unacknowledged'
+                    return {message='card select confirmed via execute'}
+                end
+                assert(now>=250 and p.indices[1]==8 and p.indices[2]==2 and not selected[p.index])
+                log[#log+1]=tostring(p.index)
+                pending={i=p.index,at=now+500}
+                return {message='card select staged: row='..p.index}
+            end
+            pilot.handoff=function(kind,why)
+                assert(kind=='exam_action_stalled' and failure and why:find(failure,1,true),why)
+                handed,done=true,true
+            end
+            local result=exam.run({args={recordDeckDecisions=true}})
+            assert(table.concat(log,',')==expected,mode..': '..table.concat(log,','))
+            assert(handed==(failure~=nil) and solves==1 and result.actionsTaken==(#log>0 and 1 or 0))
+        end
+        run('preview','8,8,2,2,confirm')
+        run('single','8,2,confirm')
+        run('skip','confirm')
+        run('wrong','8','非目标')
+        run('replaced','8')
+        run('reordered','8')
+        run('unchanged','8','等待选中')
+        run('unacknowledged','8,8,2,2,confirm','card select confirmed')
+        run('old','','更新游戏桥')
+    "#).await;
+}
+
+#[tokio::test]
 async fn upgrade_interrupts_training_then_returns_to_the_same_step_without_forcing_exit() {
     let rows = capture("upgrade_during_training", r#"
         local run = require('produce.run_produce')
