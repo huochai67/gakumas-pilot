@@ -4,6 +4,10 @@ use serde_json::{json, Value};
 use std::{fs, path::PathBuf, sync::Arc};
 
 async fn collect(script: &str) -> Value {
+    collect_with_backend(script, MockBackend::new()).await
+}
+
+async fn collect_with_backend(script: &str, backend: MockBackend) -> Value {
     let root = std::env::temp_dir().join(format!(
         "pilot-capture-{}-{}",
         std::process::id(),
@@ -16,8 +20,7 @@ async fn collect(script: &str) -> Value {
         master_pack_path: root.join("missing.gkmp"),
         ..Default::default()
     };
-    let engine =
-        PilotEngine::new(cfg, Arc::new(MockBackend::new()), HandoffMode::CliFailFast).unwrap();
+    let engine = PilotEngine::new(cfg, Arc::new(backend), HandoffMode::CliFailFast).unwrap();
     let runner = LuaRunner::new(
         engine.clone(),
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts"),
@@ -176,6 +179,515 @@ async fn memory_confirmation_stops_before_background_input_and_deduplicates_sett
             .count(),
         1
     );
+}
+
+#[tokio::test]
+async fn hif_round_advances_once_without_using_retry_or_buying_interval_items() {
+    let files = collect(
+        r#"
+        local run=require("produce.run_produce")
+        local base="ScreenHeaderFooterCanvas/ContentArea/"
+        local score=base.."AuditionResultHifScoreAnimation/"
+        local go=base.."ResultRoot/ButtonRoot/GoButton"
+        local close="ScreenCanvas/ContentArea/CloseButton"
+        local time,sent,closed=0,0,0
+        local screen="AuditionBattleResultHif"
+        pilot.recover=function() end
+        pilot.time.monotonic_ms=function() return time end
+        pilot.wait.change=function(ms)
+            time=time+ms
+            if closed==1 then screen="ScheduleStoryPlayer"
+            elseif time>=1250 and sent==1 then screen="ScheduleInterval" end
+        end
+        pilot.state=function() return {screen=screen,topLayer="(none)"} end
+        pilot.read.produce_state=function()
+            local first=screen=="AuditionBattleResultHif"
+            return {produceId="produce-008",inProgress=true,status="StepAction",stepNumber=first and 7 or 8,
+                stepType=first and "AuditionMid1" or "Interval",producePoint=400,stamina=1}
+        end
+        pilot.read.layout=function()
+            local function node(p,t) return {active=true,path=p,text=t,interactable=true} end
+            return {nodes={node(go),node(go.."/ButtonRoot/Main/Text","次へ"),
+                node(base.."ResultRoot/ContinueButton"),node(score.."Title/Title","H.I.F本戦"),
+                node(score.."Title/SubTitle","ラウンド1結果"),
+                node(score.."ExamScoreRoot/ExamScore/ExamScoreValue","149,327"),
+                node(score.."EvaluationPointsRoot/ScoreValueRoot/ScoreValue","179,192"),
+                node(close),node(close.."/Title","終了"),node("ScreenCanvas/ContentArea/ExecuteButton")}}
+        end
+        pilot.act.click_path=function(p)
+            assert(p.expectedLayer=="(none)")
+            if screen=="AuditionBattleResultHif" then
+                assert(p.path==go and sent==0)
+                sent=sent+1
+            else
+                assert(p.path==close and closed==0)
+                closed=closed+1
+            end
+            return {status="requested"}
+        end
+        run.run({args={maxProduceTicks=2}})
+        assert(sent==1 and closed==1)
+    "#,
+    )
+    .await;
+    let round = files["produce.jsonl"].as_array().unwrap().iter()
+        .find(|r| r["kind"] == "checkpoint" && r["source"] == "hif_round").unwrap();
+    assert_eq!(round["action"]["score"], 149327);
+    assert_eq!(round["action"]["points"], 179192);
+}
+
+#[tokio::test]
+async fn change_card_requires_matching_preview_before_one_confirmation() {
+    collect(
+        r#"
+        local h=require("produce.handlers")
+        local layer="ProduceChangeCardSelectorOverlayPresenter"
+        local now,staged,confirmed,mode=0,0,0,"old_bridge"
+        local trace={checkpoint=function() end}
+        pilot.state=function() return {screen="RemainActivateEffect",layersActive=true,topLayer=layer} end
+        pilot.time.monotonic_ms=function() return now end
+        pilot.wait.change=function(ms) now=now+ms end
+        pilot.sleep=function() end
+        pilot.wait.loading_done=function() end
+        local function snapshot()
+            local sel={active=true,selectorId=-6,min=1,max=1,cards={{id="old",upgradeCount=0}}}
+            if mode~="old_bridge" then sel.changeReady=now>=750 end
+            if now>=750 then
+                sel.cards[1].selected=mode~="different_row"
+                if mode=="replaced" then sel.selectorId=-7 end
+                if mode=="changed" then sel.cards[1].id="new" end
+            end
+            return sel
+        end
+        pilot.read.exam_state=function() return {active=false,selectOverlay=snapshot()} end
+        pilot.act.exam_select_cards=function(p)
+            assert(p.selectorId==-6 and p.indices[1]==0 and #p.indices==1)
+            if p.confirmSelection then
+                assert(now>=750 and mode=="ready" and staged==1)
+                confirmed=confirmed+1
+                return {message="card select confirmed via preview button"}
+            end
+            staged=staged+1
+            return {message="card select staged: waiting for preview"}
+        end
+        assert(not h.handle_card_selector(layer,snapshot(),{},trace) and staged==0)
+        for _,test in ipairs({"different_row","changed","replaced","ready"}) do
+            now,staged,mode=0,0,test
+            local ok=h.handle_card_selector(layer,snapshot(),{},trace)
+            assert(staged==1 and ok==(test=="ready"))
+        end
+        assert(confirmed==1)
+    "#,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn hif_custom_item_waits_for_inventory_and_never_replays_receive() {
+    collect(
+        r#"
+        local h=require("produce.handlers")
+        local layer="CustomItemRewardSelectOverlayPresenter"
+        local root="Canvas/UIContentArea/ContentRoot/"
+        local take="Canvas/FrontUIContentArea/ButtonRoot/ExecuteButton"
+        local t, picks, claims, receipts=0,0,0,0
+        local visible=true
+        local trace={checkpoint=function(_,kind,data)
+            assert(kind=="custom_item" and data.title=="バッグ")
+            if claims==3 then
+                assert(data.originalId=="customize_pitem-01-04-3-003" and data.resourceId=="customize_pitem-upgraded")
+            else
+                assert(data.resourceId=="customize_pitem-01-04-3-003")
+            end
+            receipts=receipts+1
+        end}
+        pilot.time.monotonic_ms=function() return t end
+        pilot.wait.change=function(ms) t=t+ms end
+        pilot.state=function()
+            return {screen="ScheduleEvent",layersActive=visible,topLayer=visible and layer or "(none)"}
+        end
+        pilot.read.produce_state=function()
+            local items={{id="pitem_00-3-020-0"}}
+            if layer=="CustomItemCustomizeSelectOverlayPresenter" then
+                items[2]={id=t>=1500 and "customize_pitem-upgraded" or "customize_pitem-01-04-3-003"}
+            elseif t>=1500 then
+                items[2]={id=claims==1 and "customize_pitem-01-04-3-003" or "unrelated"}
+            end
+            return {inProgress=true,produceId="produce-007",idolCardId="idol",deckContext={items=items}}
+        end
+        pilot.read.layout=function()
+            return {nodes={
+                {active=true,path=root.."NoSelectRoot/NoSelectText",text="獲得するPアイテムを選択してください"},
+                {active=true,path=root.."RewardListBase/SelectItemIcon",interactable=true},
+                {active=true,path=root.."SelectRoot/TapFadeRoot/RewardTitle",text="バッグ"},
+                {active=true,path=take,interactable=t>=500},
+                {active=true,path=root.."NoSelectRoot/Description",text="カスタム後を選択してください"},
+                {active=true,path=root.."SelectRoot/SelectDetailAfter/SelectRoot/ItemName",text="バッグ"},
+                {active=true,path=take.."/ButtonRoot/Main/Text",text=claims==2 and "実行する" or "受け取る"},
+            }}
+        end
+        pilot.act.click_path=function(p)
+            assert(p.expectedLayer==layer and visible)
+            if p.path==take then
+                assert(t>=500 and picks==claims+1)
+                claims=claims+1
+                visible=false
+            else
+                assert(p.path==root.."RewardListBase/SelectItemIcon")
+                picks=picks+1
+            end
+            return {status="requested"}
+        end
+        assert(h.handle_custom_item(trace,layer) and receipts==1 and t>=1500)
+        t,visible=0,true
+        assert(not h.handle_custom_item(trace,layer) and claims==2 and picks==2 and receipts==1)
+        t,visible,layer=0,true,"CustomItemCustomizeSelectOverlayPresenter"
+        assert(h.handle_custom_item(trace,layer) and claims==3 and picks==3 and receipts==2 and t>=1500)
+    "#,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn hif_audition_bonus_advances_only_the_foreground_pages() {
+    collect(
+        r#"
+        local run=require("produce.run_produce")
+        pilot.act.click_path=function() error("must not click the covered result") end
+        local layer="AuditionBattleResultHifRewardOverlayPresenter"
+        local st={screen="AuditionBattleResult",layersActive=true,topLayer=layer}
+        local time,clicks,handoffs=0,0,0
+        pilot.recover=function() end
+        pilot.state=function() return {screen=st.screen,layersActive=st.layersActive,topLayer=st.topLayer} end
+        pilot.read.produce_state=function()
+            return {inProgress=true,produceId="produce-007",stepNumber=7}
+        end
+        pilot.time.monotonic_ms=function() return time end
+        pilot.wait.change=function(ms) time=time+ms end
+        pilot.read.layout=function()
+            return {nodes={
+                {active=true,path="ProduceDialogOverlay/FullScreen/OverlayButton",interactable=time>=500},
+                {active=true,path="Canvas/UIContentArea/TapText",text=time>=1000 and "TAP" or ""},
+            }}
+        end
+        pilot.act.invoke_callback=function(p)
+            assert(p.path=="ProduceDialogOverlay/FullScreen/OverlayButton")
+            assert(time>=1000 and st.screen=="AuditionBattleResult" and st.topLayer==layer)
+            clicks=clicks+1
+            if clicks==2 then st.topLayer="OtherOverlayPresenter" end
+            return {status="requested"}
+        end
+        pilot.handoff=function(kind)
+            assert(kind=="produce_reward_stalled")
+            handoffs=handoffs+1
+        end
+        run.run({args={maxProduceTicks=1}})
+        assert(clicks==2 and handoffs==0)
+        st.topLayer=layer
+        pilot.read.layout=function()
+            st.topLayer="OtherOverlayPresenter"
+            return {nodes={
+                {active=true,path="ProduceDialogOverlay/FullScreen/OverlayButton",interactable=true},
+                {active=true,path="Canvas/UIContentArea/TapText",text="TAP"},
+            }}
+        end
+        run.run({args={maxProduceTicks=1}})
+        assert(clicks==2 and handoffs==0)
+        st.topLayer=layer
+        st.screen="ScheduleEvent"
+        run.run({args={maxProduceTicks=1}})
+        assert(clicks==2 and handoffs==1)
+        local function receipt(screen, presenter, label, text, button, delay, expected)
+            st.screen,st.topLayer=screen,presenter
+            local sent=0
+            local path=button or "ProduceDialogOverlay/FullScreen/OverlayButton"
+            pilot.read.layout=function()
+                return {nodes={{active=true,path=path,interactable=true},{active=true,path=label,text=text}}}
+            end
+            pilot.act.invoke_callback=function(p)
+                assert(p.path==path and p.expectedLayer==(button and presenter or nil))
+                sent=sent+1
+                return {status="requested"}
+            end
+            local deadline=time+delay
+            pilot.wait.change=function(ms)
+                time=time+ms
+                if time>=deadline then st.topLayer="(none)" end
+            end
+            run.run({args={maxProduceTicks=1}})
+            assert(sent==expected and handoffs==1 and st.topLayer=="(none)")
+        end
+        receipt("ScheduleEvent","CustomItemCustomizeAnimationOverlayPresenter",
+            "Canvas/UIContentArea/ContentRoot/Title/Title","カスタマイズ完了",nil,2500,1)
+        receipt("ScheduleStoryPlayer","DearnessLevelUpReceiveOverlayPresenter",
+            "Canvas/UIContentArea/WarningText","※獲得/強化した親愛度効果は次回のプロデュースから反映されます",
+            "Canvas/UIContentArea/TapButtonRoot/Button",5000,2)
+    "#,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn hif_final_resumes_existing_memory_without_creating_it_again() {
+    collect(
+        r#"
+        local root="ScreenCanvas/MemoryCreate/MemoryCreateRoot/"
+        local ending=root.."MemoryGenEndAnimationMidtermExam(Clone)/Root/"
+        local phase,now="animation",0
+        pilot.time.monotonic_ms=function() return now end
+        pilot.wait.change=function(ms) now=now+ms end
+        pilot.state=function() return {screen=phase=="home" and "home" or "ProduceResult"} end
+        pilot.read.produce_state=function()
+            return {produceId="produce-008",idolCardId="idol",stepNumber=9,produceScore=15227,
+                inProgress=phase~="home",status=phase=="home" and "Finished" or "Result",
+                evaluation={rank="SPlus",source="UserProduceProgress.ResultMemory.Grade"}}
+        end
+        pilot.read.layout=function()
+            local function node(path,text)
+                return {active=true,clickable=true,interactable=true,path=path,text=text}
+            end
+            return {nodes={
+                node(root.."MemoryGenBeforeStartAnimation/Root/Button"),
+                node(ending.."Text_memory/Text_memory","メモリー生成完了"),
+                node(ending.."Text_TAP",now>=500 and "TAP" or ""),
+                node("ProduceDialogOverlay/FullScreen/OverlayButton"),
+            }}
+        end
+        pilot.act.click_path=function(p)
+            assert(now>=500 and p.path=="ProduceDialogOverlay/FullScreen/OverlayButton" and phase=="animation")
+            phase="home"
+            return {status="requested"}
+        end
+        local out=require("produce.run_produce").run({args={mode="settle",resumeAnimation=true}})
+        assert(out.completed and out.memoryObserved and out.produceScore==15227)
+    "#,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn selection_memory_uses_the_hif_animation_and_never_repeats_creation() {
+    collect(
+        r#"
+        local root="ScreenCanvas/SelectionMemoryCreate/MemoryCreateRoot/"
+        local start=root.."SelectionMemoryGenBeforeStartAnimation(Clone)/Root/"
+        local ending=root.."SelectMemoryGenStartAnimation(Clone)/Root/ResultAnimationRoot/"
+        local detail="ScreenCanvas/SelectionMemoryDetail/SelectionMemoryDetailView/ScreenHeaderFooterCanvas/ContentArea/SelectionMemoryDetailCloseButton"
+        local reward="ScreenCanvas/ContentArea/RewardContent/Button/RewardGoNextButton"
+        local complete="ScreenHeaderFooterCanvas/ContentArea/PaperArea/BottomRoot/Button/ProduceCompleteButton"
+        local tag="ScreenHeaderFooterCanvas/ContentArea/Base/InfoUIRoot/Root/NameHeader/CharacterNameBg/CharacterNameTag/Title"
+        local phase="animation"
+        local creates,taps,time=0,0,0
+        pilot.time.monotonic_ms=function() return time end
+        pilot.wait.change=function(ms) time=time+ms end
+        pilot.state=function()
+            return {screen=phase=="home" and "home" or phase=="last" and "ProduceResultLastHifQualify" or "ProduceResult"}
+        end
+        pilot.read.produce_state=function()
+            return {produceId="produce-007",idolCardId="idol",stepNumber=20,
+                status=phase=="home" and "Finished" or (phase=="reward" or phase=="last") and "EndingCharacterDearnessStory" or "Result",
+                inProgress=phase~="home",
+                evaluation={rank="SPlus",source="UserProduceProgress.ResultSelectionMemory.Grade"}}
+        end
+        pilot.read.layout=function()
+            local function node(path,text)
+                return {active=true,clickable=true,interactable=true,path=path,text=text}
+            end
+            if phase=="last" then return {nodes={node(complete),node(complete.."/ButtonRoot/Main/Text","完了する"),
+                node(tag,"選抜試験突破者")}} end
+            if phase=="reward" then return {nodes={node(reward),node(reward.."/ButtonRoot/Main/Text","次へ")}} end
+            if phase=="detail" then return {nodes={node(detail),node(detail.."/ButtonRoot/Main/Text","次へ")}} end
+            return {nodes={
+                node("ScreenCanvas/MemoryCreate/MemoryCreateRoot/MemoryGenBeforeStartAnimation/Root/Button"),
+                node(start.."Button"),node(start.."Text_memory","SELECTION MEMORY"),
+                node(start.."Button/Button_Outline/Button_Idol_color/Name","生成"),
+                node(ending.."Text_memory/Text_memory","選抜試験メモリー\n生成完了"),
+                node("ProduceDialogOverlay/FullScreen/OverlayButton"),
+            }}
+        end
+        pilot.act.click_path=function(p)
+            if p.path==start.."Button" then creates=creates+1
+            elseif p.path==detail and phase=="detail" then phase="reward"
+            elseif p.path==reward and phase=="reward" then phase="last"
+            elseif p.path==complete and phase=="last" then phase="home"
+            else
+                assert(p.path=="ProduceDialogOverlay/FullScreen/OverlayButton" and creates==1)
+                taps=taps+1
+                if taps==2 then phase="detail" end
+            end
+            return {status="requested"}
+        end
+        local out=require("produce.run_produce").run({args={mode="settle"}})
+        assert(out.completed and out.memoryObserved and creates==1 and taps==2)
+        phase="last"
+        local attempts=0
+        pilot.act.click_path=function(p)
+            assert(p.path==complete and p.expectedLayer=="(none)")
+            attempts=attempts+1
+            return {status="blocked",message="blocked: CanvasGroup(Button)"}
+        end
+        local blocked=require("produce.run_produce").run({args={mode="settle"}})
+        assert(not blocked.completed and blocked.error:find("blocked: CanvasGroup(Button)",1,true))
+        assert(attempts>0 and attempts<=16 and creates==1)
+    "#,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn hif_resume_closes_only_the_verified_post_qualifier_start_page() {
+    collect(
+        r#"
+        local run=require("produce.run_produce")
+        local home="Canvas/ContentArea/FooterRoot/FooterTransitionRoot/HorizontalLayout/HomeButtonRoot/HomeButton"
+        local header="ScreenCanvas/ContentArea/HeaderContent/ProducePrepareProgressTitle/HifFinalRoundFromResultTitle/Background/Confirm/TItle"
+        local skip="Canvas/Root/VerticalAdvMenu/SkipButton"
+        local sheet="Canvas/UIContentArea/SheetMoveRoot/SheetRoot/"
+        local phase,now,clicks,confirms="story",0,0,0
+        local fromResult,finished,observed,skipAllowed=true,true,true,true
+        pilot.time.monotonic_ms=function() return now end
+        pilot.wait.change=function(ms) now=now+ms end
+        pilot.state=function()
+            if phase=="home" then return {screen="home"} end
+            if phase=="start" then return {screen="ProduceStart",topLayer="(none)"} end
+            return {screen="ScheduleStoryPlayer",advActive=true,layersActive=phase=="confirm",
+                sheetReady=true,topLayer=phase=="confirm" and "SimpleSheetPresenter" or "(none)"}
+        end
+        pilot.read.produce_state=function()
+            local done=finished and (phase=="start" or phase=="home")
+            return {produceId="produce-007",idolCardId="idol",stepNumber=20,produceScore=14528,
+                status=done and "Finished" or "EndingCharacterDearnessStory",inProgress=not done,
+                evaluation=observed and {rank="SPlus",source="UserProduceProgress.ResultSelectionMemory.Grade"} or {}}
+        end
+        pilot.read.layout=function()
+            local function node(path,text)
+                return {active=true,clickable=true,interactable=true,path=path,text=text}
+            end
+            if phase=="confirm" then
+                return {nodes={node(sheet.."Title",skipAllowed and "スキップ確認" or "不明"),
+                    node(sheet.."ContentRoot/Description","未読のコミュです\nスキップしますか？")}}
+            end
+            if phase=="story" then return {nodes={node(skip),node(skip.."/ButtonRoot/CampusText","SKIP")}} end
+            return {nodes={node(home),node("ScreenCanvas/ContentArea/BottomContent/MainButton/EnterButton"),
+                node(fromResult and header or "OtherHeader","開始確認")}}
+        end
+        pilot.act.click_path=function(p)
+            assert(p.expectedLayer=="(none)")
+            clicks=clicks+1
+            if phase=="story" then assert(p.path==skip);phase="confirm"
+            else assert(phase=="start" and p.path==home and finished and observed and fromResult);phase="home" end
+            return {status="requested"}
+        end
+        pilot.act.sheet_confirm=function(p)
+            assert(phase=="confirm" and p.expectedLayer=="SimpleSheetPresenter" and skipAllowed)
+            confirms=confirms+1
+            phase="start"
+            return {status="requested"}
+        end
+        local function resume(skipStory)
+            return run.run({args={mode="settle",skipUnreadStory=skipStory}})
+        end
+        assert(not resume(false).completed and clicks==0)
+        skipAllowed=false
+        assert(not resume(true).completed and confirms==0)
+        phase,skipAllowed,clicks="story",true,0
+        local out=resume(true)
+        assert(out.completed and out.screen=="home" and out.memoryObserved and clicks==2 and confirms==1)
+        phase,fromResult="start",false
+        assert(not resume(true).completed and clicks==2)
+        fromResult,finished=true,false
+        assert(not resume(true).completed and clicks==2)
+        finished,observed=true,false
+        assert(not resume(true).completed and clicks==2)
+        observed=true
+        assert(resume(true).completed and clicks==3 and confirms==1)
+    "#,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn hif_completion_waits_for_the_button_then_for_verified_home() {
+    collect(
+        r#"
+        local run=require("produce.run_produce")
+        local complete="ScreenHeaderFooterCanvas/ContentArea/PaperArea/BottomRoot/Button/ProduceCompleteButton"
+        local tag="ScreenHeaderFooterCanvas/ContentArea/Base/InfoUIRoot/Root/NameHeader/CharacterNameBg/CharacterNameTag/Title"
+        local now,attempts,sent=0,0,0
+        local changed=false
+        pilot.time.monotonic_ms=function() return now end
+        pilot.wait.change=function(ms) now=now+ms end
+        pilot.state=function()
+            return {screen=now>=4000 and "home" or "ProduceResultLastHifQualify",topLayer="(none)"}
+        end
+        pilot.read.produce_state=function()
+            local done=now>=5000
+            return {produceId="produce-007",idolCardId=changed and now>=500 and "other" or "idol",
+                status=done and "Finished" or "EndingCharacterDearnessStory",inProgress=not done,
+                evaluation={rank="SPlus",source="UserProduceProgress.ResultSelectionMemory.Grade"}}
+        end
+        pilot.read.layout=function()
+            return {nodes={
+                {active=true,path=complete,clickable=true,interactable=true},
+                {active=true,path=complete.."/ButtonRoot/Main/Text",text="完了する"},
+                {active=true,path=tag,text="選抜試験突破者"},
+            }}
+        end
+        pilot.act.click_path=function(p)
+            assert(p.path==complete and p.expectedLayer=="(none)" and sent==0)
+            attempts=attempts+1
+            if now<1000 then
+                return {status="blocked",message="blocked: qualification button not hit: no receiver"}
+            end
+            sent=sent+1
+            return {status="requested"}
+        end
+        local ok=run.run({args={mode="settle"}})
+        assert(ok.completed and ok.memoryObserved and now>=5000 and sent==1)
+        now,attempts,sent,changed=0,0,0,true
+        local failed=run.run({args={mode="settle"}})
+        assert(not failed.completed and failed.error=="培育对象已变化" and sent==0 and attempts==1)
+    "#,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn failed_hif_audition_settles_without_a_memory_grade() {
+    let backend = MockBackend::new();
+    backend
+        .set_response(
+            "produce_state",
+            json!({
+                "status":"Finished", "inProgress":false, "stepNumber":7,
+                "produceId":"produce-007", "idolCardId":"idol", "produceScore":4146,
+                "evaluation":{"rank":null,"source":null,"score":null}
+            }),
+        )
+        .await;
+    let files = collect_with_backend(
+        r#"
+        local reward="ScreenCanvas/ContentArea/RewardContent/Button/RewardGoNextButton"
+        local home=false
+        pilot.state=function() return {screen=home and "home" or "ProduceResult"} end
+        pilot.read.layout=function()
+            return {nodes={
+                {path=reward,active=true,clickable=true,interactable=true},
+                {path=reward.."/ButtonRoot/Main/Text",active=true,text="次へ"},
+            }}
+        end
+        pilot.act.click_path=function(p)
+            assert(not home and p.path==reward)
+            home=true
+            return {status="requested"}
+        end
+        local out=require("produce.run_produce").run({args={mode="settle"}})
+        assert(out.completed and out.screen=="home" and not out.memoryObserved and out.produceScore==4146)
+    "#,
+        backend,
+    )
+    .await;
+    assert_eq!(files["manifest.json"]["status"], "completed");
 }
 
 #[tokio::test]

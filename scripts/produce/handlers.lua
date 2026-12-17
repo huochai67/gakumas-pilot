@@ -3,6 +3,104 @@
 local planner = require("produce.planner")
 local M = {}
 
+-- H.I.F's custom P-item picker is separate from the normal reward panel.
+-- The three bags have no preview until selected. Take the first, as for bulk rewards.
+M.customItemLayers = {
+    CustomItemRewardSelectOverlayPresenter = {
+        prompt="NoSelectRoot/NoSelectText", text="獲得するPアイテムを選択してください",
+        title="SelectRoot/TapFadeRoot/RewardTitle", placeholder="アイテム/ドリンク名", button="受け取る",
+    },
+    CustomItemCustomizeSelectOverlayPresenter = {
+        prompt="NoSelectRoot/Description", text="カスタム後を選択してください",
+        title="SelectRoot/SelectDetailAfter/SelectRoot/ItemName", placeholder="アイテム", button="実行する",
+        upgrade=true,
+    },
+}
+function M.handle_custom_item(trace, layer)
+    local spec = M.customItemLayers[layer]
+    if not spec then return false, "未知 P 道具选择页" end
+    local ui = require("lib.ui")
+    local root = "Canvas/UIContentArea/ContentRoot/"
+    local first = root .. "RewardListBase/SelectItemIcon"
+    local take = "Canvas/FrontUIContentArea/ButtonRoot/ExecuteButton"
+    local before = pilot.read.produce_state({includeDeckContext=true})
+    local deck = before.deckContext
+    if not before.inProgress or before.produceId ~= "produce-007" or type(deck) ~= "table"
+        or type(deck.items) ~= "table" then return false, "无法核对选拔试验 P 道具" end
+    local selected, submitted, title, failure, original
+    if spec.upgrade then
+        for _, item in ipairs(deck.items) do
+            if item.id:match("^customize_pitem%-") then
+                if original then return false, "不能确定要自定义的 P 道具" end
+                original = item.id
+            end
+        end
+        if not original then return false, "未找到要自定义的 P 道具" end
+    end
+    local function changed_item(items)
+        if type(items) ~= "table" or #items ~= #deck.items + (original and 0 or 1) then return end
+        local counts, added = {}
+        for _, item in ipairs(deck.items) do
+            if item.id ~= original then counts[item.id] = (counts[item.id] or 0) + 1 end
+        end
+        for _, item in ipairs(items) do
+            if (counts[item.id] or 0) > 0 then
+                counts[item.id] = counts[item.id] - 1
+            elseif added or item.id == original or type(item.id) ~= "string" or not item.id:match("^customize_pitem%-") then
+                return
+            else
+                added = item.id
+            end
+        end
+        return added
+    end
+    local function fail(reason)
+        failure = reason
+        return "failed"
+    end
+    local result = ui.wait_until(function()
+        local st = pilot.state()
+        if st.loading then return end
+        if st.topLayer ~= layer then
+            if not submitted then return fail("P 道具选择页已变化") end
+            local now = pilot.read.produce_state({includeDeckContext=true})
+            if now.produceId ~= before.produceId or now.idolCardId ~= before.idolCardId then
+                return fail("培育对象已变化")
+            end
+            if type(now.deckContext) == "table" then return changed_item(now.deckContext.items) end
+            return
+        end
+        if submitted or not st.layersActive or st.screen ~= "ScheduleEvent" then return end
+        local nodes = {}
+        for _, n in ipairs(pilot.read.layout().nodes) do
+            if n.active then nodes[n.path] = n end
+        end
+        local button, label = nodes[take], nodes[take.."/ButtonRoot/Main/Text"]
+        if not button or not label or label.text ~= spec.button then return end
+        local path
+        if not selected then
+            local prompt = nodes[root..spec.prompt]
+            if not prompt or prompt.text ~= spec.text or button.interactable
+                or not nodes[first] or not nodes[first].interactable then return end
+            path = first
+        else
+            local item = nodes[root..spec.title]
+            if not button.interactable or not item or type(item.text) ~= "string"
+                or item.text == "" or item.text == spec.placeholder then return end
+            title = item.text
+            path = take
+        end
+        local ok, reply = ui.click(path, layer)
+        if not ok then
+            if not ui.path_not_ready(reply) then return fail(reply.message or reply.status) end
+        elseif path == first then selected = true
+        else submitted = true end
+    end, 15000, "选拔试验 P 道具入手")
+    if not result or failure then return false, failure or "未确认 P 道具入手，不重复领取" end
+    trace:checkpoint("custom_item", {title=title, index=0, resourceId=result, originalId=original})
+    return true
+end
+
 local DEFAULT_DRINK_RARITY_SCORE = {
     Ssr = 400,
     Sr = 260,
@@ -696,7 +794,7 @@ local function selector_foreground(layer)
     return st.layersActive and st.topLayer == layer and not st.loading and not st.errorSheetActive
 end
 
-local function read_upgrade(layer, sel, indices)
+local function read_preview(layer, sel, indices)
     if not selector_foreground(layer) then return nil end
     local ex = pilot.read.exam_state()
     local grid = ex and not ex.active and ex.selectOverlay
@@ -711,14 +809,14 @@ local function read_upgrade(layer, sel, indices)
     return grid
 end
 
-local function confirm_upgrade(layer, sel, indices)
+local function confirm_preview(layer, sel, indices, change)
     -- The first tap can be only a preview. Wait for the client to select
     -- the requested rows and enable the execute button before submitting.
-    for _ = 1, 6 do
-        pilot.sleep(150)
-        local grid = read_upgrade(layer, sel, indices)
+    local ui = require("lib.ui")
+    return ui.wait_until(function()
+        local grid = read_preview(layer, sel, indices)
         if not grid then return "NO_CARD_SELECTOR_ACTIVE" end
-        if grid.upgradeReady then
+        if grid[change and "changeReady" or "upgradeReady"] then
             for _, i in ipairs(indices) do
                 if grid.cards[i + 1].selected ~= true then
                     return "card select NOT confirmed: different card selected"
@@ -729,8 +827,7 @@ local function confirm_upgrade(layer, sel, indices)
             })
             return tostring(res and res.message or "")
         end
-    end
-    return "card select NOT confirmed: waiting for upgrade preview"
+    end, 4000, "技能卡预览") or "card select NOT confirmed: waiting for preview"
 end
 
 function M.handle_card_selector(layer, sel, cfg, trace)
@@ -738,20 +835,21 @@ function M.handle_card_selector(layer, sel, cfg, trace)
         return false, "card selector not ready"
     end
     local upgrade = layer == "ProduceUpgradeCardSelectorOverlayPresenter"
+    local change = layer == "ProduceChangeCardSelectorOverlayPresenter"
+    if change and (type(sel.changeReady) ~= "boolean" or not sel.selectorId or sel.selectorId == 0) then
+        return false, "换卡预览不可用，请更新游戏桥"
+    end
     local indices = selector_indices(sel, upgrade, cfg)
     if not indices then return false, "not enough selectable cards" end
     trace:checkpoint("before_selector")
     if not selector_foreground(layer) then return false, "foreground changed before selection" end
-    if upgrade then
-        -- As in the exam loop, the layer can be reported before WaitSelectAsync
-        -- has subscribed. Revalidate the grid after its opening transition.
-        pilot.sleep(450)
-        if not read_upgrade(layer, sel, indices) then return false, "upgrade prompt changed" end
+    if upgrade or change then
+        if not read_preview(layer, sel, indices) then return false, "card preview changed" end
     end
     local res = pilot.act.exam_select_cards({ indices = indices, selectorId = sel.selectorId })
     local msg = tostring(res and res.message or "")
-    if upgrade and msg:find("^card select staged:") then
-        msg = confirm_upgrade(layer, sel, indices)
+    if (upgrade or change) and msg:find("^card select staged:") then
+        msg = confirm_preview(layer, sel, indices, change)
     end
     pilot.log(string.format("[produce] %s [%s] -> %s", layer, table.concat(indices, ","), msg))
     if msg:find("^card select NOT confirmed") or msg:find("^card select failed:")
@@ -783,7 +881,8 @@ local function active_path(name, path)
 end
 
 local function difference_foreground(st, screen)
-    return st.screen == screen and (screen == "ScheduleEvent" or screen == "ScheduleCustomize" or screen == "ExamResult")
+    return st.screen == screen and (screen == "ScheduleEvent" or screen == "RemainActivateEffect"
+        or screen == "ScheduleCustomize" or screen == "ExamResult")
         and not st.loading and not st.layersActive and not st.errorSheetActive
         and (not st.topLayer or st.topLayer == "" or st.topLayer == "(none)")
 end

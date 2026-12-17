@@ -137,8 +137,13 @@ namespace GakumasPilotBridge
         // Sorting orders from different canvases are not a hit test. Let Unity
         // resolve the first receiver at the centre of the actual touch area.
         // RaycastAll only queries input; it never dispatches a click.
-        private static bool HitsButton(CampusButton button)
+        private static bool HitsButton(CampusButton button) => HitsButton(button, out _, out _);
+
+        private static bool HitsButton(CampusButton button, out UnityEngine.GameObject first,
+            out UnityEngine.Vector2 point)
         {
+            first = null;
+            point = default;
             var events = EventSystem.current;
             var area = button._touchArea ?? button.GetComponent<UnityEngine.RectTransform>();
             if (events == null || area == null || !area.gameObject.activeInHierarchy) return false;
@@ -146,7 +151,7 @@ namespace GakumasPilotBridge
             if (raycaster == null || !raycaster.isActiveAndEnabled) return false;
             var center = area.rect.center;
             var world = area.TransformPoint(new UnityEngine.Vector3(center.x, center.y, 0));
-            var point = UnityEngine.RectTransformUtility.WorldToScreenPoint(raycaster.eventCamera, world);
+            point = UnityEngine.RectTransformUtility.WorldToScreenPoint(raycaster.eventCamera, world);
             if (_hitEvents != events)
             {
                 _hitPointer = new PointerEventData(events) { pointerId = -1 };
@@ -156,7 +161,7 @@ namespace GakumasPilotBridge
             _hits ??= new Il2CppSystem.Collections.Generic.List<RaycastResult>();
             events.RaycastAll(_hitPointer, _hits);
             if (_hits.Count == 0) return false;
-            var first = _hits[0].gameObject;
+            first = _hits[0].gameObject;
             _hits.Clear();
             return first != null && first.GetComponentInParent<CampusButton>() == button;
         }
@@ -240,7 +245,25 @@ namespace GakumasPilotBridge
         /// or active LoadingManager overlay above target's Canvas.
         /// Prevents duplicate API requests (e.g. Error 1001 on ExamResult CompleteResultAsync).
         /// </summary>
-        internal static bool IsBlockedByOverlay(UnityEngine.Transform target, out string blocker)
+        internal static bool IsBlockedByOverlay(UnityEngine.Transform target, out string blocker) =>
+            IsBlockedByOverlay(target, out blocker, null);
+
+        internal static bool ResolveQualificationHit(CampusButton button, out UnityEngine.GameObject receiver,
+            out UnityEngine.Vector2 point, out string blocker)
+        {
+            if (!HitsButton(button, out receiver, out point))
+            {
+                blocker = "qualification button not hit: " + (receiver?.name ?? "no receiver");
+                return false;
+            }
+            return !IsBlockedByOverlay(button.transform, out blocker, button);
+        }
+
+        // Only the live, hit-tested qualification button may use its own interaction state.
+        // A CanvasGroup's interactable flag controls Unity UI Selectables, whereas
+        // CampusButton derives from Qua.UI.ButtonBase and has its own disabled state.
+        private static bool IsBlockedByOverlay(UnityEngine.Transform target, out string blocker,
+            CampusButton hitButton)
         {
             blocker = "";
             if (target == null) { blocker = "null target"; return true; }
@@ -257,7 +280,14 @@ namespace GakumasPilotBridge
                 {
                     var cg = node.GetComponent<UnityEngine.CanvasGroup>();
                     if (cg == null) continue;
-                    if (!ignoreParent && (!cg.interactable || !cg.blocksRaycasts))
+                    bool paperButton = hitButton != null && node == target.parent && node.name == "Button";
+                    if (paperButton && !cg.isActiveAndEnabled) continue;
+                    if (hitButton != null && cg.alpha < 0.99f)
+                    {
+                        blocker = "CanvasGroup(" + node.name + ") not visible";
+                        return true;
+                    }
+                    if (!ignoreParent && (!cg.blocksRaycasts || (!cg.interactable && !paperButton)))
                     {
                         blocker = "CanvasGroup(" + node.name + ")";
                         return true;
@@ -277,6 +307,11 @@ namespace GakumasPilotBridge
                 }
 
                 var targetCanvas = ResolveEffectiveCanvas(target);
+                if (hitButton != null && (targetCanvas == null || !targetCanvas.isActiveAndEnabled))
+                {
+                    blocker = "qualification canvas unavailable";
+                    return true;
+                }
                 if (targetCanvas == null) return false;
 
                 try
@@ -323,7 +358,12 @@ namespace GakumasPilotBridge
                         }
                     }
                 }
-                catch { }
+                catch when (hitButton == null) { }
+            }
+            catch (Exception e) when (hitButton != null)
+            {
+                blocker = "could not verify button: " + e.Message;
+                return true;
             }
             catch { }
             return false;

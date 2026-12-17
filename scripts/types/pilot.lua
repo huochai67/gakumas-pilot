@@ -400,7 +400,7 @@
 ---@field produce_shop fun(): table
 ---@field produce_outing fun(): table
 ---@field produce_cards fun(): table
----@field exam_state fun(): table Includes opponents (ExamOpponents) when available.
+---@field exam_state fun(): table Includes opponents and selectOverlay.{selectorId,upgradeReady,changeReady} when available.
 ---@field exam_hand fun(): table
 ---@field exam_forecast fun(): table
 ---@field exam_result fun(): table

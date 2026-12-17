@@ -12,6 +12,7 @@ local exam_loop = require("produce.exam_loop")
 local observations = require("produce.observations")
 local settlement = require("produce.settlement")
 local dialog = require("lib.dialog")
+local ui = require("lib.ui")
 
 local M = {
     id = "produce.run",
@@ -30,6 +31,66 @@ local function has_active_node(pattern)
     return false
 end
 
+-- H.I.F displays several bonus pages above the audition result. The underlying
+-- GoButton stays in the hierarchy even when it cannot receive input.
+local rewardAnimations = {
+    AuditionStartCharacterInfoAnimOverlayPresenter = {
+        screen="AuditionBattleStart", label="Canvas/FrontUIContentArea/NextText", text="タップして次へ",
+        button="Canvas/FrontUIContentArea/DismissButton", limit=3,
+    },
+    AuditionBattleResultHifRewardOverlayPresenter = {
+        screen="AuditionBattleResult", otherScreen="AuditionBattleResultHif",
+        label="Canvas/UIContentArea/TapText", text="TAP", limit=5,
+    },
+    CustomItemCustomizeAnimationOverlayPresenter = {
+        screen="ScheduleEvent", label="Canvas/UIContentArea/ContentRoot/Title/Title", text="カスタマイズ完了", limit=3,
+    },
+    DearnessLevelUpReceiveOverlayPresenter = {
+        screen="ScheduleStoryPlayer", label="Canvas/UIContentArea/WarningText",
+        text="※獲得/強化した親愛度効果は次回のプロデュースから反映されます",
+        button="Canvas/UIContentArea/TapButtonRoot/Button", limit=3,
+    },
+}
+local function advance_reward_animation(layer)
+    local spec = rewardAnimations[layer]
+    -- Like the memory animation, TAP belongs to the shared produce dialog
+    -- canvas outside the reward presenter. Its own BackgroundTap is inert.
+    local touch = spec.button or "ProduceDialogOverlay/FullScreen/OverlayButton"
+    local taps, nextTap = 0, 0
+    local failure
+    local done = ui.wait_until(function()
+        local st = pilot.state()
+        if st.topLayer ~= layer then return true end
+        if (st.screen ~= spec.screen and (not spec.otherScreen or st.screen ~= spec.otherScreen))
+            or not st.layersActive or st.loading
+            or taps >= spec.limit or pilot.time.monotonic_ms() < nextTap then return end
+        local ready, prompt = false, false
+        for _, node in ipairs(pilot.read.layout().nodes) do
+            if node.active and node.path == touch then ready = node.interactable end
+            if node.active and node.path == spec.label and node.text == spec.text then
+                prompt = true
+            end
+        end
+        if not ready or not prompt then return end
+        local current = pilot.state()
+        if current.screen ~= st.screen or current.topLayer ~= layer or current.loading
+            or not current.layersActive or current.errorSheetActive then return end
+        local result = pilot.act.invoke_callback({path=touch, expectedLayer=spec.button and layer or nil})
+        if ui.requested(result) then
+            taps = taps + 1
+            -- The first tap can finish the entrance animation without closing
+            -- the receipt. Only advance the same verified presentation again.
+            nextTap = pilot.time.monotonic_ms() + (spec.screen == "AuditionBattleResult" and 1500 or 3500)
+        elseif not ui.path_not_ready(result) then
+            failure = result.message or result.status
+            return true
+        end
+    end, 20000, "培育奖励展示结束")
+    if failure or not done then
+        pilot.handoff("produce_reward_stalled", failure or ("培育奖励展示未结束 " .. layer))
+    end
+end
+
 local function is_produce_state_error(ps)
     if not ps then
         return true, "empty response"
@@ -39,6 +100,45 @@ local function is_produce_state_error(ps)
         return true, tostring(err)
     end
     return false, nil
+end
+
+-- H.I.F rounds show both the raw exam score and weighted ranking points.
+-- The regular exam_result reader does not cover this presenter.
+local function advance_hif_round(trace, sent)
+    local root = "ScreenHeaderFooterCanvas/ContentArea/"
+    local scoreRoot = root .. "AuditionResultHifScoreAnimation/"
+    local go = root .. "ResultRoot/ButtonRoot/GoButton"
+    local reason
+    local done = ui.wait_until(function()
+        local st = pilot.state()
+        if st.loading then return end
+        if st.screen ~= "AuditionBattleResultHif" or st.layersActive then return true end
+        local ps = pilot.read.produce_state()
+        if ps.produceId ~= "produce-008" or not ps.inProgress then
+            reason = "本战试镜对象已改变"
+            return true
+        end
+        if sent[ps.stepNumber] or ps.status ~= "StepAction" then return end
+        local nodes = {}
+        for _, node in ipairs(pilot.read.layout().nodes) do
+            if node.active then nodes[node.path] = node end
+        end
+        local function label(path) return nodes[path] and nodes[path].text or "" end
+        local function number(path) return tonumber((label(scoreRoot .. path):gsub(",", ""))) end
+        local score = number("ExamScoreRoot/ExamScore/ExamScoreValue")
+        local points = number("EvaluationPointsRoot/ScoreValueRoot/ScoreValue")
+        if label(scoreRoot.."Title/Title") ~= "H.I.F本戦" or not score or not points
+            or not nodes[go] or not nodes[go].interactable or label(go.."/ButtonRoot/Main/Text") ~= "次へ" then return end
+        local ok, reply = ui.click(go, "(none)")
+        if ok then
+            sent[ps.stepNumber] = true
+            trace:checkpoint("hif_round", {score=score, points=points, title=label(scoreRoot.."Title/SubTitle")})
+        elseif not ui.path_not_ready(reply) then
+            reason = reply.message or reply.status
+            return true
+        end
+    end, 30000, "本战试镜结果")
+    if not done or reason then pilot.handoff("hif_round_stalled", reason or "本战试镜结果未推进") end
 end
 
 local function read_produce_state_checked(attempts)
@@ -90,16 +190,19 @@ function M.run(ctx)
     trace:start(mode, cfg, args, ps0)
     if mode == "settle" then
         local st = pilot.state()
-        if st.screen ~= "ProduceResult" and st.screen ~= "ProduceResultLast" then
+        if not settlement.is_result(st.screen) and not settlement.is_ending_story(st, ps0)
+            and not settlement.is_finished_selection(st, ps0) then
             trace:finish("incomplete", "not_on_result")
             return {ok = false, completed = false, error = "not_on_result", screen = st.screen}
         end
-        return settlement.finish(trace, ps0, args.resumeAnimation)
+        return settlement.finish(trace, ps0, args.resumeAnimation, cfg, advance_reward_animation)
     end
 
     pilot.log(string.format("[produce] starting Open-GNRPA produce loop (maxTicks=%d)", cfg.maxProduceTicks))
 
     local examsPlayed = 0
+    local hifRounds = {}
+    local intervalClosed = false
     local stepsChosen = 0
     local stallCount = 0
     local blockedTicks = 0
@@ -164,8 +267,8 @@ function M.run(ctx)
             goto continue_tick
         end
 
-        if st.screen == "ProduceResult" or st.screen == "ProduceResultLast" then
-            local result = settlement.finish(trace, ps0)
+        if settlement.is_result(st.screen) then
+            local result = settlement.finish(trace, ps0, false, cfg, advance_reward_animation)
             result.stepsChosen, result.examsPlayed = stepsChosen, examsPlayed
             return result
         end
@@ -174,6 +277,14 @@ function M.run(ctx)
         -- (including ScheduleCustomize) is not the owner of the input.
         local layer = st.topLayer
         local ex
+        if rewardAnimations[layer] then
+            advance_reward_animation(layer)
+            goto continue_tick
+        elseif handlers.customItemLayers[layer] then
+            local ok, reason = handlers.handle_custom_item(trace, layer)
+            if not ok then pilot.handoff("custom_item_stalled", reason) end
+            goto continue_tick
+        end
         if layer == "ProduceCardSelectorOverlayPresenter" or layer == "ProduceChangeCardSelectorOverlayPresenter"
             or layer == "ProduceUpgradeCardSelectorOverlayPresenter" then
             ex = pilot.read.exam_state()
@@ -212,6 +323,40 @@ function M.run(ctx)
             pendingSelector, cardSelectRetries = nil, 0
         end
 
+        if st.screen == "AuditionBattleResultHif" and not st.layersActive then
+            advance_hif_round(trace, hifRounds)
+            goto continue_tick
+        end
+        if st.screen == "ScheduleInterval" and not st.layersActive then
+            -- This is not ScheduleShop. Only leave, never activate a product.
+            local ps = pilot.read.produce_state()
+            local close = "ScreenCanvas/ContentArea/CloseButton"
+            local ready, label
+            for _, n in ipairs(pilot.read.layout().nodes) do
+                if n.active and n.path == close then ready = n.interactable end
+                if n.active and n.path == close.."/Title" then label = n.text end
+            end
+            if not intervalClosed and ps.produceId == "produce-008" and ps.stepType == "Interval"
+                and ps.inProgress and ready and label == "終了" then
+                local ok, reply = ui.click(close, "(none)")
+                if ok then
+                    intervalClosed = true
+                    trace:checkpoint("interval_exit", {producePoint=ps.producePoint, stamina=ps.stamina})
+                elseif not ui.path_not_ready(reply) then
+                    pilot.handoff("interval_exit", reply.message or reply.status)
+                end
+            end
+            local changed = ui.wait_until(function()
+                local now = pilot.state()
+                return now.layersActive or now.screen ~= "ScheduleInterval"
+            end, 1500)
+            if not changed then record_stall(st, tick, "等待中场结束") end
+            goto continue_tick
+        end
+        if st.screen == "ScheduleInterval" and st.layersActive then
+            pilot.handoff("interval_sheet", "待核对中场弹窗 " .. tostring(layer))
+            goto continue_tick
+        end
         -- 0. Foreground modal/sheet guard (prevents clicking SkipButton behind SimpleSheet!)
         if st.layersActive and layer and layer ~= "(none)" then
             if layer:find("ProduceDrinkMax") then

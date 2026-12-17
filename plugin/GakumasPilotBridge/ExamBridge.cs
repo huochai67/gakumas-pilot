@@ -580,7 +580,7 @@ namespace GakumasPilotBridge
             catch (Exception e) { return "exam_end_turn failed: " + e.Message; }
         }
 
-        private static bool UpgradeConfirmReady(ProduceCardSelectorOverlayPresenter selector)
+        private static bool SelectorConfirmReady(ProduceCardSelectorOverlayPresenter selector)
         {
             var button = selector._view?.CommonView?.ExecuteButton;
             return button != null && button.IsEnabled && !button.IsDisabled
@@ -609,11 +609,15 @@ namespace GakumasPilotBridge
                 var items = grid.ItemModels;
                 if (items == null) return "card select NOT confirmed: grid unavailable";
 
-                // A schedule upgrade owns a manual effect request. Its grid tap
-                // and execute button must not run in the same Unity update.
+                // Schedule upgrades and changes own a manual effect request.
+                // Preview and execute must not run in the same Unity update.
                 bool upgrade = selectorId != 0 && sel.TryCast<ProduceUpgradeCardSelectorOverlayPresenter>() != null;
-                if (confirmSelection && (!upgrade || !UpgradeConfirmReady(sel) || sel.SelectCount != indices.Count))
-                    return "card select NOT confirmed: upgrade button not ready";
+                bool change = !strict && sel.TryCast<ProduceChangeCardSelectorOverlayPresenter>() != null
+                    && GameReaders.DetectScreenState() is "ScheduleEvent" or "RemainActivateEffect";
+                if (change && selectorId == 0) return "card select NOT confirmed: missing change selector ID";
+                bool preview = upgrade || change;
+                if (confirmSelection && (!preview || !SelectorConfirmReady(sel) || sel.SelectCount != indices.Count))
+                    return "card select NOT confirmed: execute button not ready";
 
                 // Resolve the whole request before tapping. Duplicates in the
                 // deck are distinct rows even if ID and upgrade count match.
@@ -629,15 +633,15 @@ namespace GakumasPilotBridge
                         if (target.row.Pointer == row.Pointer)
                             return $"card select failed: duplicate row {index}";
                     if (confirmSelection && !row.IsSelected)
-                        return "card select NOT confirmed: upgrade selection changed";
+                        return "card select NOT confirmed: selection changed";
                     var cell = row.IsSelected ? null : PresenterUtil.BoundCell(grid, row);
                     targets.Add((cell, row));
                 }
                 if (confirmSelection)
                 {
                     if (!PresenterUtil.InvokeCampusButton(sel._view.CommonView.ExecuteButton, out var detail))
-                        return "card select NOT confirmed: upgrade execute unavailable: " + detail;
-                    return "card select confirmed via upgrade button: " + detail;
+                        return "card select NOT confirmed: execute unavailable: " + detail;
+                    return "card select confirmed via preview button: " + detail;
                 }
 
                 int selected = 0;
@@ -651,15 +655,14 @@ namespace GakumasPilotBridge
                             return "card select NOT confirmed: grid binding changed";
                         if (!PresenterUtil.InvokeCampusButton(cell.View?.Button, out var detail))
                         {
-                            if (strict) return "card select NOT confirmed: card button unavailable: " + detail;
-                            if (upgrade) return "card select NOT confirmed: upgrade card button unavailable: " + detail;
+                            if (strict || preview) return "card select NOT confirmed: card button unavailable: " + detail;
                             sel.CardSelect(cell);
                         }
                     }
-                    else if (upgrade)
+                    else if (preview)
                     {
                         grid.MoveScrollByHeadIndex(index);
-                        return $"card select NOT confirmed: scrolling to upgrade card {index}";
+                        return $"card select NOT confirmed: scrolling to card {index}";
                     }
                     else
                     {
@@ -668,7 +671,7 @@ namespace GakumasPilotBridge
                     }
                 }
 
-                if (upgrade) return "card select staged: waiting for upgrade preview";
+                if (preview) return "card select staged: waiting for preview";
                 try { sel.UpdateButtonState(); } catch { }
 
                 // Confirm selection (prefer the real Overlay ExecuteButton so native guards run)
@@ -755,8 +758,10 @@ namespace GakumasPilotBridge
             catch { }
 
             bool upgradeReady = ov.TryCast<ProduceUpgradeCardSelectorOverlayPresenter>() != null
-                && UpgradeConfirmReady(ov);
-            return new { active = true, selectorId = ov.GetInstanceID(), min, max, description = desc, cards, upgradeReady };
+                && SelectorConfirmReady(ov);
+            bool changeReady = ov.TryCast<ProduceChangeCardSelectorOverlayPresenter>() != null
+                && SelectorConfirmReady(ov);
+            return new { active = true, selectorId = ov.GetInstanceID(), min, max, description = desc, cards, upgradeReady, changeReady };
         }
 
         private static Dictionary<string, object> MapCard(ExamCardData c)

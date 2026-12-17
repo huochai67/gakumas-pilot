@@ -3875,6 +3875,27 @@ namespace GakumasPilotBridge
                 if (GameActions.FindTarget("ProduceCardDifferenceView(Clone)/ScreenButton") != null)
                     return "card change: " + GameActions.InvokeButtonCallback("ProduceCardDifferenceView(Clone)/ScreenButton").message;
 
+                // A completed event may leave a line waiting with its skip menu
+                // hidden. Use only the foreground event's own message timeline.
+                var eventPage = GameReaders.TopScreen()?.TryCast<Campus.InGame.Schedule.ScheduleEventScreenPresenter>();
+                var eventModel = eventPage?._model;
+                var story = eventPage?._advPresenter?.Engine;
+                var timeline = story?.Timeline;
+                var progress = Campus.Common.User.UserDataManager.UserProduceProgress;
+                if (eventModel != null && eventModel.IsEventExecuted && timeline != null
+                    && !timeline.IsChoiceLoop && !timeline.IsCompleted && story.UI != null
+                    && (story.UI.IsWait || timeline.IsWaiting)
+                    && progress != null && progress.Status == ProduceProgressStatus.SelectNextStep
+                    && progress.StepId == eventModel.StepEventDetailId && !string.IsNullOrEmpty(progress.StepId)
+                    && Campus.Common.ScreenLayerManager.Instance != null
+                    && Campus.Common.ScreenLayerManager.Instance.GetTopLayer() == null
+                    && !GameReaders.DetectLoading())
+                {
+                    if (story.UI.IsWait) story.UI.EndMessageWait();
+                    else timeline.EndWait(false);
+                    return "ADV: advanced completed event dialogue";
+                }
+
                 if (GameActions.FindTarget("VerticalAdvMenu/SkipButton") != null)
                     return "story skip: " + GameActions.InvokeButtonCallback("VerticalAdvMenu/SkipButton").message;
 

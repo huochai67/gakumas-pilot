@@ -179,6 +179,40 @@ namespace GakumasPilotBridge
         internal static ActionResult InvokeButtonCallback(string path, string expectedLayer = "") =>
             PathInput(path, expectedLayer, callbackOnly: true);
 
+        // The qualification paper has a separate end button. Its parent group
+        // can disagree with the button's own input state. Resolve the live view
+        // and deliver a pointer only to Unity's first receiver, never a callback.
+        private static ActionResult CompleteQualification(GameObject target)
+        {
+            var page = GameReaders.TopScreen()?.TryCast<Campus.InGame.ProduceResultLastHifQualifyScreenPresenter>();
+            var button = page?._view?.EndButton;
+            var result = page?._model?.ResultEndData;
+            var progress = Campus.Common.User.UserDataManager.UserProduceProgress;
+            var memory = progress?.ResultSelectionMemory;
+            if (button == null || button.gameObject != target || result == null || memory == null
+                || progress.ProduceId != "produce-007" || memory.ProduceId != progress.ProduceId
+                || string.IsNullOrEmpty(progress.IdolCardId) || result.IdolCardId != progress.IdolCardId
+                || memory.IdolCardId != progress.IdolCardId || !result.IsAuditionWin)
+                return Blocked("qualification result changed");
+            if (GameReaders.DetectLoading() || ScreenLayerManager.Instance == null
+                || ScreenLayerManager.Instance.GetTopLayer() != null)
+                return Blocked("qualification result not foreground");
+            if (!button.isActiveAndEnabled || !button.IsEnabled || button.IsDisabled)
+                return Blocked("blocked: disabled " + target.name);
+            if (!PresenterUtil.ResolveQualificationHit(button, out var receiver, out var point, out var blocker))
+                return Blocked("blocked: " + blocker);
+            var selectable = receiver.GetComponentInParent<Selectable>();
+            if (selectable != null && (!selectable.isActiveAndEnabled || !selectable.IsInteractable()))
+                return Blocked("blocked: disabled " + selectable.name);
+            var pointer = new PointerEventData(EventSystem.current)
+            {
+                position = point, button = PointerEventData.InputButton.Left, pointerId = -1, clickCount = 1
+            };
+            return PointerClick(receiver, pointer)
+                ? Requested("clicked qualification end button")
+                : Unavailable("no pointer handler on qualification end button");
+        }
+
         private static ActionResult PathInput(string path, string expectedLayer, bool tapOnly = false, bool callbackOnly = false)
         {
             var error = InputLayer(expectedLayer, out var layer);
@@ -189,6 +223,9 @@ namespace GakumasPilotBridge
                 ? FindByName(layer.transform, path, true, "", true) : FindTarget(path);
             if (target == null) return Unavailable("not found: " + path);
             if (!target.activeInHierarchy) return Unavailable("inactive: " + path);
+            if (!tapOnly && !callbackOnly && expectedLayer == "(none)" &&
+                path == "ScreenHeaderFooterCanvas/ContentArea/PaperArea/BottomRoot/Button/ProduceCompleteButton")
+                return CompleteQualification(target);
             if (PresenterUtil.IsBlockedByOverlay(target.transform, out var overlay)) return Blocked("blocked: " + overlay);
             string name = target.name;
             var campus = callbackOnly ? target.GetComponentInChildren<CampusButton>() : target.GetComponentInParent<CampusButton>();
