@@ -42,7 +42,6 @@ fn run(scenario: &str) {
         }
         package.loaded.pilot = pilot
         exchange = require('lib.exchange')
-        event = require('events.exchange')
         daily = require('daily.shop')
         function offer(id, name, cost, balance, limit, used)
             return {id=id, name=name, price=cost, currencyId='token', balance=balance,
@@ -119,8 +118,8 @@ fn run(scenario: &str) {
 #[test]
 fn missing_configuration_or_wrong_exchange_never_submits() {
     run(r#"
-        assert(event.run({}).status == 'disabled')
-        assert(event.run({args={exchangeId='winter'}}).status == 'disabled')
+        assert(exchange.run({}).status == 'disabled')
+        assert(exchange.run({exchangeId='winter'}).status == 'disabled')
         assert(visits == 0)
         catalog.exchangeId = 'winter-extra'
         stopped('winter')
@@ -142,7 +141,7 @@ fn reserve_and_stock_apply_per_wallet_in_exact_priority_order() {
         assert(plan[1].itemId == 'ticket' and plan[1].quantity == 2)
         assert(plan[2].itemId == 'note' and plan[2].quantity == 1)
         assert(plan[3].itemId == 'bonus' and plan[3].quantity == 1)
-        local out = event.run({args=opts})
+        local out = exchange.run(opts)
         assert(table.concat(out.bought, ',') == 'SSRチケット,SSRチケット,ノート,ボーナス')
         assert(ticket.balance == 20 and ticket.exchangedCount == 3 and bonus.balance == 95)
         assert(#requests == 4 and confirmations == 4)

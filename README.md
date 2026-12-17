@@ -156,7 +156,7 @@ Lua 使用 `pilot.solver.contest_simulate({mode="simulate", snapshot=snapshot, s
 
 ## 每日商店
 
-「商店策略 → 按最大数量购买」默认开启。每种符合筛选规则的限购商品按剩余限额、当前单价和金币余额一次购买，关闭后每种只买 1 份。不限次商品每次运行最多买 1 份。活动兑换所单独配置，免费礼包领取规则不变。首次使用批量购买前请更新游戏桥并重启游戏。
+「商店策略 → 按最大数量购买」默认开启。每种符合筛选规则的限购商品按剩余限额、当前单价和金币余额一次购买，关闭后每种只买 1 份。不限次商品每次运行最多买 1 份。免费礼包领取规则不变。首次使用批量购买前请更新游戏桥并重启游戏。
 
 ## 硬币扭蛋
 
@@ -164,12 +164,12 @@ Lua 使用 `pilot.solver.contest_simulate({mode="simulate", snapshot=snapshot, s
 
 ## 适配活动
 
-**复用兑换所**：打开目标活动兑换所，在「设置 & 护栏」启用开发者选项，从「游戏检查器」读取 `exchange_items`。在「脚本配置 → 活动兑换所」填写 `exchangeId`、按顺序排列的商品 ID 或完整名称、每种货币的保留数量，再从「总览 & 任务」单独运行。未填 ID 或清单时不操作。一键日常不包含活动。不限次商品每次运行最多兑换一件；若无法确认扣款与兑换次数同步变化，任务停止，请先手动核实。
+自定义活动脚本可以在 `run(ctx)` 中调用 `require("lib.exchange").run(opts)`，用 `exchangeId` 指定兑换所，`priority` 列出按顺序兑换的商品 ID 或完整名称，`reserve` 指定每种货币的保留数量。
 
-**先试算**：检查器可将读取结果送入 Lua 策略台，或保存为 JSON。离线模式用全局变量 `snapshot` 读取该数据，不调用游戏，也不写入脚本配置。以下命令用已保存的兑换所快照和已保存的活动配置预览购买计划，不实际兑换：
+在「游戏检查器」读取 `exchange_items` 并保存为 JSON。将示例中的兑换所和商品 ID 替换为快照中的值，即可离线预览购买计划，不调用游戏，也不写入脚本配置。
 
 ```powershell
-.\target\release\gkpilot.exe eval 'return require("lib.exchange").plan(snapshot, pilot.config.read("events.exchange"))' --snapshot exchange.json
+.\target\release\gkpilot.exe eval 'return require("lib.exchange").plan(snapshot, {exchangeId="winter", priority={"ticket"}, reserve=20})' --snapshot exchange.json
 ```
 
 **新流程**：在 Lua 策略台新建活动，或在 `scripts/events/` 下添加 `.lua` 文件。返回带 `id`、`name`、`run(ctx)` 的表；参数表单 `configSchema` 可选。辅助模块放 `scripts/lib/`。例如，只读取当前活动商品：

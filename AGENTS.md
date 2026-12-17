@@ -16,7 +16,7 @@ Keep new activities cheap to write. A new event that uses existing game operatio
 
 ## Adding an activity
 
-1. Check existing scripts first. For an ordinary event shop, configure `scripts/events/exchange.lua` rather than copying its purchase loop. Keep time-limited events out of `scripts/daily/run_all.lua` unless explicitly requested.
+1. Check existing scripts first. For an ordinary event shop, reuse `require("lib.exchange").run(opts)` in the event module. Keep time-limited events out of `scripts/daily/run_all.lua` unless explicitly requested.
 2. For a new workflow, return a module with a stable dotted `id`, `name`, and `run(ctx)`. Add `description` and `configSchema` as needed. Discovery evaluates modules offline: **no game calls, writes, or task execution at module load**, including in imported helpers.
 3. Use `pilot.config.from_schema(M.id, M.configSchema, ctx.args)` for configurable tasks. The namespace defaults to the task ID. Precedence is run arguments over saved values over schema defaults. Never persist transient overrides. Validate spending limits before acting, even when the form constrains them.
 4. Separate planning from execution. A planner takes a snapshot and options and returns data; it must work without a game connection or config writes. See `scripts/lib/exchange.lua` and `scripts/produce/preview.lua`.
