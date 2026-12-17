@@ -314,6 +314,177 @@ async fn receipt_waits_for_the_cancel_button_and_never_confirms_a_blocked_close(
 }
 
 #[tokio::test]
+async fn work_drains_consecutive_auto_results_before_dispatching_each_job_once() {
+    scenario("work_results", r#"
+        local work = require('daily.work')
+        local overlay, receipt = 'WorkResultOverlayPresenter', 'WorkResultSheetPresenter'
+        local screen, selected, confirming = 'home', nil, false
+        local receipts, closes, clicks, starts = 0, 0, 0, 0
+        local jobs = {'MiniLive', 'LiveStreaming'}
+        local states = {MiniLive='Completed', LiveStreaming='Completed'}
+        pilot.nav.goto_screen = function(target)
+            assert(target=='work' and screen=='home')
+            screen = 'WorkTop'
+            return requested
+        end
+        pilot.state = function()
+            local layer, ready
+            if confirming then
+                layer, ready = 'WorkStartConfirmSheetPresenter', true
+            elseif screen=='WorkTop' and (now<7000 or receipts<2) then
+                -- Both receipts share a presenter name, with no empty frame between them.
+                local elapsed = now<3500 and now or now-3500
+                layer = elapsed<2500 and overlay or receipt
+                ready = elapsed>=3000
+            end
+            return {screen=screen=='home' and 'home' or 'work', screenState=screen,
+                layersActive=layer~=nil, topLayer=layer, sheetReady=ready}
+        end
+        pilot.read.daily_state = function()
+            return {works={{workType=jobs[1],state=states[jobs[1]]},
+                           {workType=jobs[2],state=states[jobs[2]]}}}
+        end
+        pilot.act.click_path = function(p)
+            clicks = clicks+1
+            return {status='unavailable',message='not found: '..p.path}
+        end
+        pilot.act.sheet_close = function(p)
+            assert(p.expectedLayer==receipt and pilot.state().sheetReady)
+            closes = closes+1
+            return {status='unavailable',message='NO_ACTIVE_SHEET'}
+        end
+        pilot.act.sheet_confirm = function(p)
+            assert(p.expectedLayer==pilot.state().topLayer and pilot.state().sheetReady)
+            if p.expectedLayer==receipt then
+                assert(receipts==(now<3500 and 0 or 1), 'duplicate or missed work receipt')
+                receipts = receipts+1
+                states[jobs[receipts]] = 'Acceptable'
+            else
+                assert(confirming and selected==jobs[starts])
+                states[selected] = 'Working'
+                screen, selected, confirming = 'WorkTop', nil, false
+            end
+            return requested
+        end
+        pilot.act.work_select = function(p)
+            assert(receipts==2 and now>=7500 and p.work==jobs[starts+1])
+            screen, selected = 'WorkSelect', p.work
+            return requested
+        end
+        pilot.act.work_start = function(p)
+            assert(not confirming and states[selected]=='Acceptable' and p.durationIndex==2)
+            starts, confirming = starts+1, true
+            return requested
+        end
+        local out = work.run({args={durationMode='2'}})
+        assert(receipts==2 and closes==2 and clicks==0 and starts==2)
+        assert(out.finished==2 and out.started==2)
+    "#).await;
+}
+
+#[tokio::test]
+async fn work_waits_for_return_and_never_silently_skips_the_second_job() {
+    scenario("work_return", r#"
+        local run = require('daily.work').run
+        local function check(mode, failure)
+            now = 0
+            local screen, selected, first_start, back_sent = 'home', nil, nil, nil
+            local starts, clicks = 0, 0
+            local states = {MiniLive='Acceptable', LiveStreaming='Acceptable'}
+            pilot.nav.goto_screen = function(target)
+                assert(target=='work')
+                screen = 'WorkTop'
+                return requested
+            end
+            pilot.state = function()
+                if screen=='WorkSelect' and starts==1 and not selected then
+                    if (mode=='auto' and now-first_start>=3000)
+                        or (mode=='transition' and clicks>0)
+                        or (back_sent and mode~='stuck' and now-back_sent>=1000) then
+                        screen = 'WorkTop'
+                    end
+                end
+                return {screen=screen=='home' and 'home' or 'work',screenState=screen,
+                    loading=false,layersActive=false}
+            end
+            pilot.read.daily_state = function()
+                return {works={{workType='MiniLive',state=states.MiniLive},
+                               {workType='LiveStreaming',state=states.LiveStreaming}}}
+            end
+            pilot.act.work_select = function(p)
+                assert(screen=='WorkTop' and states[p.work]=='Acceptable')
+                if mode=='rejected' and p.work=='LiveStreaming' then
+                    return {status='blocked',message='selection rejected'}
+                end
+                if mode=='changed' and p.work=='LiveStreaming' then states[p.work]='Working' end
+                screen, selected = 'WorkSelect', p.work
+                return requested
+            end
+            pilot.act.work_start = function()
+                assert(selected==(starts==0 and 'MiniLive' or 'LiveStreaming') and starts<2)
+                starts = starts+1
+                first_start = first_start or now
+                states[selected], selected = 'Working', nil
+                return requested
+            end
+            pilot.act.click_path = function(p)
+                clicks = clicks+1
+                assert(screen=='WorkSelect' and not back_sent and p.path:match('/BackButton$'))
+                if mode=='auto' or mode=='transition' or mode=='blocked' or (mode=='retry' and clicks==1) then
+                    return {status='blocked',message='blocked: CanvasGroup(FooterTransitionRoot)'}
+                end
+                assert(p.expectedLayer=='(none)')
+                back_sent = now
+                return requested
+            end
+            local ok, result = pcall(run, {args={durationMode='2'}})
+            if failure then
+                assert(not ok and tostring(result):find('LiveStreaming') and tostring(result):find(failure,1,true),
+                    mode..': '..tostring(result))
+                assert(starts==1 and now<15000)
+            else
+                assert(ok and result.started==2 and starts==2, mode..': '..tostring(result))
+            end
+            if mode=='auto' then assert(clicks==0)
+            elseif mode=='retry' then assert(clicks==2)
+            elseif mode~='blocked' then assert(clicks==1) end
+        end
+        check('auto')
+        check('transition')
+        check('retry')
+        check('blocked', 'CanvasGroup(FooterTransitionRoot)')
+        check('stuck', 'WorkTop')
+        check('rejected', 'selection rejected')
+        check('changed', '已不可派遣')
+    "#).await;
+}
+
+#[tokio::test]
+async fn work_animation_times_out_without_clicks_and_reports_the_actual_blocked_receipt() {
+    scenario("work_blocked", r#"
+        local nav = require('lib.nav')
+        local overlay, receipt = 'WorkResultOverlayPresenter', 'WorkResultSheetPresenter'
+        local show_result, closes = false, 0
+        pilot.state = function()
+            local ready = show_result and now>=12500
+            return {screen='work',layersActive=true,topLayer=ready and receipt or overlay,sheetReady=ready}
+        end
+        pilot.act.click_path = function() error('unexpected click on work animation') end
+        pilot.act.sheet_close = function(p)
+            assert(p.expectedLayer==receipt)
+            closes = closes+1
+            return {status='blocked',message='DialogFrontBlocking on CancelButton'}
+        end
+        pilot.act.sheet_confirm = function() error('unexpected confirmation') end
+        local ok, err = pcall(nav.goto_screen, 'work')
+        assert(not ok and tostring(err):find('结算动画') and closes==0 and now==12000)
+        show_result = true
+        ok, err = pcall(nav.goto_screen, 'work')
+        assert(not ok and tostring(err):find(receipt) and tostring(err):find('DialogFrontBlocking') and closes==1)
+    "#).await;
+}
+
+#[tokio::test]
 async fn failed_back_navigation_prevents_home_jump() {
     scenario("nav", r#"
         local nav = require('lib.nav')

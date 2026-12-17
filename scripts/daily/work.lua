@@ -25,19 +25,40 @@ local function wait_screen(name)
   end, 10000, name)
 end
 
-local function select_work(work)
-  local st = pilot.state()
-  if st.screenState == "WorkSelect" and not st.loading and not st.layersActive then
-    if not ui.click("Canvas/ContentArea/FooterRoot/FooterTransitionRoot/HorizontalLayout/BackButton") then
-      return false
+local back_button = "Canvas/ContentArea/FooterRoot/FooterTransitionRoot/HorizontalLayout/BackButton"
+
+local function return_to_work_top(work_type)
+  -- The model can report Working several seconds before WorkSelect animates out.
+  local next_back = pilot.time.monotonic_ms() + 3000
+  local sent, blocker
+  local arrived = ui.wait_until(function()
+    local st = pilot.state()
+    if st.loading or st.layersActive or st.errorSheetActive then return nil end
+    if st.screenState == "WorkTop" then return true end
+    if st.screenState ~= "WorkSelect" or sent or pilot.time.monotonic_ms() < next_back then return nil end
+
+    local ok, result = ui.click(back_button, "(none)")
+    if ok then
+      sent, blocker = true, nil
+    elseif ui.path_not_ready(result) then
+      blocker = result.message
+      next_back = pilot.time.monotonic_ms() + 750
+    else
+      error(work_type .. " 返回工作主页失败：" .. tostring(result.message or result.status))
     end
+  end, 10000, "WorkTop")
+  assert(arrived, work_type .. " 未返回工作主页 WorkTop" .. (blocker and "：" .. blocker or ""))
+end
+
+local function select_work(work)
+  return_to_work_top(work.workType)
+  local current = find_work(common.daily_state().works, work.workType)
+  if work.state == "Completed" and current and current.state == "Acceptable" then
+    return false -- WorkTop already collected this job.
   end
-  if not wait_screen("WorkTop") or not work_is(work.workType, work.state) then return false end
+  assert(current and current.state == work.state, work.workType .. " 工作状态已变化，停止选择")
   local result = pilot.act.work_select({ work = work.workType })
-  if not ui.requested(result) then
-    pilot.warn("Cannot select " .. work.workType .. ": " .. tostring(result.message))
-    return false
-  end
+  assert(ui.requested(result), work.workType .. " 选择工作失败：" .. tostring(result.message or result.status))
   return true
 end
 
@@ -91,27 +112,33 @@ M.run = function(ctx)
   local finished, started = 0, 0
   for _, work in ipairs(works) do
     if work.state == "Completed" and select_work(work) then
-      if not dialog.wait_result(function() return work_is(work.workType, "Acceptable") end) then
-        error("Work completion not verified: " .. work.workType)
-      end
+      local collected, reason = dialog.wait_result(function() return work_is(work.workType, "Acceptable") end)
+      assert(collected, reason or "Work completion not verified: " .. work.workType)
+    end
+  end
+
+  -- Entering WorkTop can settle jobs automatically before we select any.
+  -- Count verified transitions for both automatic and manual collections.
+  local refreshed = common.daily_state().works
+  for _, work in ipairs(refreshed) do
+    local before = find_work(works, work.workType)
+    if before and before.state == "Completed" and work.state == "Acceptable" then
       finished = finished + 1
     end
   end
 
-  -- Refresh after collecting all completed outings so every character is
-  -- available for preference selection. Never submit work_start twice.
-  for _, work in ipairs(common.daily_state().works) do
-    if work.state == "Acceptable" and select_work(work) then
-      assert(wait_screen("WorkSelect"), "Work selection screen did not open")
-      if work_is(work.workType, "Acceptable") then
-        local result = pilot.act.work_start({ durationIndex = duration, characterId = preferred })
-        assert(ui.requested(result), result.message)
-        if not dialog.wait_result(function() return work_is(work.workType, "Working") end,
-            12000, "WorkStartConfirmSheetPresenter") then
-          error("Work start not verified: " .. work.workType)
-        end
-        started = started + 1
-      end
+  for _, work in ipairs(refreshed) do
+    if work.state == "Acceptable" then
+      select_work(work)
+      local target = work.workType
+      assert(wait_screen("WorkSelect"), target .. " 未进入工作选择页")
+      assert(work_is(target, "Acceptable"), target .. " 已不可派遣")
+      local result = pilot.act.work_start({ durationIndex = duration, characterId = preferred })
+      assert(ui.requested(result), target .. " 派遣失败：" .. tostring(result.message or result.status))
+      local working, reason = dialog.wait_result(function() return work_is(target, "Working") end,
+          12000, "WorkStartConfirmSheetPresenter")
+      assert(working, target .. " 未核实派遣成功" .. (reason and "：" .. reason or ""))
+      started = started + 1
     end
   end
 

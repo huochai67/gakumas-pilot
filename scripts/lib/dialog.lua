@@ -23,9 +23,6 @@ local overlay_paths = {
   MissionReceiveRewardOverlayPresenter = { "Canvas/UIContentArea/CloseButton", "CloseButton", background },
   -- FrontButton belongs to the entrance animation. The settled receipt owns BackgroundTap.
   ContestMatchResultAllSkipOverlayPresenter = { background },
-  WorkResultOverlayPresenter = {
-    "BackgroundButton", "CloseButton", "NextButton", "MainButton", "OkButton", "BackgroundTap", "TapArea", "ExecuteButton",
-  },
 }
 
 -- Allow the open animation to finish, but never follow a layer switch. The
@@ -56,7 +53,7 @@ local function close_reward(layer)
     -- A one-button receipt has no Cancel control. This fallback is confined
     -- to the allowlist and only runs when no input could have been delivered.
     if result.status == "unavailable" then return M.confirm(layer) end
-    return ui.requested(result)
+    return ui.requested(result), result
   end
   local paths = overlay_paths[layer]
   if not paths then return false end
@@ -87,6 +84,13 @@ function M.wait_result(predicate, timeout_ms, confirm_layer, guards)
       quiet_since = nil
       local layer = st.topLayer
       if not layer or layer == "" then return "blocked" end
+      -- Each outing plays its own animation before the receipt. Two receipts
+      -- can follow one another without ever exposing an empty layer stack.
+      if layer == "WorkResultOverlayPresenter" then
+        if closing == "WorkResultSheetPresenter" then closing = nil end
+        reason = "等待外出工作结算动画结束"
+        return nil
+      end
       if layer == closing then return nil end
       if (reward_sheets[layer] or layer == confirm_layer) and st.sheetReady == false then
         reason = layer .. " 尚不可交互"
@@ -111,6 +115,7 @@ function M.wait_result(predicate, timeout_ms, confirm_layer, guards)
       end
       can_confirm = false
       closing = layer
+      reason = "等待弹窗关闭：" .. layer
     else
       closing, reason = nil, nil
       -- A transitioning presenter can briefly expose an empty list. Observe

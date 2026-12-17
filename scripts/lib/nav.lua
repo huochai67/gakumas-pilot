@@ -11,8 +11,9 @@ end
 
 local function clear_rewards(st)
   if st.layersActive then
-    if not dialog.dismiss_rewards() then
-      error("存在未处理的弹窗 " .. tostring(st.topLayer) .. "，请先手动关闭；不会自动确认上次操作")
+    local dismissed, reason = dialog.dismiss_rewards()
+    if not dismissed then
+      error((reason or "存在未处理的弹窗 " .. tostring(st.topLayer)) .. "，请先手动关闭；不会自动确认上次操作")
     end
     return pilot.state()
   end
