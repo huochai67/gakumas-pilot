@@ -304,7 +304,7 @@
 ---@field expectedWin? boolean
 ---@field baselineWinRate? number Optimize.
 ---@field winRate? number
----@field evaluated? integer Search proposals excluding the baseline.
+---@field evaluated? integer Search formations excluding the baseline.
 ---@field searchSeed? integer
 ---@field searchSamples? integer
 ---@field reevaluationSeed? integer
@@ -328,7 +328,51 @@
 ---@field loading_done fun(timeout_ms?: integer): GameSnapshot
 ---@field exam_turn_ready fun(timeout_ms?: integer): GameSnapshot
 
+---@class ExamOpponent
+---@field id string NPC group ID.
+---@field number integer Opponent number within the group.
+---@field currentScore integer
+---@field scoreMin integer
+---@field scoreMax integer
+---@field scoreList? integer[] Per-turn score increments when available.
+
+---@class ExamOpponents
+---@field isStaticNpcScore boolean
+---@field npcScoreMultiplePermil integer
+---@field npcs? ExamOpponent[]
+---@field ranks? {rank: integer, examBattleRank: integer, conditions: {examTriggerId: string, count: integer}[]}[]
+
+---@class TowerSnapshot
+---@field opening? string Binds an untouched opening to its retirement confirmation.
+---@field phase string
+---@field accountDay string
+---@field characterId string
+---@field towerId string
+---@field floor integer
+---@field layer string
+---@field guard string
+---@field ready boolean
+---@field data table Stage floors, formation readiness, live exam (opponents: ExamOpponents) or result (npcs: ExamOpponent[], battleRank, rankingBorder), depending on phase.
+
+---@class TowerAction
+---@field op "choose"|"open"|"auto"|"confirm_auto"|"close_formation"|"start"|"play"|"end"|"select"|"confirm_end"|"confirm_score"|"confirm_rank"|"request_retire"|"confirm_retire"
+---@field opening? string
+---@field phase string
+---@field accountDay string
+---@field characterId string
+---@field towerId string
+---@field floor integer
+---@field guard string
+---@field expectedLayer? string
+---@field number? integer Floor to open from the stage list.
+---@field index? integer
+---@field cardGuid? string
+---@field selectorId? integer
+---@field indices? integer[]
+
 ---@class PilotRead
+---@field tower_progress fun(): {userId: string, towers: {characterId: string, towerId: string, total: integer, completed: integer, stars: integer}[]}
+---@field tower_state fun(params: {characterId: string}): TowerSnapshot
 ---@field account fun(): table
 ---@field state fun(): GameSnapshot
 ---@field screenshot fun(): { width: integer, height: integer, pngBase64: string }
@@ -354,12 +398,13 @@
 ---@field produce_shop fun(): table
 ---@field produce_outing fun(): table
 ---@field produce_cards fun(): table
----@field exam_state fun(): table
+---@field exam_state fun(): table Includes opponents (ExamOpponents) when available.
 ---@field exam_hand fun(): table
 ---@field exam_forecast fun(): table
 ---@field exam_result fun(): table
 
 ---@class PilotAct
+---@field tower_action fun(params: TowerAction): ActionResult
 ---@field click_path fun(params: { path: string, expectedLayer?: string }): ActionResult
 ---@field tap_path fun(params: { path: string, expectedLayer?: string }): ActionResult
 ---@field invoke_callback fun(params: { path: string, expectedLayer?: string }): ActionResult
@@ -417,12 +462,13 @@
 ---@field scores {index: integer, mean: number}[]
 
 ---@class PilotSolver
+---@field require_master fun() Raises if the local rules cannot be loaded.
 ---@field contest_simulate fun(req: ContestRequest): ContestResult
 ---@field choose_card fun(req: { state: table, offer: table }): PilotCardChoice
 ---@field solve_exam fun(req: { mode?: string, budgetMs?: integer, threads?: integer, openingJson?: table, obs?: table, loadout?: table }): table
 ---@field exam_session_reset fun()
 ---@field exam_session_info fun(): table
----@field exam_session_step fun(examState: table, opts?: { mode?: string, budgetMs?: integer, threads?: integer, resetSession?: boolean }): table
+---@field exam_session_step fun(examState: table, opts?: { mode?: string, budgetMs?: integer, threads?: integer, resetSession?: boolean, useDrinks?: boolean, targetScore?: integer }): table
 ---@field solve_live_exam fun(opts?: { mode?: string, budgetMs?: integer, threads?: integer, resetSession?: boolean }): table
 
 ---@class PilotTime
@@ -458,6 +504,8 @@
 ---@field options? ConfigFieldOption[]
 
 ---@class PilotApi
+---@field progress fun(data: table) Update the running task's status without writing configuration.
+---@field tower_retire_allowed boolean Whether the host permits the two guarded tower retirement actions.
 ---@field log fun(...: any)
 ---@field warn fun(...: any)
 ---@field record_deck_decision fun(decision: table)

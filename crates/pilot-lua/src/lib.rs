@@ -7,6 +7,6 @@ pub mod watcher;
 
 pub use config_store::{validate_namespace, ScriptConfigStore};
 pub use host::{
-    ConfigFieldOption, ConfigFieldSchema, LuaRunOutput, LuaRunner, ScriptEntry, ScriptManifest,
+    ConfigFieldOption, ConfigFieldSchema, LuaRunOutput, LuaRunner, RunApproval, ScriptEntry, ScriptManifest,
 };
 pub use watcher::ScriptWatcher;

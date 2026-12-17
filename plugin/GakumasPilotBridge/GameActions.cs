@@ -57,6 +57,7 @@ namespace GakumasPilotBridge
                 return Completed("already on " + targetName);
 
             if (targetName == "ShopJewel") { OutGameTransitionUtility.To(new ShopJewelLinkData(), true); return Requested("opened ShopJewel"); }
+            if (targetName == "TowerTop") { OutGameTransitionUtility.To(new TowerLinkData(null), true); return Requested("opened TowerTop"); }
             if (targetName == "ShopList") { OutGameTransitionUtility.To(new ShopListLinkData(), true); return Requested("opened ShopList"); }
             if (targetName == "GuildTop")
             {
@@ -231,6 +232,10 @@ namespace GakumasPilotBridge
             if (!actual.EndsWith("SheetPresenter", StringComparison.Ordinal) || !PresenterUtil.IsSheetReady(sheet))
                 return Unavailable("NO_ACTIVE_SHEET");
             if (!confirm) return ExecuteSheet(sheet, false);
+            if (actual == nameof(SimpleSheetPresenter)
+                && GameReaders.TopScreen()?.TryCast<Campus.InGame.Exam.ExamScreenPresenter>()?.ExamType
+                    == Campus.InGame.Exam.ExamType.Tower)
+                return Blocked("tower exam requires a target-bound confirmation");
 
             // The caller may have been suspended while a different product,
             // price or quantity became active. Check the actual sheet in this frame.

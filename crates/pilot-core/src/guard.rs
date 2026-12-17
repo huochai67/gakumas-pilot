@@ -89,7 +89,7 @@ impl SafetyGuard {
 
         // 3. Block destructive / retire / discard actions unless explicitly confirmed.
         if self.cfg.block_destructive && !req.confirm_danger {
-            if is_destructive_method(req.method)
+            if is_destructive_method(req.method) || is_tower_retire(req.method, req.params)
                 || contains_any_keyword(req.params, DESTRUCTIVE_KEYWORDS)
             {
                 return SafetyDecision::Block {
@@ -134,7 +134,7 @@ impl SafetyGuard {
 /// Side-effect-free bridge calls. Also the complete set exposed by `pilot.read`.
 pub const READ_METHODS: &[&str] = &[
     "state", "account", "daily_state", "shop_list", "exchange_items", "mission_list",
-    "gift_list", "pvp_state", "club_state", "capsule_state", "support_list", "layout",
+    "gift_list", "pvp_state", "tower_state", "tower_progress", "club_state", "capsule_state", "support_list", "layout",
     "find", "screenshot", "produce_state", "produce_catalog", "produce_prepare_state",
     "produce_schedule", "produce_options", "produce_event", "produce_reward", "produce_shop",
     "produce_outing", "produce_cards", "produce_drink_max", "exam_state", "exam_hand",
@@ -143,6 +143,11 @@ pub const READ_METHODS: &[&str] = &[
 
 pub fn is_read_only_method(method: &str) -> bool {
     READ_METHODS.contains(&method)
+}
+
+pub fn is_tower_retire(method: &str, params: &Value) -> bool {
+    method == "tower_action"
+        && matches!(params["op"].as_str(), Some("request_retire" | "confirm_retire"))
 }
 
 fn is_navigation_only_method(method: &str) -> bool {
@@ -237,6 +242,9 @@ mod tests {
 
     #[test]
     fn blocks_writes_during_error_sheet_unless_recovery() {
+        assert!(is_read_only_method("tower_state"));
+        assert!(is_read_only_method("tower_progress"));
+        assert!(!is_read_only_method("tower_action"));
         let guard = SafetyGuard::new(SafetyConfig::default());
         let st = GameSnapshot {
             error_sheet_active: Some(true),
@@ -258,6 +266,22 @@ mod tests {
             is_recovery_action: true,
         };
         assert_eq!(guard.check(&recovery, &st), SafetyDecision::Allow);
+    }
+
+    #[test]
+    fn tower_retirement_is_guarded_at_both_steps() {
+        let guard = SafetyGuard::new(SafetyConfig::default());
+        for op in ["request_retire", "confirm_retire"] {
+            let params = json!({"op":op});
+            let mut req = ActionRequest {
+                method: "tower_action", params: &params, confirm_danger: false, is_recovery_action: false,
+            };
+            assert!(matches!(guard.check(&req, &GameSnapshot::default()), SafetyDecision::Block { .. }));
+            req.confirm_danger = true;
+            assert_eq!(guard.check(&req, &GameSnapshot::default()), SafetyDecision::Allow);
+            let error = GameSnapshot { error_sheet_active: Some(true), ..Default::default() };
+            assert!(matches!(guard.check(&req, &error), SafetyDecision::Block { .. }));
+        }
     }
 
     #[test]

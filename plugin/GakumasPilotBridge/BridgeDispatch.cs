@@ -86,6 +86,8 @@ namespace GakumasPilotBridge
                 case "shop_list": return ShopBridge.ReadShopList();
                 case "exchange_items": return ShopBridge.ReadExchangeItems();
                 case "pvp_state": return PvpBridge.ReadState(Bool(p, "includeLineups"), Bool(p, "includeResult"), Bool(p, "includeMemories"));
+                case "tower_state": return TowerBridge.ReadState(Str(p, "characterId"));
+                case "tower_progress": return TowerBridge.ReadProgress();
                 case "club_state": return GameReaders.ReadClubState();
                 case "capsule_state": return GameReaders.ReadCapsuleState();
                 case "support_list": return GameReaders.ReadSupportList();
@@ -147,6 +149,7 @@ namespace GakumasPilotBridge
                     return ShopBridge.ExchangeEnter(Str(p, "type"), Str(p, "exchangeId"));
                 case "exchange_buy": return ShopBridge.ExchangeBuy(p);
                 case "pvp_enter": return GameActions.ScreenGoto("pvp");
+                case "tower_action": return TowerBridge.Act(p);
                 case "pvp_auto_set": return GameActions.PvpAutoSet();
                 case "pvp_challenge":
                 case "pvp_start":

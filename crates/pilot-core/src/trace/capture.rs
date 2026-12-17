@@ -356,7 +356,9 @@ impl TraceInner {
             && (matches!(
                 method,
                 "exam_play" | "exam_drink" | "exam_end_turn" | "exam_select_cards"
-            ) || (method == "sheet_confirm"
+            ) || (method == "tower_action"
+                && matches!(rec.params["phase"].as_str(), Some("exam" | "turn_confirm" | "retire_confirm")))
+                || (method == "sheet_confirm"
                 && ["DrinkConfirm", "TurnEnd", "SkipConfirm"].iter().any(|s| {
                     rec.params["expectedLayer"]
                         .as_str()

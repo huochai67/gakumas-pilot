@@ -76,6 +76,19 @@ pub struct LuaRunOutput {
     pub result: Value,
 }
 
+/// Desktop consent can be narrower than the CLI's explicit --confirm-danger.
+#[derive(Clone, Copy, Default)]
+pub struct RunApproval {
+    pub confirm_danger: bool,
+    pub tower_retire: bool,
+}
+
+impl From<bool> for RunApproval {
+    fn from(confirm_danger: bool) -> Self {
+        Self { confirm_danger, tower_retire: false }
+    }
+}
+
 /// Runs hot-editable Lua 5.4 scripts and ad-hoc debug snippets on top of `PilotEngine`.
 /// Every execution constructs a fresh Lua VM so edited files take effect immediately
 /// without recompiling Rust or restarting the game.
@@ -117,7 +130,7 @@ impl LuaRunner {
         &self,
         rel_or_abs: &str,
         args: Value,
-        confirm_danger: bool,
+        approval: impl Into<RunApproval>,
     ) -> PilotResult<LuaRunOutput> {
         let path = resolve_script_path(&self.scripts_dir, rel_or_abs)?;
         let source = fs::read_to_string(&path)?;
@@ -128,7 +141,7 @@ impl LuaRunner {
             .replace('\\', "/");
 
         let _task = self.engine.begin_task(label.clone())?;
-        self.exec_lua_chunk(&label, &source, args, confirm_danger, true).await
+        self.exec_lua_chunk(&label, &source, args, approval.into(), true).await
     }
 
     /// A standalone snippet belongs to the caller's existing trace.
@@ -138,14 +151,14 @@ impl LuaRunner {
         confirm_danger: bool,
     ) -> PilotResult<LuaRunOutput> {
         let _task = self.engine.begin_local_task("eval")?;
-        self.exec_lua_chunk("<snippet>", code, json!({}), confirm_danger, false)
+        self.exec_lua_chunk("<snippet>", code, json!({}), confirm_danger.into(), false)
             .await
     }
 
     /// Each live evaluation on the shared desktop engine gets its own trace.
     pub async fn eval_task(&self, code: &str, confirm_danger: bool) -> PilotResult<LuaRunOutput> {
         let _task = self.engine.begin_task("eval".into())?;
-        self.exec_lua_chunk("<snippet>", code, json!({}), confirm_danger, false)
+        self.exec_lua_chunk("<snippet>", code, json!({}), confirm_danger.into(), false)
             .await
     }
 
@@ -154,7 +167,7 @@ impl LuaRunner {
         label: &str,
         code: &str,
         args: Value,
-        confirm_danger: bool,
+        approval: RunApproval,
         invoke_module_run: bool,
     ) -> PilotResult<LuaRunOutput> {
         let lua = Lua::new();
@@ -168,7 +181,7 @@ impl LuaRunner {
             Arc::clone(&self.engine),
             Arc::clone(&self.config_store),
             Arc::clone(&logs),
-            confirm_danger,
+            approval,
         )
         .map_err(|e| PilotError::Other(format!("register pilot module: {e}")))?;
 
@@ -391,9 +404,19 @@ fn build_pilot_module(
     engine: Arc<PilotEngine>,
     config_store: Arc<ScriptConfigStore>,
     logs: Arc<Mutex<Vec<String>>>,
-    default_confirm: bool,
+    approval: RunApproval,
 ) -> LuaResult<Table> {
     let m = build_base_module(lua, config_store, logs, true)?;
+    let default_confirm = approval.confirm_danger;
+    m.set("tower_retire_allowed", default_confirm || approval.tower_retire
+        || !engine.config().safety.block_destructive)?;
+    {
+        let eng = Arc::clone(&engine);
+        m.set("progress", lua.create_function(move |_, data: Table| {
+            let report = serde_json::to_value(data).map_err(mlua::Error::external)?;
+            eng.report_progress(report).map_err(mlua::Error::external)
+        })?)?;
+    }
 
     // Local observations only: never RPCs or parameters of a game action.
     {
@@ -478,7 +501,7 @@ fn build_pilot_module(
                             .as_ref()
                             .and_then(|t| t.get::<u64>("timeout_ms").ok())
                             .unwrap_or(10_000);
-                        let confirm = opts
+                        let confirm = default_confirm && opts
                             .as_ref()
                             .and_then(|t| t.get::<bool>("confirm_danger").ok())
                             .unwrap_or(default_confirm);
@@ -657,7 +680,7 @@ fn build_pilot_module(
     }
     m.set("nav", nav_tbl)?;
 
-    m.set("read", bridge_methods(lua, &engine, pilot_core::guard::READ_METHODS, 10_000, false)?)?;
+    m.set("read", bridge_methods(lua, &engine, pilot_core::guard::READ_METHODS, 10_000, RunApproval::default())?)?;
 
     let actions = &[
         "click_path",
@@ -680,6 +703,7 @@ fn build_pilot_module(
         "pvp_auto_set",
         "pvp_challenge",
         "pvp_start",
+        "tower_action",
         "club_enter",
         "club_receive",
         "club_request",
@@ -708,10 +732,20 @@ fn build_pilot_module(
         "exam_end_turn",
         "exam_select_cards",
     ];
-    m.set("act", bridge_methods(lua, &engine, actions, 12_000, default_confirm)?)?;
+    m.set("act", bridge_methods(lua, &engine, actions, 12_000, approval)?)?;
 
     // Only the live module exposes the stateful exam and deck helpers.
     let solver_tbl = contest_solver(lua, &engine, false)?;
+    {
+        let eng = Arc::clone(&engine);
+        solver_tbl.set(
+            "require_master",
+            lua.create_async_function(move |_, ()| {
+                let eng = Arc::clone(&eng);
+                async move { eng.require_master().await.map_err(mlua::Error::external) }
+            })?,
+        )?;
+    }
     {
         let eng = Arc::clone(&engine);
         solver_tbl.set(
@@ -824,7 +858,7 @@ fn bridge_methods(
     engine: &Arc<PilotEngine>,
     methods: &[&'static str],
     timeout_ms: u64,
-    confirm: bool,
+    approval: RunApproval,
 ) -> LuaResult<Table> {
     let table = lua.create_table()?;
     for &method in methods {
@@ -836,6 +870,8 @@ fn bridge_methods(
                     Some(v) => serde_json::to_value(&v).map_err(mlua::Error::external)?,
                     None => json!({}),
                 };
+                let confirm = approval.confirm_danger
+                    || (approval.tower_retire && pilot_core::guard::is_tower_retire(method, &params));
                 let value = engine.call(method, params, timeout_ms, confirm, "lua")
                     .await.map_err(mlua::Error::external)?;
                 lua.to_value(&value)
@@ -1273,6 +1309,23 @@ mod tests {
         let summary = failure["summary"].as_str().unwrap();
         assert!(summary.lines().any(|s| s.contains("<snippet>") && s.contains(":2:")), "{summary}");
 
+        let scoped = RunApproval { confirm_danger: false, tower_retire: true };
+        let script = tmp.join("guarded.lua");
+        fs::write(&script, r#"
+            return { run = function()
+                assert(pilot.tower_retire_allowed)
+                assert(not pcall(pilot.act.shop_buy_item, {price=500}))
+                assert(not pcall(pilot.call, "produce_retire", {}, {confirm_danger=true}))
+                pilot.act.tower_action({op="request_retire"})
+                pilot.act.tower_action({op="confirm_retire"})
+            end }
+        "#).unwrap();
+        mock.set_response("tower_action", json!({"status":"requested"})).await;
+        runner.run_script(script.to_str().unwrap(), json!({}), scoped).await.unwrap();
+        let calls = mock.recorded_calls().await;
+        assert_eq!(calls.iter().filter(|c| c.0 == "tower_action").count(), 2);
+        assert!(!calls.iter().any(|c| c.0 == "produce_retire" || c.0 == "shop_buy_item"));
+
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -1692,6 +1745,16 @@ return M
         assert!(!runner.config_store().exists("daily.shop").unwrap());
 
         let manifests = runner.discover_manifests().unwrap();
+        let tower = manifests.iter().find(|m| m.id == "events.tower").unwrap();
+        assert_eq!(tower.config_defaults["characterId"], "");
+        assert!(tower.config_schema.iter().any(|f| f.key == "characterId"
+            && f.field_type == "select" && f.options.iter().any(|opt| opt.value == "hski")));
+        let next = runner.eval_offline(
+            "return require('events.tower').plan(snapshot)",
+            &json!({"total":1, "floors":[{"floor":1, "clearRank":0, "available":true}]}),
+        ).await.unwrap();
+        assert_eq!(next.result["floor"], 1);
+        assert!(!runner.config_store().exists("events.tower").unwrap());
         let club_m = manifests.iter().find(|m| m.id == "daily.club").unwrap();
         assert!(club_m.config_schema.iter().any(|f| f.key == "requestItem"));
         let work_m = manifests.iter().find(|m| m.id == "daily.work").unwrap();

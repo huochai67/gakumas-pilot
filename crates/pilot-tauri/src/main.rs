@@ -12,7 +12,7 @@ use pilot_core::{
     BepInExTcpBackend, ControlServer, HandoffMode, LiveExamStepOptions, PilotConfig, PilotEngine,
 };
 use pilot_lua::{
-    LuaRunOutput, LuaRunner, ScriptEntry, ScriptManifest, ScriptWatcher,
+    LuaRunOutput, LuaRunner, RunApproval, ScriptEntry, ScriptManifest, ScriptWatcher,
 };
 use pilot_protocol::{
     ContestStateDto, ControlRequest, ControlResponse, ExamSessionSummary, GameSnapshot, RunStatusDto,
@@ -153,6 +153,7 @@ async fn run_script(
     script: String,
     args: Option<Value>,
     confirm_danger: Option<bool>,
+    confirm_tower_retire: Option<bool>,
 ) -> Result<LuaRunOutput, String> {
     let _guard = state
         .task_lock
@@ -160,7 +161,10 @@ async fn run_script(
         .map_err(|_| "another task is already running".to_string())?;
     state
         .runner
-        .run_script(&script, args.unwrap_or_else(|| json!({})), confirm_danger.unwrap_or(false))
+        .run_script(&script, args.unwrap_or_else(|| json!({})), RunApproval {
+            confirm_danger: confirm_danger.unwrap_or(false),
+            tower_retire: confirm_tower_retire.unwrap_or(false),
+        })
         .await
         .map_err(|e| e.to_string())
 }

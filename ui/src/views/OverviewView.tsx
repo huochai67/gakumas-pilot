@@ -7,6 +7,7 @@ import {
   Download,
   Gift,
   HeartHandshake,
+  Layers3,
   Play,
   RefreshCw,
   Shield,
@@ -109,11 +110,15 @@ const DAILY_META: Record<
 };
 
 function taskMeta(task: ScriptManifest) {
+  const tower = task.id === "events.tower";
+  const Icon = tower ? Layers3 : Play;
   return DAILY_META[task.relPath] ?? {
     title: task.name,
     desc: task.description || task.relPath,
-    icon: <Play className="h-4 w-4" />,
-    accent: "text-zinc-300 bg-white/[0.06] border-white/10",
+    icon: <Icon className="h-4 w-4" />,
+    accent: tower
+      ? "text-rose-300 bg-rose-500/15 border-rose-500/25"
+      : "text-zinc-300 bg-white/[0.06] border-white/10",
   };
 }
 

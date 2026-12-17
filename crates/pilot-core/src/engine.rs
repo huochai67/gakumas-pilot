@@ -96,6 +96,7 @@ pub struct PilotEngine {
 
 struct ActiveTask {
     name: String,
+    progress: Option<Value>,
     contest_id: Option<String>,
     cancelled: Arc<AtomicBool>,
 }
@@ -235,11 +236,13 @@ impl PilotEngine {
 
     pub async fn status(&self) -> RunStatusDto {
         let meta = self.master.meta();
-        let running_task = self.running_task.lock().unwrap().as_ref().map(|task| task.name.clone());
+        let (running_task, task_progress) = self.running_task.lock().unwrap().as_ref()
+            .map(|task| (Some(task.name.clone()), task.progress.clone())).unwrap_or_default();
         RunStatusDto {
             connected: self.backend.is_connected(),
             bridge_addr: self.backend.addr(),
             running_task,
+            task_progress,
             current_run_id: Some(self.tracer.current_run_id()),
             paused_handoff: self.paused_handoff.read().await.clone(),
             master_loaded: self.master.is_loaded(),
@@ -256,12 +259,22 @@ impl PilotEngine {
         if new_trace {
             self.tracer.start_new_run(&name)?;
         }
-        *active = Some(ActiveTask { name, contest_id, cancelled: Arc::new(AtomicBool::new(false)) });
+        *active = Some(ActiveTask { name, progress: None, contest_id, cancelled: Arc::new(AtomicBool::new(false)) });
         Ok(RunningTask(Arc::clone(&self.running_task)))
     }
 
     pub fn begin_task(&self, name: String) -> PilotResult<impl Drop + '_> {
         self.start_task(name, None, true)
+    }
+
+    pub fn report_progress(&self, progress: Value) -> PilotResult<()> {
+        let mut active = self.running_task.lock().unwrap();
+        let task = active.as_mut().ok_or(PilotError::Cancelled)?;
+        if task.cancelled.load(Ordering::Relaxed) {
+            return Err(PilotError::Cancelled);
+        }
+        task.progress = Some(progress);
+        Ok(())
     }
 
     /// Register a local evaluation without rotating the current trace.
@@ -769,6 +782,12 @@ impl PilotEngine {
         self.solver.exam_session_summary()
     }
 
+    /// Check the local rules before committing to a run that requires native search.
+    pub async fn require_master(&self) -> PilotResult<()> {
+        self.ensure_master_loaded().await?;
+        self.master.master().map(|_| ())
+    }
+
     async fn ensure_master_loaded(&self) -> PilotResult<()> {
         if !self.master.is_loaded() && self.master.pack_path().exists() {
             let m = Arc::clone(&self.master);
@@ -983,6 +1002,27 @@ impl PilotEngine {
 mod tests {
     use super::*;
     use crate::backend::MockBackend;
+
+    #[tokio::test]
+    async fn progress_belongs_to_the_running_task() {
+        let tmp = std::env::temp_dir().join(format!("pilot-progress-{}", uuid::Uuid::new_v4()));
+        let cfg = PilotConfig {
+            runs_dir: tmp.join("runs"),
+            master_pack_path: tmp.join("missing.gkmp"),
+            ..PilotConfig::default()
+        };
+        let engine = PilotEngine::new(cfg, Arc::new(MockBackend::new()), HandoffMode::GuiSuspend).unwrap();
+        let first = engine.begin_task("first".into()).unwrap();
+        engine.report_progress(json!({"completed": 3})).unwrap();
+        assert_eq!(engine.status().await.task_progress, Some(json!({"completed": 3})));
+        engine.request_cancel();
+        assert!(matches!(engine.report_progress(json!({})), Err(PilotError::Cancelled)));
+        drop(first);
+        assert!(engine.status().await.task_progress.is_none());
+        let _second = engine.begin_task("second".into()).unwrap();
+        assert!(engine.status().await.task_progress.is_none());
+        assert!(!tmp.exists(), "progress alone must not create a trace directory");
+    }
 
     #[tokio::test]
     async fn stale_contest_cancel_cannot_stop_a_successor_or_poison_reads() {

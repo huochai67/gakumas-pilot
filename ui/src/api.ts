@@ -23,6 +23,7 @@ export interface RunStatusDto {
   connected: boolean;
   bridgeAddr: string;
   runningTask?: string | null;
+  taskProgress?: unknown;
   currentRunId?: string | null;
   pausedHandoff?: string | null;
   masterLoaded: boolean;
@@ -194,8 +195,8 @@ export const api = {
   readScript: (relPath: string) => invoke<string>("read_script", { relPath }),
   saveScript: (relPath: string, content: string, createNew: boolean) =>
     invoke<void>("save_script", { relPath, content, createNew }),
-  runScript: (script: string, args?: unknown, confirmDanger?: boolean) =>
-    invoke<LuaRunOutput>("run_script", { script, args, confirmDanger }),
+  runScript: (script: string, args?: unknown, confirmDanger?: boolean, confirmTowerRetire?: boolean) =>
+    invoke<LuaRunOutput>("run_script", { script, args, confirmDanger, confirmTowerRetire }),
   evalLua: (code: string, confirmDanger?: boolean) =>
     invoke<LuaRunOutput>("eval_lua", { code, confirmDanger }),
   stopTask: () => invoke<void>("stop_task"),

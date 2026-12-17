@@ -63,6 +63,9 @@ pub struct RunStatusDto {
     pub connected: bool,
     pub bridge_addr: String,
     pub running_task: Option<String>,
+    /// Latest compact progress report from the active task, cleared on exit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_progress: Option<Value>,
     pub current_run_id: Option<String>,
     pub paused_handoff: Option<String>,
     pub master_loaded: bool,

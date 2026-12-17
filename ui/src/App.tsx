@@ -6,6 +6,7 @@ import {
   Clock,
   Code2,
   LayoutDashboard,
+  Layers3,
   Plug,
   PlugZap,
   Rocket,
@@ -35,6 +36,7 @@ import { ScriptConfigView } from "./views/ScriptConfigView";
 import { ProduceView } from "./views/ProduceView";
 import { ShopView } from "./views/ShopView";
 import { ContestView } from "./views/ContestView";
+import { TowerView, type TowerRun } from "./views/TowerView";
 import { describeChallenge, type ChallengeReport } from "./contest";
 
 type NavKey =
@@ -46,6 +48,7 @@ type NavKey =
   | "settings"
   | "produce.run"
   | "daily.contest"
+  | "events.tower"
   | "daily.shop";
 
 const NAV_ITEMS: {
@@ -57,6 +60,7 @@ const NAV_ITEMS: {
   { id: "overview", label: "总览 & 任务", sub: "日常与限时活动", icon: LayoutDashboard },
   { id: "produce.run", label: "培育 & 考试", sub: "开局设置、规划与实况", icon: Sparkles },
   { id: "daily.contest", label: "竞技场", sub: "胜率估算与自动挑战", icon: Trophy },
+  { id: "events.tower", label: "偶像之路", sub: "自动爬塔与角色进度", icon: Layers3 },
   { id: "daily.shop", label: "商店策略", sub: "每日兑换与免费礼包", icon: ShoppingBag },
   { id: "configs", label: "脚本配置", sub: "声明式策略与 JSON", icon: SlidersHorizontal },
   { id: "runs", label: "运行记录", sub: "任务轨迹与排障导出", icon: Clock },
@@ -83,6 +87,8 @@ export default function App() {
   const [busy, setBusy] = useState<boolean>(false);
   const [challenge, setChallenge] = useState<ChallengeReport | "running">();
   const contest = manifests.find((m) => m.id === "daily.contest");
+  const tower = manifests.find((m) => m.id === "events.tower");
+  const [towerRun, setTowerRun] = useState<TowerRun>();
 
   const toastSeq = useRef(1);
 
@@ -216,14 +222,30 @@ export default function App() {
 
   const handleRunScript = async (relPath: string, args?: unknown) => {
     const isChallenge = relPath === contest?.relPath;
+    const isTower = relPath === tower?.relPath;
     if (isChallenge) setChallenge("running");
     setBusy(true);
     setLuaError(null);
-    notify(`开始执行: ${relPath}`, "info");
     try {
-      const out = await api.runScript(relPath, args ?? {});
+      const manifest = manifests.find((m) => m.relPath === relPath);
+      let confirmTowerRetire = false;
+      if (manifest?.id === "events.tower") {
+        const saved = await api.getScriptConfig(manifest.configNamespace, manifest.configDefaults);
+        const effective = { ...saved, ...(typeof args === "object" ? args : {}) };
+        const all = effective.characterId === "all";
+        if (effective.autoRetire === true) {
+          const next = all ? "随后切换下一位角色。" : "随后停止任务。";
+          if (!window.confirm(`本次${all ? "全角色" : ""}爬塔允许自动弃考吗？预测可能有误。首回合预计无法通关时将清除本场进度，今天不再挑战该层。${next}`)) return;
+          confirmTowerRetire = true;
+        }
+        args = effective;
+        setTowerRun({ userId: status?.state.userId, running: true, target: String(effective.characterId) });
+      }
+      notify(`开始执行 ${relPath}`, "info");
+      const out = await api.runScript(relPath, args ?? {}, false, confirmTowerRetire);
       setLuaOutput(out);
       const result = out.result as { status?: string; ok?: boolean } | null;
+      if (isTower) setTowerRun({ userId: status?.state.userId, running: false, result: out.result });
       if (isChallenge) {
         const report = describeChallenge(out.result);
         setChallenge(report);
@@ -234,7 +256,9 @@ export default function App() {
         const step = (out.result as Record<string, { result?: unknown }> | null)?.[contest.id];
         if (step) setChallenge(describeChallenge(step.result));
       }
-      if (result?.status === "disabled") {
+      if (manifest?.id === "events.tower" && result?.status === "retired") {
+        notify("预计无法通关，已弃考并返回楼层列表。今天不再挑战该层。", "info");
+      } else if (result?.status === "disabled") {
         notify("任务未启用，请先填写活动配置。", "info");
       } else if (result?.ok === false || (relPath === "daily/run_all.lua" &&
         Object.values((out.result ?? {}) as Record<string, { ok: boolean }>).some((step) => step.ok === false))) {
@@ -246,6 +270,7 @@ export default function App() {
       setLuaOutput(null);
       setLuaError(String(e));
       const message = isChallenge ? `自动挑战已停止，请核对游戏现场：${e}` : `执行失败: ${e}`;
+      if (isTower) setTowerRun({ userId: status?.state.userId, running: false, error: String(e) });
       if (isChallenge) setChallenge({ level: "error", message });
       notify(message, "error");
     } finally {
@@ -473,7 +498,7 @@ export default function App() {
               }}
               onRunScript={handleRunScript}
               onOpenLua={devMode ? (p) => handleOpenScript(p, true) : undefined}
-              onOpenConfig={(m) => m.id === "daily.shop" || m.id === "daily.contest" ? setNav(m.id) : handleOpenConfig(m.relPath)}
+              onOpenConfig={(m) => m.id === "daily.shop" || m.id === "daily.contest" || m.id === "events.tower" ? setNav(m.id) : handleOpenConfig(m.relPath)}
               notify={notify}
             />
           )}
@@ -506,6 +531,11 @@ export default function App() {
               notify={notify}
             />
           )}
+
+          {nav === "events.tower" && (tower ? (
+            <TowerView manifest={tower} status={status} busy={taskBusy} run={towerRun}
+              onRun={handleRunScript} onStop={handleStop} notify={notify} />
+          ) : <div className="text-sm text-zinc-400">未找到偶像之路脚本，请检查 scripts/events/tower.lua。</div>)}
 
           <ContestView
             active={nav === "daily.contest"}

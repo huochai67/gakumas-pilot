@@ -15,9 +15,10 @@ namespace GakumasPilotBridge
     {
         private const int MaxHandViews = 32;
 
-        private static ExamScreenPresenter FindActiveExam(out ExamDataStore store, out ExamParameterModel param)
+        private static ExamScreenPresenter FindActiveExam(out ExamDataStore store, out ExamParameterModel param,
+            ExamScreenPresenter foreground = null)
         {
-            var presenter = UnityEngine.Object.FindObjectOfType<ExamScreenPresenter>();
+            var presenter = foreground ?? UnityEngine.Object.FindObjectOfType<ExamScreenPresenter>();
             store = presenter?.DataStore;
             param = store?.ExamParameter;
             // A forced finish can leave the previous hand visible while NPC scores settle.
@@ -83,7 +84,47 @@ namespace GakumasPilotBridge
 
         // ---- Readers --------------------------------------------------------
 
-        internal static object ReadExamState()
+        // Keep the engine's per-turn values separate from the displayed score.
+        // A partially readable opponent list cannot establish a ranking cutoff.
+        internal static object ReadNpcScores(Il2CppSystem.Collections.Generic.IReadOnlyList<ExamBattleNpcData> list)
+        {
+            if (list == null) return null;
+            try
+            {
+                var rows = new object[PvpBridge.Count(list)];
+                for (int i = 0; i < rows.Length; i++)
+                {
+                    var npc = list[i];
+                    if (npc == null) return null;
+                    var scores = npc.ScoreList;
+                    int[] values = null;
+                    if (scores != null)
+                    {
+                        values = new int[scores.Count];
+                        for (int j = 0; j < values.Length; j++) values[j] = scores[j];
+                    }
+                    rows[i] = new { npc.Id, npc.Number, npc.ScoreMin, npc.ScoreMax,
+                        npc.CurrentScore, scoreList = values };
+                }
+                return rows;
+            }
+            catch (Exception) { return null; }
+        }
+
+        internal static object ReadOpponents(ExamParameterModel param, ExamScreenModel model)
+        {
+            if (param == null) return null;
+            try
+            {
+                var list = param.AuditionNpcDataList;
+                if (list == null || PvpBridge.Count(list) == 0) return null;
+                return new { param.IsStaticNpcScore, param.NpcScoreMultiplePermil,
+                    npcs = ReadNpcScores(list), ranks = TowerBridge.ReadRanks(model?.TowerRankList) };
+            }
+            catch (Exception) { return null; }
+        }
+
+        internal static object ReadExamState(ExamScreenPresenter foreground = null)
         {
             var hand = new List<Dictionary<string, object>>();
             var deck = new List<Dictionary<string, object>>();
@@ -103,7 +144,7 @@ namespace GakumasPilotBridge
 
             try
             {
-                var p = FindActiveExam(out var store, out var param);
+                var p = FindActiveExam(out var store, out var param, foreground);
                 if (p == null)
                     return new { active = false, selectOverlay = ReadCardSelectorOverlay(), error = "no exam screen active" };
 
@@ -149,7 +190,12 @@ namespace GakumasPilotBridge
                         try { settingId = param.SettingId ?? ""; } catch { }
                         try { produceId = param.ProduceId ?? ""; } catch { }
                         try { idolCardId = param.IdolCardId ?? ""; } catch { }
-                        if (string.IsNullOrEmpty(produceId) || string.IsNullOrEmpty(idolCardId))
+                        if (!string.IsNullOrEmpty(model?.TowerId))
+                        {
+                            produceId = "";
+                            idolCardId = model.TowerIdolCardId;
+                        }
+                        else if (string.IsNullOrEmpty(produceId) || string.IsNullOrEmpty(idolCardId))
                         {
                             try
                             {
@@ -262,6 +308,7 @@ namespace GakumasPilotBridge
                     danceConfigParameter = daCfg,
                     visualConfigParameter = viCfg,
                     turnTargets,
+                    opponents = ReadOpponents(param, model),
                     gimmicks,
                     hand,
                     deck,
@@ -459,11 +506,11 @@ namespace GakumasPilotBridge
             catch (Exception e) { return "exam_start failed: " + e.Message; }
         }
 
-        internal static string ExamPlay(int index)
+        internal static string ExamPlay(int index, ExamScreenPresenter foreground = null)
         {
             try
             {
-                var p = FindActiveExam(out var store, out _);
+                var p = FindActiveExam(out var store, out _, foreground);
                 if (p == null) return "EXAM_NOT_ACTIVE";
                 if (p.Model != null && p.Model.IsBusy) return "BUSY: exam is resolving an action";
 
@@ -542,7 +589,7 @@ namespace GakumasPilotBridge
                 && !PresenterUtil.IsBlockedByOverlay(button.transform, out _);
         }
 
-        internal static string ExamSelectCards(List<int> indices, int selectorId, bool confirmSelection)
+        internal static string ExamSelectCards(List<int> indices, int selectorId, bool confirmSelection, bool strict = false)
         {
             try
             {
@@ -604,6 +651,7 @@ namespace GakumasPilotBridge
                             return "card select NOT confirmed: grid binding changed";
                         if (!PresenterUtil.InvokeCampusButton(cell.View?.Button, out var detail))
                         {
+                            if (strict) return "card select NOT confirmed: card button unavailable: " + detail;
                             if (upgrade) return "card select NOT confirmed: upgrade card button unavailable: " + detail;
                             sel.CardSelect(cell);
                         }
@@ -639,6 +687,7 @@ namespace GakumasPilotBridge
                             return $"card select confirmed via button (selected={selected}, {detail})";
                     }
                     catch { }
+                    if (strict) return "card select NOT confirmed: execute button unavailable";
                     sel.OnClickedExecuteButton();
                     return $"card select confirmed (selected={selected})";
                 }
