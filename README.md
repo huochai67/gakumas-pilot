@@ -84,6 +84,19 @@ cargo build --release --workspace
 
 在仓库根目录运行 `cargo run --locked -p pilot-core --example replay_mismatch -- <切片文件> data/master.gkmp [对应的考试.jsonl]`。工具读取匹配的本地规则包，不连接游戏。对含原计划的偏差切片，工具重放原动作和选牌序列，并将重建的预测与切片中的旧预测比较。若指定对应考试文件，会对整个计划期间的缓存命中步骤比较手牌、牌库、弃牌区等卡牌 ID 和强化等级，输出从零开始的首个差异索引。否则只比较切片中的历史窗口。降级切片会从当时的实机局面独立尝试一次 Open-GNRPA 求解。只有动作回复或结算信息的切片不适用于此工具。
 
+## 成就进度
+
+更新游戏桥及 CLI 或桌面端，重启游戏并登录后即可读取，无需打开成就页面。查询只返回当前账号可见的成就，不会领取奖励。
+
+```powershell
+.\target\release\gkpilot.exe call achievement_list
+.\target\release\gkpilot.exe eval 'return pilot.read.achievement_list({category="Idol", characterId="hski"})'
+```
+
+`pilot.read.achievement_list()` 默认返回全部可见成就。可组合传入 `category`（`Idol`、`Produce`、`Other`）、`characterId` 和成就 `id`。结果中的 `count` 是匹配条数，`completedCount` 是所有档位均已达成的条数。登录前或数据未就绪时查询报错。
+
+每条 `items[]` 包含名称、分类、角色 ID、解锁状态 `unlocked` 和当前进度 `progress`。`completedTiers` 是已达成档数，`completed` 表示全部达成。`description` 显示首个未达成档位的条件，全部达成后显示最后一档。每档 `tiers[]` 分别给出门槛 `threshold`、是否达成 `completed` 和是否已领奖 `received`。
+
 ## 偶像之路
 
 更新游戏桥、桌面端或 CLI 及脚本，重启游戏并确保本地规则包已同步。从侧栏打开「偶像之路」，在下拉框或进度列表选择角色，点击「开始爬塔」。面板与「脚本配置」共用设置，未保存的改动仅用于本次运行。可以从游戏主页、偶像之路选人页或任意角色的楼层列表启动。任务开始时先返回主页，再进入偶像之路选择目标角色。此任务不参加一键日常。

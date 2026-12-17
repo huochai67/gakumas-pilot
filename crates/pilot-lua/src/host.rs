@@ -1329,6 +1329,42 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 
+    #[tokio::test]
+    async fn achievement_list_forwards_filters_and_preserves_unclaimed_progress() {
+        let tmp = std::env::temp_dir().join(format!("pilot_achievements_{}", std::process::id()));
+        let cfg = PilotConfig {
+            runs_dir: tmp.join("runs"),
+            data_dir: tmp.join("data"),
+            config_dir: tmp.join("config"),
+            master_pack_path: tmp.join("missing.gkmp"),
+            ..PilotConfig::default()
+        };
+        let mock = Arc::new(MockBackend::new());
+        let engine = PilotEngine::new(cfg, mock.clone(), HandoffMode::CliFailFast).unwrap();
+        let runner = LuaRunner::new(engine, tmp.join("scripts"));
+        let response = json!({
+            "count": 1, "completedCount": 0,
+            "items": [{
+                "id": "a", "category": "Idol", "characterId": "hski", "name": "成就",
+                "unlocked": true, "progress": 7, "completed": false, "completedTiers": 1,
+                "tiers": [
+                    {"threshold": 5, "completed": true, "received": false},
+                    {"threshold": 10, "completed": false, "received": false}
+                ]
+            }]
+        });
+        mock.set_response("achievement_list", response.clone()).await;
+        let out = runner.eval_snippet(r#"
+            return pilot.read.achievement_list({category="Idol", characterId="hski", id="a"})
+        "#, false).await.unwrap();
+        assert_eq!(out.result, response);
+        assert_eq!(mock.recorded_calls().await, vec![(
+            "achievement_list".into(), json!({"category":"Idol", "characterId":"hski", "id":"a"})
+        )]);
+        drop(runner);
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
     #[test]
     fn idol_prepare_waits_for_matching_card_and_never_replays_a_click() {
         let lua = Lua::new();

@@ -372,6 +372,23 @@
 ---@field selectorId? integer
 ---@field indices? integer[]
 
+---@class AchievementTier
+---@field threshold integer
+---@field completed boolean
+---@field received boolean Reward received, independent of completion.
+
+---@class AchievementItem
+---@field id string
+---@field name string
+---@field category string
+---@field characterId string
+---@field description string First incomplete tier, or the last tier if fully completed.
+---@field unlocked boolean
+---@field progress integer Current account progress.
+---@field completed boolean All tiers reached.
+---@field completedTiers integer
+---@field tiers AchievementTier[]
+
 ---@class PilotRead
 ---@field tower_progress fun(): {userId: string, towers: {characterId: string, towerId: string, total: integer, completed: integer, stars: integer}[]}
 ---@field tower_state fun(params: {characterId: string}): TowerSnapshot Empty characterId only discovers the current TowerResult owner.
@@ -382,6 +399,7 @@
 ---@field shop_list fun(): table
 ---@field exchange_items fun(): ExchangeSnapshot
 ---@field mission_list fun(params?: { category?: string }): { items: table[], activeCategory?: string, count: integer }
+---@field achievement_list fun(params?: { category?: "Idol"|"Produce"|"Other", characterId?: string, id?: string }): { items: AchievementItem[], count: integer, completedCount: integer }
 ---@field gift_list fun(): table
 ---@field pvp_state fun(params?: {includeLineups?: boolean, includeMemories?: boolean, includeResult?: boolean}): PvpSnapshot
 ---@field club_state fun(): {inClub:boolean, requestReceivable:boolean, requestActive:boolean, requestState?:string, requestItemId?:string, remainingDonations:integer, pickerReady:boolean, pickerId?:integer, selectedItemId:string, requestItems:{index:integer, itemId:string, name:string, selected:boolean}[]}

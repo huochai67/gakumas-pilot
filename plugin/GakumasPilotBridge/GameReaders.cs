@@ -373,6 +373,58 @@ namespace GakumasPilotBridge
             return new { count = items.Count, items, activeCategory };
         }
 
+        internal static object ReadAchievementList(string category, string characterId, string id)
+        {
+            if (string.IsNullOrEmpty(Campus.Common.User.UserDataManager.User?.ServerUserId)
+                || Campus.Common.User.UserDataManager.UserMissionList == null)
+                throw new InvalidOperationException("achievement progress unavailable before login");
+            var all = MasterManager.AchievementMaster?.GetAllWithSortByKey(Campus.Common.Master.AchievementSortType.Id_Asc);
+            if (all == null || all.Count == 0)
+                throw new InvalidOperationException("achievement master unavailable");
+
+            int completedCount = 0;
+            var items = new List<object>();
+            for (int i = 0, count = all.Count; i < count; i++)
+            {
+                var achievement = all[i];
+                if (id.Length != 0 && achievement.Id != id) continue;
+                if (characterId.Length != 0 && achievement.CharacterId != characterId) continue;
+                string cat = achievement.Category.ToString();
+                if (category.Length != 0 && !string.Equals(cat, category, StringComparison.OrdinalIgnoreCase)) continue;
+                if (!achievement.IsCanView()) continue;
+
+                // Use the game's per-tier flags. Reaching a threshold and receiving its reward are distinct.
+                var search = new Campus.OutGame.AchievementSearch(achievement);
+                var stages = search.OrderedAchievementProgresses;
+                int total = stages == null ? 0 : PvpBridge.Count(stages);
+                if (total == 0)
+                    throw new InvalidOperationException($"achievement tiers unavailable: {achievement.Id}");
+                var tiers = new object[total];
+                int completedTiers = 0;
+                string description = null;
+                for (int j = 0; j < total; j++)
+                {
+                    var stage = stages[j];
+                    var progress = stage?.AchievementProgress;
+                    if (progress == null || progress.AchievementId != achievement.Id)
+                        throw new InvalidOperationException($"invalid achievement tier: {achievement.Id} at {j}");
+                    bool reached = stage.IsUserReached;
+                    if (reached) completedTiers++;
+                    if (!reached || j == total - 1) description ??= progress.GetFormatDescription();
+                    tiers[j] = new { progress.Threshold, completed = reached, received = stage.IsUserReceived };
+                }
+                bool completed = completedTiers == total;
+                if (completed) completedCount++;
+                items.Add(new
+                {
+                    achievement.Id, achievement.Name, category = cat, achievement.CharacterId,
+                    description, unlocked = achievement.IsUnlocked(),
+                    progress = search.UserProgress, completed, completedTiers, tiers
+                });
+            }
+            return new { count = items.Count, completedCount, items };
+        }
+
         internal static object ReadClubState()
         {
             var guild = TopScreen()?.TryCast<Campus.OutGame.GuildTopScreenPresenter>();

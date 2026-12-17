@@ -83,6 +83,7 @@ namespace GakumasPilotBridge
                 case "daily_state": return GameReaders.ReadDailyState();
                 case "gift_list": return GameReaders.ReadGiftList();
                 case "mission_list": return GameReaders.ReadMissionList(Str(p, "category"));
+                case "achievement_list": return GameReaders.ReadAchievementList(Str(p, "category"), Str(p, "characterId"), Str(p, "id"));
                 case "shop_list": return ShopBridge.ReadShopList();
                 case "exchange_items": return ShopBridge.ReadExchangeItems();
                 case "pvp_state": return PvpBridge.ReadState(Bool(p, "includeLineups"), Bool(p, "includeResult"), Bool(p, "includeMemories"));
