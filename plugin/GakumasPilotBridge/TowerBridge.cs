@@ -23,7 +23,7 @@ namespace GakumasPilotBridge
         private sealed class View
         {
             internal string Day, Character, Tower, Layer = "", Guard = "", Opening = "";
-            internal int Floor;
+            internal int Floor, RankingId;
             internal string Phase = "waiting";
             internal object Data = new { };
             internal Func<JsonElement, ActionResult> Input;
@@ -69,7 +69,7 @@ namespace GakumasPilotBridge
             var v = Inspect(characterId, includeExamState: true);
             return new { phase = v.Phase, accountDay = v.Day, characterId = v.Character, towerId = v.Tower,
                 floor = v.Floor, layer = v.Layer, guard = v.Guard, opening = v.Opening,
-                ready = v.Input != null, data = v.Data };
+                rankingId = v.RankingId, ready = v.Input != null, data = v.Data };
         }
 
         internal static ActionResult Act(JsonElement p)
@@ -90,8 +90,18 @@ namespace GakumasPilotBridge
             var user = UserDataManager.User?.ServerUserId;
             var screen = GameReaders.TopScreen();
             var layers = ScreenLayerManager.Instance;
-            if (string.IsNullOrEmpty(user) || string.IsNullOrEmpty(characterId) || screen == null
+            if (string.IsNullOrEmpty(user) || screen == null
                 || layers == null || GameReaders.DetectLoading()) return v;
+            var result = screen.TryCast<TowerResultScreenPresenter>();
+            // Only a read may discover the owner of an interrupted settlement.
+            // Every subsequent action must supply the explicit character.
+            if (string.IsNullOrEmpty(characterId))
+            {
+                if (!includeExamState || result?._model == null) return v;
+                characterId = MasterManager.TowerMaster?.FindByKey(result._model.TowerId)?.CharacterId;
+                if (string.IsNullOrEmpty(characterId)) return v;
+                v.Character = characterId;
+            }
             long reset = TimeUtility.GetNextResetDayTime();
             if (reset <= 0) return v;
             v.Day = Digest(new { user, reset });
@@ -103,12 +113,11 @@ namespace GakumasPilotBridge
             var stage = screen.TryCast<TowerStageScreenPresenter>();
             var battle = screen.TryCast<TowerBattleConfirmScreenPresenter>();
             var exam = screen.TryCast<ExamScreenPresenter>();
-            var result = screen.TryCast<TowerResultScreenPresenter>();
             if (top != null && layer == null) ReadTop(v, top);
             else if (stage != null && layer == null) ReadStage(v, stage);
             else if (battle?._model != null) ReadBattle(v, battle, layer);
             else if (exam?.Model != null) ReadExam(v, exam, layer, includeExamState);
-            else if (result?._model != null && layer == null) ReadResult(v, result);
+            else if (result?._model != null) ReadResult(v, result, layer);
             else if (layer != null) v.Phase = "blocked";
             else if (screen.TryCast<HomeTopScreenPresenter>() != null)
                 v.Phase = TowerUtility.IsProgressTower() ? "unfinished" : "home";
@@ -362,9 +371,27 @@ namespace GakumasPilotBridge
                 int index = Int(p, "index", -1);
                 if (selector != null)
                 {
-                    if (op != "select" || Int(p, "selectorId") != selectorId) return Blocked("card selector changed");
+                    if (selectorId == 0 || Int(p, "selectorId") != selectorId) return Blocked("card selector changed");
+                    if (op == "skip_select")
+                    {
+                        // Some optional menus require Cancel for an empty choice.
+                        // Never substitute Execute after a rejected cancellation.
+                        if (selector._selectCountMin != 0 || selector.SelectCount != 0
+                            || p.TryGetProperty("indices", out _))
+                            return Blocked("not an empty optional selection");
+                        var common = selector._view?.CommonView;
+                        if (!selector.IsValidCount())
+                        {
+                            if (!selector._isCancelable || !Ready(common?.CancelButton))
+                                return Blocked("optional selection cannot be skipped");
+                            return PresenterUtil.Press(common.CancelButton, "skip selection: ", "skip unavailable");
+                        }
+                        if (!Ready(common?.ExecuteButton)) return Blocked("empty selection unavailable");
+                        return PresenterUtil.Press(common.ExecuteButton, "empty selection: ", "empty selection unavailable");
+                    }
+                    if (op != "select") return Blocked("expected card selection");
                     var indices = IntList(p, "indices");
-                    if (indices.Count < selector._selectCountMin || indices.Count > selector._selectCountMax)
+                    if (indices.Count == 0 || indices.Count < selector._selectCountMin || indices.Count > selector._selectCountMax)
                         return Blocked("invalid tower card selection count");
                     var reply = ExamBridge.ExamSelectCards(indices, selectorId, false, strict: true);
                     return reply.StartsWith("card select confirmed") ? Requested(reply) : Failed(reply);
@@ -400,16 +427,37 @@ namespace GakumasPilotBridge
             return rows;
         }
 
-        private static void ReadResult(View v, TowerResultScreenPresenter result)
+        private static void ReadResult(View v, TowerResultScreenPresenter result, ScreenLayerPresenterBase layer)
         {
             var model = result._model;
             v.Tower = model.TowerId;
             v.Floor = model.Floor;
             var view = result._view;
             if (view == null || v.Floor <= 0) return;
-            v.Guard = Digest(new { model.IsWin, model.Score, model.ClearRank });
+            v.Guard = Digest(new { instance = result.GetInstanceID(), model.IsWin, model.Score, model.ClearRank });
             v.Data = new { model.IsWin, model.Score, model.ClearRank, model.BattleRank, model.RankingBorder,
                 npcs = ExamBridge.ReadNpcScores(model.NpcList) };
+            if (layer != null)
+            {
+                var ranking = layer.TryCast<ProducerRankingProduceUpdatedScoreOverlayPresenter>();
+                if (ranking == null) { v.Phase = "blocked"; return; }
+                if (ranking.Model?.Character == null) return;
+                if (ranking.Model.Character.Id != v.Character || model.ProducerRankingResult == null)
+                {
+                    v.Phase = "blocked";
+                    return;
+                }
+                v.Phase = "ranking_update";
+                v.RankingId = ranking.GetInstanceID();
+                var button = ranking._view?.CommonView?.ExecuteButton;
+                if (v.RankingId != 0 && Ready(button))
+                    v.Input = p => Str(p, "op") == "close_ranking" && Int(p, "rankingId") == v.RankingId
+                        ? PresenterUtil.Press(button, "tower ranking update: ", "ranking unavailable")
+                        : Blocked("ranking overlay changed");
+                return;
+            }
+            // Give the result animation its own deadline once the exam exits.
+            v.Phase = "result";
             // Both results also have a retry control. Only expose confirmation.
             if (Ready(view.ConfirmRankButton))
             {

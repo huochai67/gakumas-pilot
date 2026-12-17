@@ -343,6 +343,7 @@
 ---@field ranks? {rank: integer, examBattleRank: integer, conditions: {examTriggerId: string, count: integer}[]}[]
 
 ---@class TowerSnapshot
+---@field rankingId? integer Instance of the ranking update over this result.
 ---@field opening? string Binds an untouched opening to its retirement confirmation.
 ---@field phase string
 ---@field accountDay string
@@ -355,7 +356,8 @@
 ---@field data table Stage floors, formation readiness, live exam (opponents: ExamOpponents) or result (npcs: ExamOpponent[], battleRank, rankingBorder), depending on phase.
 
 ---@class TowerAction
----@field op "choose"|"open"|"auto"|"confirm_auto"|"close_formation"|"start"|"play"|"end"|"select"|"confirm_end"|"confirm_score"|"confirm_rank"|"request_retire"|"confirm_retire"
+---@field op "choose"|"open"|"auto"|"confirm_auto"|"close_formation"|"start"|"play"|"end"|"select"|"skip_select"|"confirm_end"|"confirm_score"|"confirm_rank"|"close_ranking"|"request_retire"|"confirm_retire"
+---@field rankingId? integer
 ---@field opening? string
 ---@field phase string
 ---@field accountDay string
@@ -372,7 +374,7 @@
 
 ---@class PilotRead
 ---@field tower_progress fun(): {userId: string, towers: {characterId: string, towerId: string, total: integer, completed: integer, stars: integer}[]}
----@field tower_state fun(params: {characterId: string}): TowerSnapshot
+---@field tower_state fun(params: {characterId: string}): TowerSnapshot Empty characterId only discovers the current TowerResult owner.
 ---@field account fun(): table
 ---@field state fun(): GameSnapshot
 ---@field screenshot fun(): { width: integer, height: integer, pngBase64: string }

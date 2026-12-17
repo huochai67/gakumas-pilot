@@ -82,8 +82,9 @@ end
 --- A dispatched navigation request alone is not arrival. Both bridge aliases
 --- and literal ScreenState names are useful for new activities.
 ---@param target string
+---@param opts? {recoverError?: boolean, timeoutMs?: integer}
 ---@return GameSnapshot
-function M.goto_screen(target)
+function M.goto_screen(target, opts)
   assert(type(target) == "string" and target ~= "", "Expected a screen name")
   local function arrived(st)
     -- HomeTop's PvP tab also reports the "pvp" alias.
@@ -98,10 +99,18 @@ function M.goto_screen(target)
   end
   local result = pilot.nav.goto_screen(target)
   assert(ui.requested(result), "Cannot navigate to " .. target .. ": " .. tostring(result.message))
+  local recovered = false
   st = assert(ui.wait_until(function()
-    local current = ready()
-    if current and arrived(current) then return current end
-  end, 12000), "Did not reach " .. target)
+    local current = pilot.state()
+    if opts and opts.recoverError and current.errorSheetActive then
+      if not recovered then
+        recovered = true
+        pilot.recover()
+      end
+      return
+    end
+    if not current.loading and arrived(current) then return current end
+  end, opts and opts.timeoutMs or 12000), "Did not reach " .. target)
   st = clear_rewards(st)
   assert(arrived(st) and not st.loading, "Left " .. target .. " during navigation")
   return st

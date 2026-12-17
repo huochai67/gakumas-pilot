@@ -57,7 +57,7 @@ async fn scenario(name: &str, code: &str) {
         pilot.state = function()
             if homeAt and now>=homeAt then phase,homeAt,previousCharacter="home",nil,nil end
             local screens={home="HomeTop",top="TowerTop",stage="TowerStage",battle="TowerBattleConfirm",
-                play="Exam",score="TowerResult"}
+                play="Exam",score="TowerResult",rank="TowerResult",ranking_update="TowerResult"}
             return {screenState=screens[phase],screen=phase,loading=homeAt~=nil,layersActive=fault=="popup"}
         end
         pilot.nav.goto_screen = function(target)
@@ -90,7 +90,8 @@ async fn scenario(name: &str, code: &str) {
                     day=profile.day or day
                 end
             end
-            assert(p.characterId==character)
+            assert(p.characterId==character or (p.characterId=="" and
+                (phase=="score" or phase=="rank" or phase=="ranking_update")))
             if after and now>=delay then phase, after=after,nil end
             local s = {accountDay=day,characterId=character,towerId="t-"..character,
                 phase=phase,layer="",guard="",floor=0,ready=true,data={}}
@@ -144,10 +145,13 @@ async fn scenario(name: &str, code: &str) {
                 s.ready=now>=delay+250
             elseif phase=="turn_confirm" then
                 s.layer,s.guard="ExamTurnEndConfirmSheetPresenter","1"
-            elseif phase=="score" or phase=="rank" then
+            elseif phase=="score" or phase=="rank" or phase=="ranking_update" then
                 s.guard="result"..floor
                 s.data={isWin=floor<=winUntil,clearRank=floor<=winUntil and 1 or 0,score=123}
                 if fault=="wrong_result" then s.floor=floor+1 end
+                if phase=="ranking_update" then
+                    s.layer,s.rankingId="ProducerRankingProduceUpdatedScoreOverlayPresenter",88
+                end
             end
             return s
         end
@@ -187,15 +191,21 @@ async fn scenario(name: &str, code: &str) {
             elseif p.op=="play" then
                 assert(p.index==0 and p.cardGuid=="a" and phase=="play")
                 if fault~="stuck" then delay,after=now+500,"select" end
-            elseif p.op=="select" then
-                assert(live.ready and p.indices[1]==0 and p.selectorId==144)
+            elseif p.op=="select" or p.op=="skip_select" then
+                assert(live.ready and p.selectorId==144)
+                if p.op=="select" then assert(p.indices[1]==0) else assert(p.indices==nil) end
                 phase="end"
             elseif p.op=="end" then
                 phase="turn_confirm"
             elseif p.op=="confirm_end" then
                 delay,after=now+750,"score"
             elseif p.op=="confirm_score" then
-                if floor>winUntil then phase="stage" else delay,after=now+750,"rank" end
+                if floor>winUntil then phase="stage"
+                elseif fault=="ranking" then delay,after=now+750,"ranking_update"
+                else delay,after=now+750,"rank" end
+            elseif p.op=="close_ranking" then
+                assert(p.rankingId==88 and p.expectedLayer=="ProducerRankingProduceUpdatedScoreOverlayPresenter")
+                delay,after=now+750,"rank"
             elseif p.op=="confirm_rank" then
                 phase="stage"
                 if fault~="stale" then cleared=floor end
@@ -210,6 +220,108 @@ async fn scenario(name: &str, code: &str) {
     fs::remove_dir_all(tmp).unwrap();
     result.unwrap();
     assert!(backend.recorded_calls().await.is_empty());
+}
+
+#[tokio::test]
+async fn delayed_deck_result_and_ranking_are_consumed_once() {
+    scenario("ranking", r#"
+        fault="ranking"
+        local read=pilot.read.tower_state
+        local formationAt,resultAt
+        pilot.read.tower_state=function(p)
+            local s=read(p)
+            if s.phase=="formation" then
+                formationAt=formationAt or now
+                if now<formationAt+750 then s.guard,s.ready="",false end
+            elseif s.phase=="score" then
+                resultAt=resultAt or now
+                if now<resultAt+32000 then s.phase,s.ready="result",false end
+            end
+            return s
+        end
+        local r=tower.run({args={characterId="hski",maxFloors=1,solverBudgetMs=750}})
+        assert(r.cleared==1 and #starts==1 and applied==1 and now>=resultAt+32000)
+        assert(table.concat(calls,","):match("confirm_score,close_ranking,confirm_rank$"))
+    "#).await;
+}
+
+#[tokio::test]
+async fn recovery_requires_same_day_and_floor_and_never_repeats_a_loss() {
+    scenario("recover_result", r#"
+        phase,floor,winUntil="score",2,1
+        for _,key in ipairs({"yesterday/hski/t-hski","today/ttmr/t-hski","today/hski/other"}) do
+            pilot.config.save("events.tower.attempts",{[key]={["2"]=true}})
+            assert(not pcall(run) and #calls==0)
+        end
+        pilot.config.save("events.tower.attempts",{["today/hski/t-hski"]={["1"]=true}})
+        assert(not pcall(run) and #calls==0)
+        pilot.config.save("events.tower.attempts",{["today/hski/t-hski"]={["2"]=true}})
+        assert(run().reason=="already_attempted" and #starts==0)
+        assert(table.concat(calls,",")=="confirm_score,choose")
+    "#).await;
+    scenario("changed_ranking", r#"
+        phase,floor="ranking_update",2
+        pilot.config.save("events.tower.attempts",{["today/hski/t-hski"]={["2"]=true}})
+        local read=pilot.read.tower_state
+        pilot.read.tower_state=function(p)
+            local s=read(p)
+            if p.characterId~="" then s.guard="different" end
+            return s
+        end
+        assert(not pcall(run) and #calls==0)
+    "#).await;
+}
+
+#[tokio::test]
+async fn opening_fallback_stops_before_play_or_retirement() {
+    scenario("opening_fallback", r#"
+        losing()
+        pilot.solver.exam_session_step=function(ex)
+            ex.hand[1].playable=true
+            return {mode="seedlock-fast",action={"play",0},
+                raw={fallbackReason="open search failed: no valid action sequence found"}}
+        end
+        local ok,err=pcall(auto)
+        assert(not ok and tostring(err):find("no valid action sequence found"))
+        assert(#starts==1 and calls[#calls]=="start")
+    "#).await;
+}
+
+#[tokio::test]
+async fn empty_selection_only_skips_optional_menus() {
+    scenario("optional", r#"
+        local read,solve=pilot.read.tower_state,pilot.solver.exam_session_step
+        pilot.read.tower_state=function(p)
+            local s=read(p)
+            if s.data.selectOverlay then s.data.selectOverlay.min=fault=="mandatory" and 1 or 0 end
+            return s
+        end
+        pilot.solver.exam_session_step=function(ex,opts)
+            local d=solve(ex,opts)
+            if ex.selectOverlay then d.action={"select",{}} end
+            return d
+        end
+        local r=tower.run({args={characterId="hski",maxFloors=1,solverBudgetMs=750}})
+        assert(r.cleared==1 and table.concat(calls,","):find("play,skip_select,end"))
+        phase,day,fault,cleared,calls="stage","tomorrow","mandatory",1,{}
+        assert(not pcall(run) and calls[#calls]=="play")
+    "#).await;
+}
+
+#[tokio::test]
+async fn navigation_recovers_loading_error_without_a_second_jump() {
+    scenario("nav_recover", r#"
+        local state=pilot.state
+        local recovered=0
+        pilot.state=function()
+            local s=state()
+            if phase=="top" and recovered==0 then s.errorSheetActive,s.loading=true,true end
+            return s
+        end
+        pilot.recover=function() recovered=recovered+1 end
+        cleared=3
+        assert(run().reason=="complete" and recovered==1 and #jumps==1 and #starts==0)
+    "#).await;
 }
 
 #[tokio::test]

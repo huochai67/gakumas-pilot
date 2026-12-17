@@ -129,7 +129,7 @@ struct ExamSessionState {
     /// Upstream full-information Open-GNRPA session (one-shot solve + 0ms replay + drift auto-replan).
     open_session: OpenGnrpaSession,
     // Passive replay of the last solution, indexed by the upstream queue length.
-    forecast: Vec<Value>,
+    forecast: Vec<ForecastMove>,
     rng: u32,
     step_count: usize,
     last_turn: i32,
@@ -381,14 +381,64 @@ fn solve_exam_blocking(
 
 // Replay the already selected moves once, without running another search. The public
 // queue inspector exposes score/HP/plays/hand, but not RNG or the status counters.
-fn forecast_plan(master: &Arc<engine_core::Master>, snap: &OpenBoardSnapshot, raw: &Value) -> Vec<Value> {
+struct ForecastMove {
+    expected: Value,
+    // One menu per selection, in the same order as the engine's pending queue.
+    menus: Vec<Vec<IntrinsicBonus>>,
+}
+
+#[derive(Deserialize)]
+struct IntrinsicBonus {
+    guid: String,
+    #[serde(default, rename = "_customLessonHitAdd")]
+    hits: i32,
+    #[serde(default, rename = "_customLessonValueAdd")]
+    value: i32,
+}
+
+// The engine materializes intrinsic customization on play. A card that has
+// never been played may not have it yet. Capture the applied amounts from the
+// same simulated menu as the queued choice, never infer them from card IDs.
+fn menu_bonuses(board: &Engine, code: i32, prefix: &[Vec<usize>]) -> Vec<IntrinsicBonus> {
+    let Err(err) = board.clone().step_with_selects(code, prefix.to_vec()) else { return vec![] };
+    let Some(menu) = err.strip_prefix("SELECT_REQUIRED ")
+        .and_then(|s| serde_json::from_str::<Value>(s).ok()) else { return vec![] };
+    menu["candidates"].as_array().into_iter().flatten()
+        .filter_map(|c| IntrinsicBonus::deserialize(c).ok())
+        .filter(|b| !b.guid.is_empty() && (b.hits != 0 || b.value != 0))
+        .collect()
+}
+
+fn selection_candidates(
+    cards: &[Value], forecast: &[ForecastMove], remaining: usize, pending: usize,
+) -> Vec<OpenCard> {
+    let bonuses = forecast.len().checked_sub(remaining + 1)
+        .and_then(|i| forecast.get(i))
+        .and_then(|m| m.menus.get(m.menus.len().checked_sub(pending)?));
+    cards.iter().map(|row| {
+        let mut card = live_card_to_open_card(row);
+        // The bridge reports only in-exam growth. Normalize the comparison
+        // copy, leaving live board simulation and the engine's identity checks intact.
+        if let Some(b) = bonuses.and_then(|menu| menu.iter()
+            .find(|b| Some(&b.guid) == card.guid.as_ref())) {
+            card.lesson_hit_add += b.hits;
+            card.lesson_value_add += b.value;
+        }
+        card
+    }).collect()
+}
+
+fn forecast_plan(master: &Arc<engine_core::Master>, snap: &OpenBoardSnapshot, raw: &Value) -> Vec<ForecastMove> {
     let Ok((mut board, _)) = snap.build_engine(master) else { return vec![] };
     let mut forecast = Vec::new();
     for (i, action) in raw["actions"].as_array().into_iter().flatten().enumerate() {
         let Some(code) = action.as_i64() else { break };
         let picks = raw["selects"].get(i).filter(|s| !s.is_null()).cloned().unwrap_or(json!([]));
-        let Ok(selects) = serde_json::from_value(picks) else { break };
-        forecast.push(json!({
+        let Ok(selects) = serde_json::from_value::<Vec<Vec<usize>>>(picks) else { break };
+        let menus = (0..selects.len())
+            .map(|j| menu_bonuses(&board, code as i32, &selects[..j]))
+            .collect();
+        let expected = json!({
             "randomState": board.rng, "block": board.block,
             "stanceType": match board.stance.ty {
                 1 => "Concentration", 2 => "Preservation", 3 => "FullPower",
@@ -402,7 +452,8 @@ fn forecast_plan(master: &Arc<engine_core::Master>, snap: &OpenBoardSnapshot, ra
                 "lessonParameterMultiple": 1.0 + board.status_value("lessonParameterMultiple") as f64 / 1000.0,
             },
             "actionCode": code, "selects": selects,
-        }));
+        });
+        forecast.push(ForecastMove { expected, menus });
         if board.step_with_selects(code as i32, selects).is_err() || board.is_finished() { break }
     }
     forecast
@@ -417,7 +468,7 @@ fn queued_expectation(sess: &ExamSessionState) -> Option<Value> {
         "hand": hand, "remainingMoves": queue.remaining_planned_moves(),
     });
     if let Some(i) = sess.forecast.len().checked_sub(queue.remaining_planned_moves()) {
-        if let Some(extra) = sess.forecast.get(i).and_then(Value::as_object) {
+        if let Some(extra) = sess.forecast.get(i).and_then(|m| m.expected.as_object()) {
             expected.as_object_mut().unwrap().extend(extra.clone());
         }
     }
@@ -494,11 +545,14 @@ fn step_live_exam_blocking(
     if open_gnrpa_enabled && select_active {
         let pending = sess.open_session.pending_select_count();
         let sel = exam_state.get("selectOverlay");
-        let candidates: Vec<OpenCard> = sel
+        let cards = sel
             .and_then(|s| s.get("cards"))
             .and_then(Value::as_array)
-            .map(|a| a.iter().map(live_card_to_open_card).collect())
+            .map(Vec::as_slice)
             .unwrap_or_default();
+        let candidates = selection_candidates(
+            cards, &sess.forecast, sess.open_session.remaining_planned_moves(), pending,
+        );
         let min_k = sel.and_then(|s| s.get("min")).and_then(Value::as_u64).unwrap_or(1) as usize;
         let max_k = sel
             .and_then(|s| s.get("max"))
@@ -1624,6 +1678,30 @@ pub fn validate_action_against_live(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selection_matches_applied_customization_by_move_menu_and_guid() {
+        let bonus = || IntrinsicBonus { guid: "played".into(), hits: 1, value: 7 };
+        let forecast = [
+            ForecastMove { expected: Value::Null, menus: vec![vec![], vec![bonus()]] },
+            ForecastMove { expected: Value::Null, menus: vec![] },
+        ];
+        for hits in [1, 2] {
+            let cards = [
+                json!({"id":"same","guid":"other","lessonHitAdd":hits}),
+                json!({"id":"same","guid":"played","lessonHitAdd":hits,"lessonValueAdd":42}),
+            ];
+            let menu = selection_candidates(&cards, &forecast, 1, 1);
+            assert_eq!(menu[0].lesson_hit_add, hits);
+            assert_eq!(menu[1].lesson_hit_add, hits + 1);
+            assert_eq!(menu[1].lesson_value_add, 49);
+            for (remaining, pending) in [(1, 2), (0, 1), (2, 1), (1, 0)] {
+                let other = selection_candidates(&cards, &forecast, remaining, pending);
+                assert_eq!(other[1].lesson_hit_add, hits);
+            }
+            assert_eq!(live_card_to_open_card(&cards[1]).lesson_value_add, 42);
+        }
+    }
 
     fn sample_live_exam() -> Value {
         json!({

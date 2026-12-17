@@ -20,6 +20,9 @@ local M = {
   },
 }
 
+local RANKING = "ProducerRankingProduceUpdatedScoreOverlayPresenter"
+local NAV_OPTIONS = { recoverError = true, timeoutMs = 30000 }
+
 local function integer(n)
   return type(n) == "number" and math.tointeger(n)
 end
@@ -72,7 +75,7 @@ local function report(task, phase, ex)
   if pilot.progress then pilot.progress(task.batch) end
 end
 
-local function await(task, what, predicate, allowUnavailable)
+local function await(task, what, predicate, allowUnavailable, timeout)
   return assert(ui.wait_until(function()
     local s = pilot.read.tower_state({ characterId = task.characterId })
     if s.phase == "waiting" then return end
@@ -93,26 +96,33 @@ local function await(task, what, predicate, allowUnavailable)
       end
     end
     if predicate(s) then return s end
-  end, 30000, what), "未确认" .. what .. "，停止且不重复操作")
+  end, timeout or 30000, what), "未确认" .. what .. "，停止且不重复操作")
 end
 
+local recover_result
 local function enter_tower(task)
   -- A previous run can leave a different idol's stage list in the foreground.
   -- Only reset navigation at startup, never during an exam or its settlement.
   local st = assert(ui.wait_until(function()
     local current = pilot.state()
+    if current.errorSheetActive then return current end
     if not current.loading then return current end
   end, 15000, "启动界面加载完成"), "游戏仍在加载，未开始爬塔")
+  if (st.screenState or st.screen) == "TowerResult" and not task.day then
+    assert(not st.errorSheetActive and not st.advActive and (not st.layersActive or st.topLayer == RANKING),
+      "请先处理结算页上的未知弹窗")
+    st = recover_result(task)
+  end
   assert(not st.layersActive and not st.errorSheetActive and not st.advActive,
     "请先处理当前弹窗或剧情，再开始爬塔")
   local screen = st.screenState or st.screen
   assert(screen == "HomeTop" or screen == "TowerTop" or screen == "TowerStage" or screen == "home",
     "请从主页、偶像之路选人页或楼层列表启动，当前界面：" .. tostring(screen))
 
-  nav.goto_screen("home")
+  nav.goto_screen("home", NAV_OPTIONS)
   local home = await(task, "游戏主页", function(s) return s.phase == "home" end)
   task.day = home.accountDay
-  nav.goto_screen("TowerTop")
+  nav.goto_screen("TowerTop", NAV_OPTIONS)
   local top = await(task, "选人界面", function(s) return s.phase == "top" and s.ready end, task.batch.characterId == "all")
   if top.phase == "unavailable" then return nil end
   task.tower = top.towerId
@@ -130,9 +140,8 @@ local function prepare(task, stage)
   send(battle, "auto")
   local function formation_ready(s)
     if s.phase ~= "formation" then return end
-    assert(s.layer == "TowerAutoConfirmSheetPresenter" and type(s.guard) == "string" and s.guard ~= "",
-      "自动组卡未获得完整编队，停止挑战")
-    return s.ready
+    assert(s.layer == "TowerAutoConfirmSheetPresenter", "自动组卡弹窗已改变")
+    return type(s.guard) == "string" and s.guard ~= "" and s.ready
   end
   local formation = await(task, "自动组卡确认", function(s)
     return (s.phase == "auto_prompt" and s.ready) or formation_ready(s)
@@ -140,7 +149,7 @@ local function prepare(task, stage)
   if formation.phase == "auto_prompt" then
     assert(formation.layer == "SimpleSheetPresenter" and formation.guard ~= "", "自动组卡确认已改变")
     send(formation, "confirm_auto")
-    formation = await(task, "游戏自动组卡结果", formation_ready)
+    formation = await(task, "完整的游戏自动组卡结果", formation_ready)
   end
   send(formation, "close_formation")
   return await(task, "组卡结果已生效", function(s)
@@ -215,7 +224,8 @@ local function solve(task, s, opening)
   local decision = pilot.solver.exam_session_step(ex, {
     mode = "open-gnrpa", budgetMs = task.budgetMs, useDrinks = false,
   })
-  assert(decision.mode == "open-gnrpa", "Open-GNRPA 求解失败，已停止：" .. tostring(decision.source))
+  assert(decision.mode == "open-gnrpa", "Open-GNRPA 求解失败，已停止："
+    .. tostring(decision.raw and decision.raw.fallbackReason or decision.source))
   if opening then
     task.prediction = M.predict(ex, decision)
     local forecast = task.prediction
@@ -244,7 +254,12 @@ local function solve(task, s, opening)
   elseif op == "select" then
     local sel = ex.selectOverlay
     assert(sel and sel.active and sel.selectorId and type(arg) == "table", "选牌框已改变")
-    send(s, op, { selectorId = sel.selectorId, indices = arg })
+    if next(arg) == nil then
+      assert(sel.min == 0, "必选卡牌时不能跳过")
+      send(s, "skip_select", { selectorId = sel.selectorId })
+    else
+      send(s, op, { selectorId = sel.selectorId, indices = arg })
+    end
   elseif op == "end" then
     send(s, op)
   else
@@ -259,7 +274,8 @@ local function exam(task)
   local pending, endTurn, confirmed
   for _ = 1, 300 do
     local s = await(task, "考试推进或结算", function(st)
-      if st.phase == "score" or st.phase == "rank" then return st.ready end
+      if st.phase == "result" or st.phase == "ranking_update"
+          or st.phase == "score" or st.phase == "rank" then return true end
       if st.phase == "turn_confirm" then
         assert(endTurn and st.guard == tostring(endTurn) and st.layer == "ExamTurnEndConfirmSheetPresenter",
           "非本次结束回合确认")
@@ -288,7 +304,8 @@ end
 
 local function settle(task, result)
   local receipt = result.data
-  assert(type(receipt.isWin) == "boolean" and integer(receipt.clearRank) and integer(receipt.score),
+  assert(type(result.guard) == "string" and result.guard ~= ""
+    and type(receipt.isWin) == "boolean" and integer(receipt.clearRank) and integer(receipt.score),
     "考试结算数据不完整")
   local win = receipt.isWin and receipt.clearRank > 0
   local function exited(s)
@@ -299,18 +316,51 @@ local function settle(task, result)
       if row.floor == task.floor then return row.clearRank == receipt.clearRank end
     end
   end
-  if result.phase == "score" then
-    send(result, "confirm_score")
-    local nextView = await(task, "排名结算或返回楼层", function(s)
-      return exited(s) or (s.phase == "rank" and s.ready)
-    end)
-    if nextView.phase ~= "rank" then return nextView, win, receipt.score end
-    assert(nextView.guard == result.guard, "考试结算已改变")
-    result = nextView
+  local sent = {}
+  -- Each of score, ranking update and rank may appear once. A closing
+  -- presenter can remain visible, so wait for progression without replay.
+  for _ = 1, 4 do
+    local view = await(task, "本层结算按钮就绪或楼层刷新", function(s)
+      if exited(s) then return true end
+      if s.phase ~= "score" and s.phase ~= "rank" and s.phase ~= "ranking_update" then return end
+      assert(s.guard == result.guard, "考试结算已改变")
+      if s.phase == "ranking_update" then
+        assert(s.layer == RANKING and integer(s.rankingId) and s.rankingId ~= 0
+          and (not sent.ranking_update or sent.ranking_update == s.rankingId), "排名更新弹窗已改变")
+      end
+      return s.ready and not sent[s.phase] and not (s.phase == "score" and sent.rank)
+    end, false, 60000)
+    if exited(view) then return view, win, receipt.score end
+    if view.phase == "ranking_update" then
+      send(view, "close_ranking", { rankingId = view.rankingId })
+      sent.ranking_update = view.rankingId
+    else
+      send(view, "confirm_" .. view.phase)
+      sent[view.phase] = true
+    end
   end
-  send(result, "confirm_rank")
-  local stage = await(task, "退出结算并刷新楼层", exited)
-  return stage, win, receipt.score
+  error("未确认退出本层结算")
+end
+
+recover_result = function(task)
+  local result = assert(ui.wait_until(function()
+    local s = pilot.read.tower_state({characterId = ""})
+    if s.phase ~= "waiting" then return s end
+  end, 15000, "上次爬塔结算"), "无法识别上次爬塔结算，请手动处理")
+  assert((result.phase == "result" or result.phase == "score" or result.phase == "rank"
+      or result.phase == "ranking_update") and integer(result.floor) and result.floor > 0
+      and type(result.characterId) == "string" and result.characterId ~= ""
+      and type(result.accountDay) == "string" and result.accountDay ~= ""
+      and type(result.towerId) == "string" and result.towerId ~= "", "无法核对上次爬塔结算")
+  local key = result.accountDay .. "/" .. result.characterId .. "/" .. result.towerId
+  local attempts = pilot.config.read(M.id .. ".attempts") or {}
+  assert(attempts[key] and attempts[key][tostring(result.floor)] == true,
+    "未找到当天该角色和楼层的挑战记录，请手动处理结算")
+  pilot.log("继续处理上次爬塔结算：" .. result.characterId .. " 第 " .. result.floor .. " 层")
+  settle({day = result.accountDay, characterId = result.characterId,
+    tower = result.towerId, floor = result.floor}, result)
+  task.day = result.accountDay
+  return pilot.state()
 end
 
 local function observe_stage(summary, stage)
