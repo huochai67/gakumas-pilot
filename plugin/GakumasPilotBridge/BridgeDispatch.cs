@@ -80,6 +80,7 @@ namespace GakumasPilotBridge
                 // L0 / L2 Read
                 case "state": return GameReaders.ReadStateSnapshot();
                 case "account": return GameReaders.ReadAccount();
+                case "ap_recovery_state": return ApRecovery.Read(Str(p, "itemId"));
                 case "daily_state": return GameReaders.ReadDailyState();
                 case "gift_list": return GameReaders.ReadGiftList();
                 case "mission_list": return GameReaders.ReadMissionList(Str(p, "category"));
@@ -135,6 +136,7 @@ namespace GakumasPilotBridge
                 case "tap_at": return GameActions.TapAt(Float(p, "x"), Float(p, "y"));
                 case "sheet_confirm": return GameActions.SheetAction(true, p);
                 case "sheet_close": return GameActions.SheetAction(false, p);
+                case "ap_recover_item": return ApRecovery.Consume(p);
                 case "loading_hide": return PresenterUtil.DismissLoading();
                 case "daily_collect_money": return GameActions.DailyCollectMoney();
                 case "work_select": return GameActions.WorkSelect(Str(p, "work"));

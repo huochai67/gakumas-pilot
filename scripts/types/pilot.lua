@@ -419,6 +419,7 @@
 ---@field tower_progress fun(): {userId: string, towers: {characterId: string, towerId: string, total: integer, completed: integer, stars: integer}[]}
 ---@field tower_state fun(params: {characterId: string}): TowerSnapshot Empty characterId only discovers the current TowerResult owner.
 ---@field account fun(): table
+---@field ap_recovery_state fun(params?: {itemId?:string}): {itemId:string, name:string, recovery:integer, stock:integer, ap:integer, apMax:integer, selected:boolean, sheetId?:integer, quantity?:integer, sliderCount?:integer}
 ---@field state fun(): GameSnapshot
 ---@field screenshot fun(): { width: integer, height: integer, pngBase64: string }
 ---@field daily_state fun(): table
@@ -458,6 +459,7 @@
 ---@field tap_at fun(params: { x: number, y: number }): ActionResult
 ---@field sheet_confirm fun(params?: { expectedLayer?: string, itemId?: string, pickerId?: integer, exchangeId?: string, price?: integer, quantity?: integer, currencyId?: string, reserve?: integer, kind?: string, drawCount?: integer, drawCost?: integer }): ActionResult
 ---@field sheet_close fun(params?: { expectedLayer?: string }): ActionResult
+---@field ap_recover_item fun(params: {expectedLayer:string, sheetId:integer, itemId:string, recovery:integer, stock:integer, ap:integer, quantity:integer}): ActionResult
 ---@field loading_hide fun(): ActionResult
 ---@field daily_collect_money fun(): ActionResult
 ---@field work_select fun(params: { work: string }): ActionResult

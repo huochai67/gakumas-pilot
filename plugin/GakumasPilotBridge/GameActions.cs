@@ -134,7 +134,7 @@ namespace GakumasPilotBridge
             or nameof(ExchangeItemSheetPresenter) or nameof(ShopCommonConfirmSheetPresenter)
             or nameof(ShopProductPassConfirmSheetPresenter) or nameof(ExchangeConsumptionChangeSheetPresenter)
             or nameof(ExchangeItemListUpdateSheetPresenter) or nameof(ExchangeDailyDefaultMaxSettingConfirmSheetPresenter)
-            or nameof(HomeGashaItemConfirmSheetPresenter);
+            or nameof(HomeGashaItemConfirmSheetPresenter) or nameof(ActionPointRecoveryItemConsumeSheetPresenter);
 
         private static ActionResult InputLayer(string expectedLayer, out ScreenLayerPresenterBase layer)
         {
@@ -277,6 +277,8 @@ namespace GakumasPilotBridge
             if (!actual.EndsWith("SheetPresenter", StringComparison.Ordinal) || !PresenterUtil.IsSheetReady(sheet))
                 return Unavailable("NO_ACTIVE_SHEET");
             if (!confirm) return ExecuteSheet(sheet, false);
+            if (actual == nameof(ActionPointRecoveryItemConsumeSheetPresenter))
+                return Blocked("use ap_recover_item with a fresh item quote");
             if (actual == nameof(SimpleSheetPresenter)
                 && GameReaders.TopScreen()?.TryCast<Campus.InGame.Exam.ExamScreenPresenter>()?.ExamType
                     == Campus.InGame.Exam.ExamType.Tower)

@@ -689,6 +689,7 @@ fn build_pilot_module(
         "tap_at",
         "sheet_confirm",
         "sheet_close",
+        "ap_recover_item",
         "loading_hide",
         "daily_collect_money",
         "work_select",
