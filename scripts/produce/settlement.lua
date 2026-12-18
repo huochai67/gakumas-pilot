@@ -6,6 +6,8 @@ local nav = require("lib.nav")
 local M = {}
 
 local photoLayer = "MemoryCreateConfirmSheetPresenter"
+local slotLayer = "ProduceResultChallengeSlotUnlockOverlayPresenter"
+local slotClose = "Canvas/FrontUIContentArea/ButtonRoot/CircleCloseButton"
 local rankingLayer = "ProducerRankingProduceUpdatedScoreOverlayPresenter"
 local rankingOk = "Canvas/FrontUIContentArea/ButtonRoot/ExecuteButton"
 local sheet = "Canvas/UIContentArea/SheetMoveRoot/SheetRoot/"
@@ -222,6 +224,20 @@ function M.finish(trace, initial, resumeAnimation, cfg, advance_reward_animation
             seen[st.screen] = true
         end
         if st.layersActive then
+            if st.screen == "ProduceResult" and st.topLayer == slotLayer then
+                -- A single result can unlock several slots under the same presenter.
+                local nodes = controls()
+                local title = nodes["Canvas/UIContentArea/ContentRoot/Title"]
+                local slot = nodes["Canvas/UIContentArea/ContentRoot/info/SlotName"]
+                local index = slot and (slot.text or ""):match("^チャレンジPアイテム([1-9]%d*)枠目$")
+                if current.status ~= "Finished" or current.inProgress ~= false or not sent.observed
+                    or not ready(nodes, slotClose) or not title or title.text ~= "チャレンジPアイテム枠解放"
+                    or not index or sent["slot_unlocked_" .. index] then return end
+                local ok, result = ui.click(slotClose, slotLayer)
+                if ok then record("slot_unlocked_" .. index, result)
+                elseif not ui.path_not_ready(result) then return fail(result.message or result.status) end
+                return
+            end
             if st.screen == "ProduceResultLast" and st.topLayer == rankingLayer then
                 if sent.ranking then return end
                 local nodes = controls()

@@ -868,7 +868,8 @@ end
 local differenceButton = "ProduceCardDifferenceView(Clone)/ScreenButton"
 local differenceText = "ProduceCardDifferenceView(Clone)/UIContentArea/Message Container/Animation Root/Message Text"
 local dialogButton = "ProduceDialogOverlay/FullScreen/OverlayButton"
-local rewardRoot = "ScreenCanvas/ContentArea/RewardPanel/"
+local examRoot = "ScreenCanvas/ContentArea/"
+local rewardRoot = examRoot .. "RewardPanel/"
 
 local function active_path(name, path)
     local res = pilot.read.find({ pattern = name })
@@ -889,7 +890,7 @@ end
 
 local function dismiss_difference(path, pointer)
     local action = pointer and pilot.act.click_path or pilot.act.invoke_callback
-    local out = action({ path = path })
+    local out = action({ path = path, expectedLayer = "(none)" })
     local reply = tostring(out and out.message or "")
     pilot.log("[produce] card result " .. path .. " -> " .. reply)
     return reply
@@ -897,9 +898,15 @@ end
 
 function M.handle_card_change(st)
     local screen = st.screen
+    if not difference_foreground(st, screen) then return false end
+    -- A support-triggered upgrade is a sibling of RewardPanel. Bind both
+    -- controls to the same full path, never to the short prefab alias alone.
     local root = screen == "ExamResult" and rewardRoot or ""
+    if screen == "ExamResult" and active_path("ScreenButton", examRoot .. differenceButton) then
+        root = examRoot
+    end
     local button = root .. differenceButton
-    if not difference_foreground(st, screen) or not active_path("ScreenButton", button) then return false end
+    if not active_path("ScreenButton", button) then return false end
 
     local sentScreen, sentDialog = false, false
     local disabledDialog, pointer = false, nil
@@ -916,6 +923,7 @@ function M.handle_card_change(st)
             -- Shared with rewards and settlement; never act on the mask alone.
             local label = active_path("Message Text", root .. differenceText)
             if not label or not label.text or label.text == "" then goto wait end
+            if root == examRoot and not label.text:match(".+を強化しました$") then goto wait end
         end
         local path = overlay and dialogButton or button
         if not overlay and sentScreen then goto wait end
@@ -941,6 +949,39 @@ function M.handle_card_change(st)
     return true, "换卡或强化结果页未关闭，请点按结果页后继续（" .. reply .. "）"
 end
 
+-- This notice puts its only OK on Cancel, not Execute. Do not treat it as
+-- an unread story confirmation or apply this rule to other simple sheets.
+function M.close_support_notice()
+    local ui = require("lib.ui")
+    local layer = "SimpleSheetPresenter"
+    local root = "Canvas/UIContentArea/SheetMoveRoot/SheetRoot/"
+    local nodes = {}
+    for _, n in ipairs(pilot.read.layout().nodes) do
+        if n.active and n.path:sub(1, #root) == root then
+            local key = n.path:sub(#root + 1)
+            if nodes[key] then return false, "支援事件弹窗重叠" end
+            nodes[key] = n
+        end
+    end
+    local function text(key) return nodes[key] and nodes[key].text end
+    local cancel = nodes["Buttons/CancelButton"]
+    if text("Title") ~= "サポートイベント効果" then return nil end
+    if text("ContentRoot/Description") ~= "効果による影響がないため、イベント効果は発揮されませんでした。"
+        or nodes["Buttons/ExecuteButton"] or not cancel or not cancel.clickable or not cancel.interactable
+        or text("Buttons/CancelButton/ButtonRoot/Main/Text") ~= "OK" then
+        return false, "未识别的支援事件提示"
+    end
+    local st = pilot.state()
+    if st.screen ~= "ScheduleEvent" or st.topLayer ~= layer or not st.layersActive or not st.sheetReady
+        or st.loading or st.errorSheetActive then return false, "支援事件提示已变化" end
+    local r = pilot.act.sheet_close({expectedLayer=layer})
+    if not ui.requested(r) then return false, r.message or r.status end
+    if not ui.wait_until(function() return pilot.state().topLayer ~= layer end, 5000) then
+        return false, "未确认支援事件提示关闭"
+    end
+    return true
+end
+
 function M.has_ready_event_choice(ev)
     if not ev or not ev.active or not ev.choices then return false end
     if ev.isEventExecuting == true or ev.isEventExecuted == true or ev.isBusy == true then
@@ -955,6 +996,75 @@ function M.has_ready_event_choice(ev)
         end
     end
     return false
+end
+
+-- Hard lessons are schedule steps presented as story choices. Their choice
+-- payloads have no stat gains, so treating them as events always favors #1.
+local hardLessons = {
+    LessonVocalHard = {axis="vocal", label="ボーカルを重点的に"},
+    LessonDanceHard = {axis="dance", label="ダンスを重点的に"},
+    LessonVisualHard = {axis="visual", label="ビジュアルを重点的に"},
+}
+
+function M.is_hard_lesson(ps, ev)
+    for _, option in ipairs(ps.currentOptions or {}) do
+        if hardLessons[option:match("^[^|]+")] then return true end
+    end
+    -- An incomplete schedule must not route these labels to the generic scorer.
+    for _, choice in ipairs(ev.choices or {}) do
+        for _, spec in pairs(hardLessons) do
+            if choice.active and choice.text == spec.label then return true end
+        end
+    end
+    return false
+end
+
+local function hard_lesson_index(ev, label)
+    local index
+    for _, choice in ipairs(ev.choices or {}) do
+        if choice.active and choice.text == label then
+            if index or not choice.valid or choice.disabled or not choice.ready then return end
+            index = choice.index
+        end
+    end
+    return index
+end
+
+function M.handle_hard_lesson(ev, ps, cfg)
+    local opts = pilot.read.produce_options()
+    if not ps.inProgress or ps.status ~= "SelectNextStep" or not ps.pendingStepNumber
+        or opts.currentStepNumber ~= ps.stepNumber or not ps.stepId or ps.stepId == "" or ev.stepId ~= ps.stepId
+        or opts.pendingStepNumber ~= ps.pendingStepNumber then return false, "追赶课程日程已变化" end
+    local cells = {}
+    for _, cell in ipairs(opts.cells or {}) do
+        local spec = hardLessons[cell.stepType]
+        if spec and cell.selectable then
+            local value, limit = ps[spec.axis], ps[spec.axis .. "Limit"]
+            if value and limit and value < limit then cells[#cells+1] = cell end
+        end
+    end
+    if #cells == 0 then return false, "没有确认可提升属性的追赶课程" end
+    local step, reason, planning = planner.choose_step(ps, {
+        pendingStepNumber=opts.pendingStepNumber, cells=cells, refreshAvailable=false,
+    }, pilot.read.produce_schedule(), cfg)
+    local spec = hardLessons[step]
+    local index = spec and hard_lesson_index(ev, spec.label)
+    if not index then return false, "追赶课程选项未就绪：" .. tostring(step) end
+    local current = pilot.read.produce_state()
+    local live = pilot.read.produce_event()
+    local st = pilot.state()
+    if not current.inProgress or current.produceId ~= ps.produceId or current.idolCardId ~= ps.idolCardId
+        or current.pendingStepNumber ~= ps.pendingStepNumber or current.stepId ~= ps.stepId
+        or current[spec.axis] ~= ps[spec.axis] or current[spec.axis .. "Limit"] ~= ps[spec.axis .. "Limit"]
+        or st.screen ~= "ScheduleStoryPlayer" or st.layersActive or st.loading or st.errorSheetActive
+        or st.topLayer ~= "(none)" or not M.has_ready_event_choice(live) or live.stepId ~= ev.stepId
+        or live.eventId ~= ev.eventId or hard_lesson_index(live, spec.label) ~= index then
+        return false, "追赶课程选择页已变化"
+    end
+    pilot.log("[produce] " .. reason)
+    local res = pilot.act.produce_event_choose({index=index, planning=planning})
+    local msg = tostring(res and res.message or "")
+    return msg:find("execution requested", 1, true) ~= nil, msg, index, planning
 end
 
 function M.handle_event(ev, ps, cfg)

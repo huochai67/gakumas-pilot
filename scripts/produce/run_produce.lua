@@ -147,6 +147,50 @@ local function advance_reward_animation(layer)
     end
 end
 
+-- A completed growth task puts NEXT above the dialogue without opening a
+-- screen layer. The story menu underneath stays active but cannot take input.
+local growthPanel = "ScreenCanvas/ContentArea/EffectRoot/CharacterGrowthNextView(Clone)"
+local function advance_growth(opening)
+    local button = "ProduceDialogOverlay/FullScreen/OverlayButton"
+    local eventId, submitted, failure
+    local done = ui.wait_until(function()
+        local st = pilot.state()
+        if st.loading then return end
+        if st.screen ~= "ScheduleEvent" or not ui.exists(growthPanel) then return true end
+        if submitted or st.layersActive or st.topLayer ~= "(none)" or st.errorSheetActive or not st.advActive then return end
+        local title, nextLabel
+        for _, node in ipairs(pilot.read.layout().nodes) do
+            if node.active then
+                if node.path == "StoryHeader/ContentArea/TitleRoot/Info/Type" then title = node.text end
+                if node.path == growthPanel .. "/BG/Context/ConditionContainer/NextLine/Title" then nextLabel = node.text end
+            end
+        end
+        if title ~= "育成課題達成" or nextLabel ~= "NEXT" or not ui.exists(button) then return end
+        local ps = pilot.read.produce_state()
+        local ev = pilot.read.produce_event()
+        -- Progress status already describes what follows NEXT (another growth
+        -- event, a support story or a new step). Match the current step instead.
+        if not ps.inProgress or not ps.stepId or ps.stepId == "" or ps.stepId ~= ev.stepId
+            or not ps.idolCardId or ps.idolCardId == "" or not ps.produceId or ps.produceId == ""
+            or ps.idolCardId ~= opening.idolCardId or ps.produceId ~= opening.produceId
+            or not ev.active or not ev.isEventExecuted or ev.choicesReady or not ev.eventId or ev.eventId == "" then return end
+        eventId = eventId or ev.eventId
+        local current = pilot.state()
+        if eventId ~= ev.eventId or current.screen ~= st.screen or current.loading or current.layersActive
+            or current.errorSheetActive or not current.advActive or current.topLayer ~= "(none)" then return end
+        local result = pilot.act.invoke_callback({path=button, expectedLayer="(none)"})
+        if ui.requested(result) then
+            submitted = true
+        elseif not ui.path_not_ready(result) then
+            failure = result.message or result.status
+            return true
+        end
+    end, 8000, "育成课题 NEXT 提示关闭")
+    if failure or not done then
+        pilot.handoff("produce_growth_stalled", failure or "未确认育成课题 NEXT 提示关闭")
+    end
+end
+
 local function is_produce_state_error(ps)
     if not ps then
         return true, "empty response"
@@ -356,7 +400,10 @@ function M.run(ctx)
         -- (including ScheduleCustomize) is not the owner of the input.
         local layer = st.topLayer
         local ex
-        if rewardAnimations[layer] then
+        if st.screen == "ScheduleEvent" and st.advActive and not st.layersActive and ui.exists(growthPanel) then
+            advance_growth(ps0)
+            goto continue_tick
+        elseif rewardAnimations[layer] then
             advance_reward_animation(layer)
             goto continue_tick
         elseif handlers.customItemLayers[layer] then
@@ -437,7 +484,22 @@ function M.run(ctx)
             goto continue_tick
         end
         -- 0. Foreground modal/sheet guard (prevents clicking SkipButton behind SimpleSheet!)
+        if layer == "ProduceParameterLimitWarningSheetPresenter" then
+            pilot.handoff("lesson_limit", "所选课程的属性已达上限，请取消提示并改选课程")
+            goto continue_tick
+        end
         if st.layersActive and layer and layer ~= "(none)" then
+            if layer == "SimpleSheetPresenter" and st.screen == "ScheduleEvent" then
+                if not st.sheetReady then
+                    record_stall(st, tick, "等待事件提示就绪")
+                    goto continue_tick
+                end
+                local dismissed, why = handlers.close_support_notice()
+                if dismissed ~= nil then
+                    if not dismissed then pilot.handoff("support_notice", why) end
+                    goto continue_tick
+                end
+            end
             if st.screen == "ProduceSupportCardSelect" or st.screen == "ProduceMemorySelect" or st.screen == "ProduceStart" then
                 pilot.handoff("produce_prepare_dialog", "请先处理开局弹窗：" .. layer)
                 goto continue_tick
@@ -617,17 +679,33 @@ function M.run(ctx)
         -- 4. Only choose a ready event that has not yet been submitted.
         local ev = pilot.read.produce_event()
         if handlers.has_ready_event_choice(ev) then
+            if st.layersActive or st.errorSheetActive then
+                record_stall(st, tick, "选项被弹窗遮挡")
+                goto continue_tick
+            end
             local ps = pilot.read.produce_state(trace.enabled and {includeDeckContext = true} or nil)
             trace:observe(ps, "before_event")
             local evKey = string.format("%d:%s", tonumber(ps and ps.stepNumber) or -1, tostring(ev.eventId or ""))
+            local hard = st.screen == "ScheduleStoryPlayer" and handlers.is_hard_lesson(ps, ev)
+            if hard then
+                -- Story choices have no eventId. Keep the submission pinned to this week.
+                evKey = "lesson:" .. tostring(ps.pendingStepNumber)
+                if evKey == lastEventKey then
+                    record_stall(st, tick, "等待追赶课程开始")
+                    goto continue_tick
+                end
+            end
             if evKey ~= lastEventKey or tostring(ev.eventId or "") == "" then
                 stallCount = 0
-                local okEv, msg, chosen, planning = handlers.handle_event(ev, ps, cfg)
+                local handle = hard and handlers.handle_hard_lesson or handlers.handle_event
+                local okEv, msg, chosen, planning = handle(ev, ps, cfg)
                 local action = { eventId = ev.eventId, index = chosen, offer = ev, planning = planning,
                     message = msg, requested = okEv, decisionId = trace:decision_id() }
                 trace:event({kind = "event_choice", state = ps, action = action, decisionId = action.decisionId})
                 if okEv then trace:checkpoint("event", action) end
-                if okEv and tostring(ev.eventId or "") ~= "" then
+                if hard and not okEv then
+                    pilot.handoff("hard_lesson", msg)
+                elseif okEv and (hard or tostring(ev.eventId or "") ~= "") then
                     lastEventKey = evKey
                 end
                 goto continue_tick
@@ -798,6 +876,9 @@ function M.run(ctx)
                 pilot.warn("[produce] DrinkMax sheet handling failed: " .. tostring(dm_msg or ""))
                 record_stall(st, tick, dm_msg)
             end
+        elseif msg:find("SHEET_OPEN") and st.screen == "ScheduleEvent" then
+            -- Re-read the foreground sheet before deciding which button it owns.
+            record_stall(st, tick, msg)
         elseif msg:find("SHEET_OPEN") then
             stallCount = 0
             if cfg.skipUnreadStory == false and (msg:find("SimpleSheet") or msg:find("SkipConfirm")) then

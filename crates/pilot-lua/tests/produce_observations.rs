@@ -858,6 +858,26 @@ async fn exam_reward_upgrade_dismisses_only_the_bound_receipt_without_receiving_
         label=true
         require("produce.run_produce").run({args={maxProduceTicks=1}})
         assert(clicks==1 and not visible and not h.handle_card_change(pilot.state()))
+
+        -- The SP lesson upgrade can be outside RewardPanel. A label from
+        -- behind it or an unrelated notice must not authorize the shared mask.
+        root="ScreenCanvas/ContentArea/ProduceCardDifferenceView(Clone)/"
+        visible,clicks=true,0
+        local find=pilot.read.find
+        local messageRoot,text="ScreenCanvas/ContentArea/RewardPanel/ProduceCardDifferenceView(Clone)/","覚醒を強化しました"
+        pilot.read.find=function(p)
+            if p.pattern~="Message Text" then return find(p) end
+            return {matches={{active=true,path=messageRoot.."UIContentArea/Message Container/Animation Root/Message Text",
+                text=text}}}
+        end
+        local handled,why=h.handle_card_change(pilot.state())
+        assert(handled and why and clicks==0)
+        messageRoot,text=root,"覚醒"
+        handled,why=h.handle_card_change(pilot.state())
+        assert(handled and why and clicks==0)
+        text="覚醒を強化しました"
+        handled,why=h.handle_card_change(pilot.state())
+        assert(handled and not why and clicks==1 and not visible)
     "#).await;
     assert_eq!(rows[0]["params"]["cards"][0]["number"],25);
 }

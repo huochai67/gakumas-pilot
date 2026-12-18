@@ -445,6 +445,181 @@ async fn hif_custom_item_waits_for_inventory_and_never_replays_receive() {
 }
 
 #[tokio::test]
+async fn support_effect_notice_uses_only_the_verified_close_button() {
+    collect(
+        r#"
+        local run=require("produce.run_produce")
+        local layer="SimpleSheetPresenter"
+        local root="Canvas/UIContentArea/SheetMoveRoot/SheetRoot/"
+        local mode,now,closed,stopped
+        pilot.time.monotonic_ms=function() return now end
+        pilot.wait.change=function(ms) now=now+ms end
+        pilot.recover=function() end
+        pilot.read.produce_state=function() return {inProgress=true,stepNumber=17} end
+        pilot.state=function()
+            local active=mode=="timeout" or now<750
+            return {screen="ScheduleEvent",sheetReady=true,layersActive=active,topLayer=active and layer or "(none)"}
+        end
+        pilot.read.layout=function()
+            return {nodes={
+                {active=true,path=root.."Title",text="サポートイベント効果"},
+                {active=true,path=root.."ContentRoot/Description",
+                    text=mode=="changed" and "Other" or "効果による影響がないため、イベント効果は発揮されませんでした。"},
+                {active=true,path=root.."Buttons/CancelButton",clickable=true,interactable=true},
+                {active=true,path=root.."Buttons/CancelButton/ButtonRoot/Main/Text",text="OK"},
+                {active=mode=="confirm",path=root.."Buttons/ExecuteButton"},
+            }}
+        end
+        pilot.act.sheet_confirm=function() error("not a confirmation") end
+        pilot.act.sheet_close=function(p)
+            assert(p.expectedLayer==layer and closed==0)
+            closed=closed+1
+            return {status="requested"}
+        end
+        pilot.handoff=function(kind) assert(kind=="support_notice");stopped=true end
+        for _,case in ipairs({"ok","changed","confirm","timeout"}) do
+            mode,now,closed,stopped=case,0,0,false
+            run.run({args={maxProduceTicks=1,skipUnreadStory=false}})
+            assert(closed==((case=="ok" or case=="timeout") and 1 or 0))
+            assert(stopped==(case~="ok"))
+        end
+    "#,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn story_lesson_uses_the_schedule_plan_and_never_resubmits_behind_a_limit_warning() {
+    collect(
+        r#"
+        local run=require("produce.run_produce")
+        local ps={inProgress=true,produceId="produce-003",idolCardId="amao",stepNumber=16,stepId="shop",
+            pendingStepNumber=17,status="SelectNextStep",stamina=36,maxStamina=36,
+            vocal=1800,dance=375,visual=491,vocalLimit=1800,danceLimit=1800,visualLimit=1800,
+            vocalGrowthRatePermil=286,danceGrowthRatePermil=133,visualGrowthRatePermil=358,
+            currentOptions={"LessonVocalHard|lesson","LessonDanceHard|lesson","LessonVisualHard|lesson"}}
+        local cells={}
+        for i,v in ipairs(ps.currentOptions) do
+            cells[i]={stepType=v:match("^[^|]+"),selectable=true,kind="lesson"}
+        end
+        local mode,sent,reads,stops
+        pilot.state=function()
+            local warning=mode=="warning" or mode=="after" and sent>0
+            return {screen="ScheduleStoryPlayer",layersActive=warning,
+                topLayer=warning and "ProduceParameterLimitWarningSheetPresenter" or "(none)"}
+        end
+        pilot.recover=function() end
+        pilot.sleep=function() end
+        pilot.read.find=function() return {matches={}} end
+        pilot.read.produce_state=function() return ps end
+        pilot.read.produce_options=function() return {currentStepNumber=16,pendingStepNumber=17,cells=cells} end
+        pilot.read.produce_schedule=function()
+            local rewards
+            if mode=="live_gains" then
+                rewards={LessonVisualHard={dance=90,visual=240},LessonDanceHard={dance=100}}
+            end
+            return {days={{stepNumber=17,lessonRewards=rewards},{stepNumber=18,stepTypes={"AuditionFinal|exam"}}},
+                finalExamTarget={vocal=500,dance=200,visual=300,parameterBaseLine=450}}
+        end
+        pilot.read.exam_state=function() return {active=false} end
+        pilot.read.exam_result=pilot.read.exam_state
+        pilot.read.produce_reward=pilot.read.exam_state
+        pilot.read.produce_event=function()
+            reads=reads+1
+            local choices={}
+            for i,label in ipairs({"ボーカルを重点的に","ビジュアルを重点的に","ダンスを重点的に"}) do
+                choices[i]={index=i,text=label,active=true,valid=true,ready=true}
+            end
+            if mode=="changed" and reads>1 then choices[3].ready=false end
+            return {active=true,choicesReady=true,choices=choices,eventId="",stepId="shop"}
+        end
+        pilot.act.produce_event_choose=function(p)
+            -- Without a quote the planner fills the Dance gap. A live Visual
+            -- reward covering the same gap changes the action on the same day.
+            local quoted=mode=="live_gains"
+            assert(sent==0 and p.index==(quoted and 2 or 3) and p.planning.secondaryGap==75)
+            assert(p.planning.candidates[1].stepType==(quoted and "LessonVisualHard" or "LessonDanceHard"))
+            assert(#p.planning.candidates==2)
+            assert(not pilot.state().layersActive)
+            sent=sent+1
+            return {message="event choice "..p.index.." execution requested"}
+        end
+        pilot.handoff=function(kind)
+            assert(kind=="lesson_limit" or kind=="hard_lesson")
+            stops=stops+1
+        end
+        for _,case in ipairs({"delayed","live_gains","after","warning","changed"}) do
+            mode,sent,reads,stops=case,0,0,0
+            run.run({args={maxProduceTicks=3}})
+            local success=case=="delayed" or case=="live_gains"
+            assert(sent==((case=="after" or success) and 1 or 0),case)
+            assert((stops==0)==success,case)
+        end
+    "#,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn growth_next_waits_for_the_foreground_receipt_and_never_skips_the_story_behind_it() {
+    collect(
+        r#"
+        local run=require("produce.run_produce")
+        local panel="ScreenCanvas/ContentArea/EffectRoot/CharacterGrowthNextView(Clone)"
+        local button="ProduceDialogOverlay/FullScreen/OverlayButton"
+        local now,mode,sent,handoff,layer
+        pilot.time.monotonic_ms=function() return now end
+        pilot.wait.change=function(ms) now=now+ms end
+        pilot.recover=function() end
+        pilot.state=function()
+            return {screen="ScheduleEvent",advActive=true,topLayer=layer,layersActive=layer~="(none)"}
+        end
+        pilot.read.produce_state=function()
+            local card=(mode=="changed" and now>0) and "other" or "ttmr"
+            local status=mode=="chained" and "AfterStepCharacterGrowthEvent"
+                or mode=="support" and "AfterStepSupportCardEvent" or "SelectNextStep"
+            return {inProgress=true,status=status,produceId="produce-003",idolCardId=card,stepId="school"}
+        end
+        pilot.read.produce_event=function()
+            return {active=true,eventId="growth",isEventExecuted=true,choicesReady=mode=="choice",
+                stepId=mode=="stale" and "other" or "school"}
+        end
+        pilot.read.find=function(p)
+            local target=p.pattern=="OverlayButton" and button or panel
+            local closed=mode~="timeout" and sent==1 and now>=1500
+            return {matches={{active=not closed,path=target}}}
+        end
+        pilot.read.layout=function()
+            if mode=="covered" then layer="OtherPresenter" end
+            return {nodes={
+                {active=true,path="StoryHeader/ContentArea/TitleRoot/Info/Type",text="育成課題達成"},
+                {active=true,path=panel.."/BG/Context/ConditionContainer/NextLine/Title",
+                    text=now>=500 and mode~="wrong" and "NEXT" or ""},
+            }}
+        end
+        pilot.act.produce_advance=function() error("dialogue is covered") end
+        pilot.act.invoke_callback=function(p)
+            assert(now>=500 and p.path==button and p.expectedLayer=="(none)" and sent==0)
+            sent=sent+1
+            return {status="requested"}
+        end
+        pilot.handoff=function(kind)
+            assert(kind=="produce_growth_stalled")
+            handoff=true
+        end
+        for _,case in ipairs({"normal","chained","support","timeout","changed","stale","choice","covered","wrong"}) do
+            now,mode,sent,handoff,layer=0,case,0,false,"(none)"
+            run.run({args={maxProduceTicks=1}})
+            local success=mode=="normal" or mode=="chained" or mode=="support"
+            assert(sent==((success or mode=="timeout") and 1 or 0),mode)
+            assert(handoff==not success and now>=1500,mode)
+        end
+    "#,
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn hif_audition_bonus_advances_only_the_foreground_pages() {
     collect(
         r#"
@@ -743,6 +918,49 @@ async fn hif_completion_waits_for_the_button_then_for_verified_home() {
         now,attempts,sent,changed=0,0,0,true
         local failed=run.run({args={mode="settle"}})
         assert(not failed.completed and failed.error=="培育对象已变化" and sent==0 and attempts==1)
+    "#,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn challenge_slot_receipts_close_once_per_slot_only_after_verified_memory() {
+    collect(
+        r#"
+        local run=require("produce.run_produce")
+        local layer="ProduceResultChallengeSlotUnlockOverlayPresenter"
+        local close="Canvas/FrontUIContentArea/ButtonRoot/CircleCloseButton"
+        local root="Canvas/UIContentArea/ContentRoot/"
+        local now,mode,closed
+        pilot.time.monotonic_ms=function() return now end
+        pilot.wait.change=function(ms) now=now+ms end
+        pilot.state=function()
+            if closed==2 and now>=2500 then return {screen="home"} end
+            return {screen="ProduceResult",layersActive=true,topLayer=layer}
+        end
+        pilot.read.produce_state=function()
+            local ev={rank="S",source="UserProduceProgress.ResultMemory.Grade"}
+            return {produceId="produce-003",idolCardId="idol",status="Finished",inProgress=false,
+                evaluation=mode~="no_memory" and ev or nil}
+        end
+        pilot.read.layout=function()
+            return {nodes={
+                {active=true,path=root.."Title",text=mode=="wrong" and "Other" or "チャレンジPアイテム枠解放"},
+                {active=true,path=root.."info/SlotName",text=now<1500 and "チャレンジPアイテム2枠目" or "チャレンジPアイテム3枠目"},
+                {active=true,path=close,clickable=true,interactable=now>=500},
+            }}
+        end
+        pilot.act.click_path=function(p)
+            assert(mode=="normal" and p.path==close and p.expectedLayer==layer)
+            assert(now>=500 and closed==(now<1500 and 0 or 1))
+            closed=closed+1
+            return {status="requested"}
+        end
+        for _,case in ipairs({"normal","wrong","no_memory"}) do
+            mode,now,closed=case,0,0
+            local result=run.run({args={mode="settle"}})
+            assert(result.completed==(mode=="normal") and closed==(mode=="normal" and 2 or 0))
+        end
     "#,
     )
     .await;
