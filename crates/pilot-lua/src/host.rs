@@ -721,6 +721,7 @@ fn build_pilot_module(
         "produce_event_choose",
         "produce_reward_action",
         "produce_advance",
+        "produce_live_action",
         "produce_shop_buy",
         "produce_shop_reroll",
         "produce_shop_exit",

@@ -194,6 +194,7 @@ namespace GakumasPilotBridge
                 case "produce_outing": return ProduceBridge.ReadProduceOuting();
                 case "produce_cards": return ProduceBridge.ReadProduceCards();
                 case "produce_drink_max": return ProduceBridge.ReadProduceDrinkMax();
+                case "produce_live_state": return ProduceLiveBridge.Read();
                 case "exam_state": return ExamBridge.ReadExamState();
                 case "exam_hand": return ExamBridge.ReadExamHand();
                 case "exam_forecast": return ExamBridge.ReadExamForecast();
@@ -213,6 +214,7 @@ namespace GakumasPilotBridge
                 case "produce_event_choose": return Msg(ProduceBridge.ProduceEventChoose(Int(p, "index", 1)));
                 case "produce_reward_action": return Msg(ProduceBridge.ProduceRewardAction(Str(p, "action", "select"), Int(p, "index", 0)));
                 case "produce_advance": return Msg(ProduceBridge.ProduceAdvance());
+                case "produce_live_action": return ProduceLiveBridge.Act(p);
                 case "produce_shop_buy": return Msg(ProduceBridge.ProduceShopBuy(Int(p, "index", 0)));
                 case "produce_shop_reroll": return Msg(ProduceBridge.ProduceShopReroll());
                 case "produce_shop_exit": return Msg(ProduceBridge.ProduceShopExit());

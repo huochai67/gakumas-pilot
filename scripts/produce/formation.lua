@@ -112,6 +112,7 @@ function M.run(cfg, result, allow_start)
                 if not ps or not ps.inProgress then return end
                 if ps.produceId ~= produce or ps.idolCardId ~= idol then return fail("实际开局与目标不符") end
                 if pilot.read.account().ap ~= f.ap - f.apCost then return end
+                result.startedState = ps
                 result.started, result.stage, result.message = true, "in_progress", "已完成编成并开始培育"
                 return result
             end, 30000)

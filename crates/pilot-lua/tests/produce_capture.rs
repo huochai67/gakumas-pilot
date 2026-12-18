@@ -283,6 +283,102 @@ async fn change_card_requires_matching_preview_before_one_confirmation() {
 }
 
 #[tokio::test]
+async fn final_live_reveals_hidden_controls_and_waits_for_the_same_performance_to_end() {
+    collect(
+        r#"
+        local run=require("produce.run_produce")
+        local now,mode,ops,reason
+        pilot.recover=function() end
+        pilot.state=function()
+            if now>=1750 and (mode=="interface" or mode=="wrong_layer") then
+                return {screen="",layersActive=true,sheetReady=true,
+                    topLayer=mode=="interface" and "SimpleSheetPresenter" or "ErrorSheetPresenter"}
+            end
+            return {screen="",topLayer="(none)",loading=mode=="loading" and now<1250}
+        end
+        pilot.read.produce_state=function() return {inProgress=true} end
+        pilot.read.find=function(p)
+            assert(p.pattern=="TapToStart")
+            return {matches={{active=mode=="loading" and now>=500 and now<1250}}}
+        end
+        pilot.time.monotonic_ms=function() return now end
+        pilot.wait.change=function(ms)
+            if mode=="cancel" then error("cancelled") end
+            now=now+ms
+        end
+        pilot.act.click_path=function(p)
+            assert(mode=="loading" and p.path=="FrontCanvas/Button" and p.expectedLayer=="(none)" and now==500)
+            ops[#ops+1]="start"
+            return {status="requested"}
+        end
+        pilot.act.sheet_confirm=function() error("unexpected generic confirmation") end
+        pilot.handoff=function(kind,why)
+            assert(kind=="produce_live_stalled" and not reason)
+            reason=why
+        end
+        local function controls(phase,id,sheet)
+            return {phase=phase,sceneId=id or 42,sheetId=sheet or 0,
+                layer=sheet and "SimpleSheetPresenter" or "(none)"}
+        end
+        pilot.read.produce_live_state=function()
+            if mode=="foreign" then return controls("confirm",42,1) end
+            if mode=="unsupported" then return controls("unsupported") end
+            if mode=="visible" then return controls(now<750 and "skip" or "inactive") end
+            if mode=="race" and now==0 then return controls("skip") end
+            if mode=="hidden" or now<500 then return controls("show") end
+            if mode=="changed" then return controls("skip",43) end
+            if now<1000 then return controls("waiting") end
+            if now<1750 or mode=="stuck" then return controls("skip") end
+            if mode=="unknown" then return controls("blocked",42,5) end
+            if mode=="replaced" and now>=2000 then return controls("confirm",42,7) end
+            if now<2750 and (mode=="interface" or mode=="wrong_layer") then
+                return {phase="confirm",sceneId=42,sheetId=-3090918,layer="IScreenLayer"}
+            end
+            if now<2750 then return controls("confirm",42,6) end
+            return controls("inactive")
+        end
+        pilot.act.produce_live_action=function(p)
+            assert(p.sceneId==42)
+            if p.op=="confirm" and mode=="interface" then
+                assert(p.expectedLayer=="IScreenLayer" and p.sheetId==-3090918)
+            elseif p.op=="confirm" then
+                assert(p.expectedLayer=="SimpleSheetPresenter" and p.sheetId==6)
+            else
+                assert(p.expectedLayer=="(none)" and p.sheetId==0)
+            end
+            ops[#ops+1]=p.op
+            if mode=="race" and now==0 then return {status="pending"} end
+            if mode=="rejected" then return {status="blocked",message="live control changed"} end
+            return {status="requested",message="delivered"}
+        end
+        local function test(case,expected)
+            now,mode,ops,reason=0,case,{},nil
+            run.run({args={maxProduceTicks=1,recordDeckDecisions=false}})
+            assert(table.concat(ops,",")==expected,case.." "..table.concat(ops,","))
+            return reason
+        end
+        assert(not test("loading","start") and now>=1250)
+        assert(not test("normal","show,skip,confirm") and now>=2750)
+        assert(not test("interface","show,skip,confirm") and now>=2750)
+        assert(test("wrong_layer","show,skip"))
+        assert(not test("visible","skip") and now>=750)
+        assert(not test("race","skip,show,skip,confirm"))
+        assert(test("changed","show"))
+        assert(test("unknown","show,skip"))
+        assert(test("foreign",""))
+        assert(test("unsupported",""))
+        assert(test("replaced","show,skip,confirm"))
+        assert(test("rejected","show")=="live control changed")
+        assert(test("hidden","show") and now==15000)
+        assert(test("stuck","show,skip") and now==15000)
+        local ok,err=pcall(test,"cancel","show")
+        assert(not ok and err:find("cancelled") and #ops==1)
+    "#,
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn hif_custom_item_waits_for_inventory_and_never_replays_receive() {
     collect(
         r#"

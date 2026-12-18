@@ -31,6 +31,62 @@ local function has_active_node(pattern)
     return false
 end
 
+-- A Live runs outside the regular screen stack. Its controls can remain
+-- active in the hierarchy for the whole song, even while invisible.
+local function skip_live()
+    local first = pilot.read.produce_live_state()
+    if first.phase == "inactive" then return false end
+    local sent, failure = {}, nil
+    local function stop(reason)
+        failure = reason
+        return true
+    end
+    local finished = ui.wait_until(function()
+        local live = pilot.read.produce_live_state()
+        local op = live.phase
+        if op == "inactive" then return true end
+        if live.sceneId ~= first.sceneId then return stop("Live 场景已切换") end
+        if op == "waiting" then return end
+        if op == "confirm" then
+            if not sent.skip or not live.sheetId or live.sheetId == 0
+                or (sent.confirm and sent.confirm ~= live.sheetId) then
+                return stop("无法确认 Live 跳过弹窗的来源")
+            end
+            if sent.confirm then return end
+            -- The first Live bridge reports the interface name even after it
+            -- verifies the end prompt. Check the concrete foreground separately.
+            -- Echo the original token and IDs for the bridge's atomic recheck.
+            if live.layer == "IScreenLayer" then
+                local st = pilot.state()
+                if st.topLayer ~= "SimpleSheetPresenter" or not st.layersActive or st.errorSheetActive then
+                    return stop("Live 结束确认弹窗已变化")
+                end
+                if st.loading or not st.sheetReady then return end
+            elseif live.layer ~= "SimpleSheetPresenter" then
+                return stop("无法确认 Live 跳过弹窗的来源")
+            end
+        elseif op == "skip" or op == "show" then
+            if live.layer ~= "(none)" then return stop("Live 控件被遮挡") end
+            if sent.skip or sent[op] then return end
+        else
+            return stop("无法自动跳过 Live：" .. tostring(op) .. " / " .. tostring(live.layer))
+        end
+        local reply = pilot.act.produce_live_action({
+            op = op, sceneId = live.sceneId, sheetId = live.sheetId, expectedLayer = live.layer,
+        })
+        if ui.requested(reply) then
+            sent[op] = op == "confirm" and live.sheetId or true
+            pilot.log("[produce] Live " .. op .. " -> " .. tostring(reply.message))
+        elseif reply.status ~= "pending" then
+            return stop(reply.message or reply.status)
+        end
+    end, 15000, "Live 结束")
+    if failure or not finished then
+        pilot.handoff("produce_live_stalled", failure or "未确认 Live 结束，请手动处理")
+    end
+    return true
+end
+
 -- H.I.F displays several bonus pages above the audition result. The underlying
 -- GoButton stays in the hierarchy even when it cannot receive input.
 local rewardAnimations = {
@@ -204,7 +260,7 @@ function M.run(ctx)
     local hifRounds = {}
     local intervalClosed = false
     local stepsChosen = 0
-    local autoStarted = false
+    local started = false
     local stallCount = 0
     local blockedTicks = 0
     local sameAdvSkipCount = 0
@@ -250,17 +306,33 @@ function M.run(ctx)
         pilot.recover()
 
         local st = pilot.state()
+        -- The Live scene has no regular screen presenter in the game snapshot.
+        local live_scene = st.screen == "" or st.screen == "Live"
+        local tap_to_start
         if st.loading then
-            -- LiveLoading(Clone) sits inside LoadingCanvas while waiting for "TAP TO START"!
-            if has_active_node("TapToStart") then
+            -- TAP TO START can appear after loading begins, and loading won't
+            -- finish until the player taps. Wake on either condition.
+            tap_to_start = ui.wait_until(function()
+                local current = pilot.state()
+                if not current.loading or current.errorSheetActive then return "changed" end
+                if not current.layersActive and has_active_node("TapToStart") then return true end
+            end, 12000)
+            if tap_to_start ~= true then goto continue_tick end
+        elseif live_scene and not st.layersActive and not st.errorSheetActive then
+            tap_to_start = has_active_node("TapToStart")
+        end
+        if tap_to_start then
+            -- LiveLoading can still own the foreground while Unity reports loading.
+            local ok, reply = ui.click("FrontCanvas/Button", "(none)")
+            if ok then
                 stallCount = 0
-                pilot.log("[produce] LiveLoading TAP TO START detected -> clicking FrontCanvas/Button")
-                pilot.act.click_path({ path = "FrontCanvas/Button" })
-                pilot.sleep(1000)
-                goto continue_tick
+                if not ui.wait_until(function() return not has_active_node("TapToStart") end, 10000) then
+                    pilot.handoff("produce_live_loading", "Live 开始画面未关闭")
+                end
+            else
+                record_stall(st, tick, reply.message)
             end
-            pcall(function() pilot.wait.loading_done(12000) end)
-            goto continue_tick -- the layer underneath the loading screen may have changed
+            goto continue_tick
         end
         if st.errorSheetActive then
             -- Recovery may have returned from a handoff without clearing the error.
@@ -272,6 +344,12 @@ function M.run(ctx)
             local result = settlement.finish(trace, ps0, false, cfg, advance_reward_animation)
             result.stepsChosen, result.examsPlayed = stepsChosen, examsPlayed
             return result
+        end
+
+        -- Own the skip prompt before the generic story sheet handler.
+        if live_scene and skip_live() then
+            stallCount = 0
+            goto continue_tick
         end
 
         -- All three presenters use the same card grid. The screen behind it
@@ -471,27 +549,6 @@ function M.run(ctx)
         end
         trace.briefing = nil
 
-        -- 1c. Final Victory Live Concert cutscene -> tap TAP TO START if on LiveLoading, then skip via LiveControllButtons/SkipButton
-        if has_active_node("TapToStart") then
-            stallCount = 0
-            pilot.log("[produce] LiveLoading TAP TO START -> clicking FrontCanvas/Button")
-            pilot.act.click_path({ path = "FrontCanvas/Button" })
-            pilot.sleep(1000)
-            goto continue_tick
-        end
-        if has_active_node("LiveControllButtons") then
-            stallCount = 0
-            pilot.log("[produce] Live performance detected -> skipping via LiveControllButtons/SkipButton")
-            pilot.act.click_path({ path = "LiveHorizontalRoot/Root/UICanvasGroup/LiveOverlayContent/LiveControllButtons/SkipButton" })
-            pilot.sleep(700)
-            local stLive = pilot.state()
-            if stLive.layersActive and stLive.topLayer and (stLive.topLayer:find("SkipConfirm") or stLive.topLayer:find("SimpleSheet")) then
-                dialog.confirm(stLive.topLayer)
-                pilot.sleep(800)
-            end
-            goto continue_tick
-        end
-
         -- 1d. Final Produce Evaluation & Result / Memory Generation sequence
         if st.screen == "ProduceEvaluate" then
             trace:settlement(st.screen)
@@ -653,7 +710,7 @@ function M.run(ctx)
             }
         end
         if not ps or not ps.inProgress then
-            if stepsChosen == 0 and examsPlayed == 0 and not autoStarted then
+            if stepsChosen == 0 and examsPlayed == 0 and not started then
                 pilot.log("[produce] no active produce run -> running scenario & idol selection")
                 local prep_res = prepare.run(cfg, true)
                 if not prep_res or not prep_res.ok then
@@ -669,10 +726,23 @@ function M.run(ctx)
                     }
                 end
                 pilot.log("[produce] " .. tostring(prep_res.message))
-                if prep_res.started then
-                    autoStarted = true
-                else
+                local opening = prep_res.startedState
+                if not prep_res.started then
                     pilot.handoff("produce_prepare_ready", prep_res.handoff)
+                    opening = pilot.read.produce_state()
+                end
+                -- At launch the game may still report the previous Finished
+                -- run. Pin settlement to this opening, never to the result page.
+                if prep_res.started or (opening and opening.inProgress) then
+                    if is_produce_state_error(opening) or not opening.inProgress
+                        or type(opening.produceId) ~= "string" or opening.produceId == ""
+                        or type(opening.idolCardId) ~= "string" or opening.idolCardId == "" then
+                        local reason = "无法核对本局培育对象，未重复开局"
+                        trace:finish("incomplete", reason)
+                        return {ok=false, completed=false, stage="prepare", error=reason, message=reason}
+                    end
+                    started, ps0 = true, opening
+                    cfg = config.resolve(args, opening)
                 end
                 stallCount = 0
                 goto continue_tick

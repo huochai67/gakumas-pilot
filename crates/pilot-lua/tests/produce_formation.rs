@@ -11,7 +11,7 @@ fn opening_uses_only_verified_recommendations_and_starts_once() {
         .set("path", scripts.to_str().unwrap())
         .unwrap();
     lua.load(r#"
-        local now, f, calls, sent, started, test
+        local now, f, calls, sent, started, test, home, atResult
         local function empty() return {} end
         pilot = {
             log = empty, warn = empty, recover = empty,
@@ -21,11 +21,22 @@ fn opening_uses_only_verified_recommendations_and_starts_once() {
                 if test=="cancel" then error("cancelled") end
                 now = now + ms
             end},
-            state = function() return {screen="ProduceSupportCardSelect"} end,
+            state = function()
+                if home then return {screen="home"} end
+                if started and now>=started+750 then
+                    atResult=true
+                    return {screen="ProduceResultLast"}
+                end
+                return {screen="ProduceSupportCardSelect"}
+            end,
             read = { exam_state=empty, exam_result=empty, produce_cards=empty, produce_event=empty,
                 produce_shop=empty, produce_outing=empty, produce_reward=empty, find=empty,
                 account=function() return {ap = test == "wrong_ap" and 40 or 20} end,
                 produce_state=function()
+                    if not started then return {inProgress=false,status="Finished",produceId="previous",idolCardId="i"} end
+                    if atResult then
+                        return {inProgress=false,status="Finished",produceId=test=="switch" and "previous" or "p",idolCardId="i"}
+                    end
                     local active = started and now >= started + 750
                     return {inProgress=active, produceId="p", idolCardId=test=="wrong_run" and "other" or "i"}
                 end,
@@ -82,14 +93,16 @@ fn opening_uses_only_verified_recommendations_and_starts_once() {
         assert(override.autoSelectSupportCards and not override.autoSelectMemoryCards and saved.autoSelectMemoryCards)
 
         local function scenario(case, support, memory, stage)
-            now,calls,sent,started,test=0,{},nil,nil,case
+            now,calls,sent,started,test,home,atResult=0,{},nil,nil,case,false,false
             f={stage=stage or "support_select",produceId="p",idolCardId=case=="wrong" and "x" or "i",
                 support="s",memory="m",supportRecommended=case~="manual_deck",memoryRecommended=true,
                 layer="(none)",guard="g",ap=40,apCost=20,
                 canAuto=true,canNext=true,canContinue=true,canStart=true}
             local args={autoSelectSupportCards=support,autoSelectMemoryCards=memory,produceId="p",
                 targetIdolCardId="i",maxProduceTicks=1,recordDeckDecisions=false}
-            if case=="prepare" or case=="loop" then
+            local throughResult = case=="settle" or case=="switch"
+            if case=="prepare" or case=="loop" or throughResult then
+                if throughResult then args.maxProduceTicks=2 end
                 if case=="prepare" then args.mode="prepare" end
                 return run.run({args=args})
             end
@@ -106,6 +119,17 @@ fn opening_uses_only_verified_recommendations_and_starts_once() {
         assert(not scenario("manual_deck",true,true,"start_confirm").ok and #calls==0)
         assert(scenario("loop",true,true).ok and started and now>=started+750)
         assert(table.concat(calls,",")=="auto,next,auto,next,continue_without_rental,start")
+        local complete="ScreenHeaderFooterCanvas/ContentArea/InfoUIRoot/BottomRoot/Button/ProduceCompleteButton"
+        pilot.read.layout=function()
+            return {nodes={{path=complete,active=true,clickable=true,interactable=true}}}
+        end
+        pilot.act.click_path=function(p)
+            assert(p.path==complete and p.expectedLayer=="(none)" and not home and test=="settle")
+            home=true
+            return {status="requested"}
+        end
+        assert(scenario("settle",true,true).completed and home)
+        assert(scenario("switch",true,true).error=="培育对象已变化" and not home)
         for case,count in pairs({wrong=0,wrong_layer=2,changed=1,changed_later=2,timeout=1,
             stale=1,failed=1,blocked=1,boost=5,low_ap=5,manual_change=5,wrong_ap=6,wrong_run=6}) do
             local out = scenario(case,true,true)

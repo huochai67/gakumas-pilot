@@ -436,6 +436,7 @@
 ---@field produce_catalog fun(): table
 ---@field produce_prepare_state fun(params?: {includeFormation?: boolean}): {supportSelectOpen:boolean, memorySelectOpen:boolean, startConfirmOpen:boolean, formation?:ProduceFormation, [string]:any}
 ---@field produce_drink_max fun(): table
+---@field produce_live_state fun(): {phase:"inactive"|"waiting"|"show"|"skip"|"confirm"|"blocked"|"unsupported", sceneId:integer, sheetId:integer, layer:string}
 ---@field produce_state fun(params?: { includeDeckContext?: boolean, includeDeckForecast?: boolean, includeEvaluation?: boolean }): table
 ---@field produce_schedule fun(): table
 ---@field produce_options fun(): table
@@ -488,6 +489,7 @@
 ---@field produce_event_choose fun(params: { index: integer, planning?: table }): table
 ---@field produce_reward_action fun(params: { action: string, index?: integer }): table
 ---@field produce_advance fun(): table
+---@field produce_live_action fun(params: {op:"show"|"skip"|"confirm", sceneId:integer, sheetId:integer, expectedLayer:string}): ActionResult
 ---@field produce_shop_buy fun(params: { index: integer }): table
 ---@field produce_shop_reroll fun(): table
 ---@field produce_shop_exit fun(): table

@@ -426,6 +426,7 @@ impl TraceInner {
                     | "produce_select_scenario"
                     | "produce_select_idol"
                     | "produce_formation"
+                    | "produce_live_action"
                     | "exam_select_cards"
             )
         {
