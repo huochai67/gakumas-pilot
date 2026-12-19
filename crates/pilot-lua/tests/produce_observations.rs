@@ -672,6 +672,46 @@ async fn training_exhausts_recipes_then_switches_cards_and_keeps_the_last_target
 }
 
 #[tokio::test]
+async fn hidden_story_menu_after_an_outing_stalls_without_replaying_or_tapping() {
+    let rows = capture("hidden_story_menu", r#"
+        local run = require('produce.run_produce')
+        pilot.sleep=function() end
+        pilot.recover=function() end
+        local state=pilot.state
+        pilot.state=function()
+            local s=state()
+            s.screen='ScheduleEvent'
+            return s
+        end
+        pilot.read.produce_state=function()
+            return {inProgress=true,stepNumber=11,status='AfterStepIdolCardEvent',stepType='EventActivity'}
+        end
+        pilot.read.produce_event=function()
+            return {active=true,isEventExecuted=true,choicesReady=false,eventId='outing'}
+        end
+        for _,key in ipairs({'find','exam_state','exam_result','produce_reward','produce_shop',
+                             'produce_outing','produce_cards','produce_options'}) do
+            pilot.read[key]=function() return {} end
+        end
+        local hidden='story skip: blocked: CanvasGroup(VerticalAdvMenu)'
+        local message, handoffs='story skip: blocked: CampusBlocking',0
+        pilot.act.produce_advance=function() return {message=message} end
+        pilot.act.tap_at=function() error('blocked input') end
+        pilot.handoff=function(kind,detail)
+            assert(kind=='produce_stalled' and detail:find(hidden,1,true))
+            handoffs=handoffs+1
+        end
+        run.run({args={maxProduceTicks=20}})
+        assert(handoffs==0)
+        message=hidden
+        run.run({args={maxProduceTicks=20}})
+        assert(handoffs==1)
+        return true
+    "#).await;
+    assert!(rows.iter().all(|r| r["method"] == "state"));
+}
+
+#[tokio::test]
 async fn schedule_exchange_waits_for_the_result_to_close_and_records_the_changed_card() {
     let rows = capture("schedule_exchange", r#"
         local run = require('produce.run_produce')

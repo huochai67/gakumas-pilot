@@ -3854,8 +3854,9 @@ namespace GakumasPilotBridge
                 if (GameActions.FindTarget("ProduceCardDifferenceView(Clone)/ScreenButton") != null)
                     return "card change: " + GameActions.InvokeButtonCallback("ProduceCardDifferenceView(Clone)/ScreenButton").message;
 
-                // A completed event may leave a line waiting with its skip menu
-                // hidden. Use only the foreground event's own message timeline.
+                // An outing can still be showing its last line after progress
+                // has moved to a support or idol card event. Advance only the
+                // completed outing's own timeline, never the queued event.
                 var eventPage = GameReaders.TopScreen()?.TryCast<Campus.InGame.Schedule.ScheduleEventScreenPresenter>();
                 var eventModel = eventPage?._model;
                 var story = eventPage?._advPresenter?.Engine;
@@ -3864,7 +3865,11 @@ namespace GakumasPilotBridge
                 if (eventModel != null && eventModel.IsEventExecuted && timeline != null
                     && !timeline.IsChoiceLoop && !timeline.IsCompleted && story.UI != null
                     && (story.UI.IsWait || timeline.IsWaiting)
-                    && progress != null && progress.Status == ProduceProgressStatus.SelectNextStep
+                    && progress != null && progress.IsInProgress
+                    && (progress.Status == ProduceProgressStatus.SelectNextStep
+                        || (progress.StepType == ProduceStepType.EventActivity && !progress.InProgressStep
+                            && (progress.Status == ProduceProgressStatus.AfterStepSupportCardEvent
+                                || progress.Status == ProduceProgressStatus.AfterStepIdolCardEvent)))
                     && progress.StepId == eventModel.StepEventDetailId && !string.IsNullOrEmpty(progress.StepId)
                     && Campus.Common.ScreenLayerManager.Instance != null
                     && Campus.Common.ScreenLayerManager.Instance.GetTopLayer() == null

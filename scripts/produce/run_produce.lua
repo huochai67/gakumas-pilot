@@ -894,6 +894,12 @@ function M.run(ctx)
             -- May appear after the foreground check. Don't mistake a callback
             -- (including one on an inactive prefab) for progress.
             record_stall(st, tick, msg)
+        elseif st.screen == "ScheduleEvent" and ev and ev.isEventExecuted
+            and msg:find("story skip: blocked: CanvasGroup(VerticalAdvMenu)", 1, true) then
+            -- A hidden skip menu after a completed event isn't a loading screen.
+            -- Use the normal stall limit and keep the rejection for handoff.
+            sameAdvSkipCount, blockedTicks = 0, 0
+            record_stall(st, tick, msg)
         elseif msg:find("blocked:", 1, true) then
             -- Screen is currently covered by CampusBlocking / Loading (e.g. ExamResult CompleteResultAsync).
             -- Wait passively instead of double-clicking behind the blocker (which triggers Error 1001).
