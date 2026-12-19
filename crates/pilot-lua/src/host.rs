@@ -2077,6 +2077,69 @@ return M
     }
 
     #[test]
+    fn lesson_cost_prefers_the_schedule_then_configuration() {
+        let lua = Lua::new();
+        configure_package_path(&lua, &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts")).unwrap();
+        lua.load(r#"
+            local planner=require("produce.planner")
+            local cfg=require("produce.config").resolve({lessonStaminaCost=3,spLessonStaminaCost=9},nil,{})
+            local ps={stamina=30,maxStamina=35,pendingStepNumber=4,staminaReduceRatePermil=1000}
+            local function cost(step,quoted)
+                local opts={cells={{stepType=step,kind="lesson",selectable=true}}}
+                local sched={days={{stepNumber=4,lessonRewards={[step]={vocal=120,staminaCost=quoted}}}}}
+                local plan=planner.plan_dp(ps,opts,sched,cfg)
+                assert(plan.projectedStats.vocal==120)
+                return -plan.candidates[1].deltaStamina
+            end
+            assert(cost("LegendLessonVocalSp",7)==7)
+            assert(cost("SelfLessonVocalNormal",5)==5)
+            assert(cost("OpenLessonVocalSp",0)==0)
+            assert(cost("LessonVocalNormal")==6)
+            assert(cost("LegendLessonVocalSp")==18)
+            cfg.spLessonStaminaCost=0
+            assert(cost("LegendLessonVocalSp")==0)
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn planner_reads_live_bonus_conditions_and_zero_recovery() {
+        let lua = Lua::new();
+        configure_package_path(&lua, &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts")).unwrap();
+        lua.load(r#"
+            local planner = require("produce.planner")
+            local ps = {stamina=23,maxStamina=32,pendingStepNumber=1,
+                vocal=601,dance=503,visual=450,beforeAuditionRefreshRecoveryPermil=700}
+            local reward = {vocal=24,staminaCost=3,bonuses={
+                {key=1,remaining=1,condition="vocal-0625_0000",stat="Dance",amount=10},
+                {key=2,remaining=1,condition="stamina_ratio-0625_0000",stat="Visual",amount=25},
+                {key=3,remaining=1,condition="dance-0504_0000",stat="Visual",amount=30},
+                {key=4,remaining=1,condition="visual-0200_0600",stat="Dance",amount=99},
+                {key=5,remaining=1,condition="unknown-0010_0000",stat="Dance",amount=99},
+            }}
+            local schedule = {beforeAuditionRefreshRecoveryPermil=0,examStaminaThreshold=21,
+                days={{stepNumber=1,lessonRewards={LessonVocalSp=reward}},
+                    {stepNumber=2,stepTypes={"AuditionFinal|exam"}}}}
+            local opts = {selectableStepTypes={"LessonVocalSp"}}
+            local cfg = {preExamAutoRecoveryPermil=500,avoidLessonBelowStamina=21}
+            local dp = planner.plan_dp(ps,opts,schedule,cfg)
+            assert(dp.preExamAutoRecovery==0 and dp.plan[2].endStamina==20)
+            assert(dp.projectedStats.dance==513 and dp.projectedStats.visual==475)
+            schedule.examStaminaThreshold=19
+            local unchanged = planner.plan_dp(ps,opts,schedule,cfg)
+            assert(unchanged.value==dp.value and unchanged.dangerStamina==21)
+            cfg.avoidLessonBelowStamina=0
+            local lessRisk = planner.plan_dp(ps,opts,schedule,cfg)
+            assert(lessRisk.value>dp.value and lessRisk.dangerStamina==0)
+            ps.stamina=22
+            reward.bonuses[1].condition="vocal-0626_0000"
+            schedule.beforeAuditionRefreshRecoveryPermil=nil
+            local changed=planner.plan_dp(ps,opts,schedule,{})
+            assert(changed.preExamAutoRecovery==22 and changed.projectedStats.dance==503
+                and changed.projectedStats.visual==450)
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn event_choice_uses_future_lessons_and_counts_each_gain_once() {
         let lua = Lua::new();
         configure_package_path(&lua, &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts")).unwrap();
@@ -2135,7 +2198,7 @@ return M
                 rivals={{min=290000,max=309999}},scoreCurve={
                     {parameter=0,vocal=0,dance=0,visual=0},
                     {parameter=1000,vocal=1000,dance=1000,visual=1000}}}
-            local ctx={next=final,final=final,limits={Vocal=1000,Dance=1000,Visual=1000}}
+            local ctx={next=final,final=final,dangerStamina=10,limits={Vocal=1000,Dance=1000,Visual=1000}}
             local value=eval.build({produceId="produce-006"},{},ctx)
             local points,score,rank,mid=value(1000,1000,1000,10)
             assert(score==300000 and mid==nil and math.abs(rank-1.5)<0.001)

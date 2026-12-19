@@ -1,5 +1,6 @@
 -- Bounded forward search, replanned from live data at every schedule decision.
 local evaluation = require("produce.evaluation")
+local defaults = require("produce.config").defaults
 
 local M = {}
 
@@ -206,7 +207,7 @@ local function parse_future_day(d)
     }
 end
 
-local function resolve_exam_targets(ps, schedule)
+local function resolve_exam_targets(ps, schedule, dangerStamina)
     local nextT = schedule and schedule.nextExamTarget or nil
     local finalT = schedule and schedule.finalExamTarget or nil
 
@@ -258,6 +259,7 @@ local function resolve_exam_targets(ps, schedule)
         next = nextT,
         final = finalT,
         primary = primary,
+        dangerStamina = dangerStamina,
         -- This is the game's planning baseline, not a score multiplier.
         baseline = math.max(0, tonumber(upcoming and upcoming.parameterBaseLine) or 0),
         limits = {
@@ -312,9 +314,32 @@ local function bounded(x, limit)
     return clamp(x, 0, limit > 0 and limit or math.huge)
 end
 
+-- The bridge passes the condition suffix of the live ProduceTrigger ID.
+-- Decode only minimum-only conditions. Do not grant an unknown bonus.
+local function bonus_check(condition)
+    if condition == "" then return function() return true end end
+    if type(condition) ~= "string" then return end
+    local metric, raw = condition:match("^([a-z_]+)%-(%d+)_0000$")
+    local minimum = tonumber(raw)
+    if not minimum then return end
+    if metric == "vocal" then return function(vo) return vo >= minimum end end
+    if metric == "dance" then return function(_, da) return da >= minimum end end
+    if metric == "visual" then return function(_, _, vi) return vi >= minimum end end
+    if metric == "stamina_ratio" then
+        return function(_, _, _, hp, maxHp) return hp * 1000 >= minimum * maxHp end
+    end
+end
+
 local function prepare_gain(action, reward, ctx)
     action.reward = reward
     if reward then
+        if reward.bonuses then
+            -- Parse once per offer outside the beam, keeping snapshots serializable.
+            action.bonusChecks = {}
+            for i, bonus in ipairs(reward.bonuses) do
+                action.bonusChecks[i] = bonus_check(bonus.condition)
+            end
+        end
         local function adjusted(value, attr)
             value = value or 0
             if reward.includesGrowth == false and value > 0 then
@@ -361,17 +386,13 @@ end
 -- Limited support skills / P-items are counted per route, not per future week.
 -- All effects of a single activation share a key. The immutable byte string
 -- also keeps otherwise identical DP states with different charges distinct.
-local function apply_bonuses(bonuses, spent, vo, da, vi, hp, maxHp)
+local function apply_bonuses(action, spent, vo, da, vi, hp, maxHp)
     local nextSpent = spent
     local bv, bd, bi = 0, 0, 0
-    for _, b in ipairs(bonuses) do
-        local c = b.condition
+    for i, b in ipairs(action.reward.bonuses) do
+        local check = action.bonusChecks[i]
         local used = spent:byte(b.key) or 0
-        local matches = c == "" or (c == "stamina_ratio-0500_0000" and hp * 2 >= maxHp)
-            or (c == "vocal-0700_0000" and vo >= 700) or (c == "vocal-0400_0000" and vo >= 400)
-            or (c == "dance-0700_0000" and da >= 700) or (c == "dance-0400_0000" and da >= 400)
-            or (c == "visual-0700_0000" and vi >= 700) or (c == "visual-0400_0000" and vi >= 400)
-        if matches and (b.remaining == 0 or used < b.remaining) then
+        if check and check(vo, da, vi, hp, maxHp) and (b.remaining == 0 or used < b.remaining) then
             if b.stat == "Vocal" then bv = bv + b.amount
             elseif b.stat == "Dance" then bd = bd + b.amount
             elseif b.stat == "Visual" then bi = bi + b.amount end
@@ -489,18 +510,17 @@ function M.plan_dp(ps, opts, schedule, cfg)
     local base_rec_mult = math.max(0, (1000 + (ps.staminaRecoverRatePermil or 0)) / 1000)
     local cost_mult = math.max(0.2, (1000 + (ps.staminaReduceRatePermil or 0)) / 1000)
     local disableTurn = ps.staminaRecoverDisableTurn or 0
-    local refreshPermil = first_pos(schedule.refreshRecoveryPermil, ps.refreshRecoveryPermil)
-    if refreshPermil == 0 then refreshPermil = 500 end
-    local preExamAutoPermil = first_pos(schedule.beforeAuditionRefreshRecoveryPermil, ps.beforeAuditionRefreshRecoveryPermil)
-    if preExamAutoPermil == 0 then
-        if cfg.preExamAutoRecoveryPermil ~= nil then
-            preExamAutoPermil = tonumber(cfg.preExamAutoRecoveryPermil) or 0
-        else
-            preExamAutoPermil = 500
-        end
+    local function observed(key)
+        local v = tonumber(schedule[key])
+        if v and v >= 0 then return v end
+        v = tonumber(ps[key])
+        if v and v >= 0 then return v end
     end
+    local refreshPermil = observed("refreshRecoveryPermil") or 500
+    local preExamAutoPermil = observed("beforeAuditionRefreshRecoveryPermil")
+        or tonumber(cfg.preExamAutoRecoveryPermil) or defaults.preExamAutoRecoveryPermil
     local preExamAutoRec = round(S_max * (preExamAutoPermil / 1000) * base_rec_mult)
-    local avoidBelow = cfg.avoidLessonBelowStamina or 6
+    local avoidBelow = cfg.avoidLessonBelowStamina or defaults.avoidLessonBelowStamina
 
     local function make_exam_result(stepType)
         local examRec = (0 < disableTurn) and 0 or preExamAutoRec
@@ -762,11 +782,11 @@ function M.plan_dp(ps, opts, schedule, cfg)
     end
 
     -- 5. Terminal utility V_terminal(s): no artificial HP target; prioritize 0-refresh routes.
-    -- When `endsWithExam`, pre-exam automatic recovery (~50%) is applied on the exam transition.
+    -- Use the same script policy as the preview, after automatic recovery.
     local function V_terminal(s)
         if endsWithExam then
-            if s < 8 then
-                return -(8 - s) * 6.0
+            if s < avoidBelow then
+                return -(avoidBelow - s) * 6.0
             end
             return s * 0.1
         elseif noMoreSteps then
@@ -780,7 +800,7 @@ function M.plan_dp(ps, opts, schedule, cfg)
     end
 
     -- 6. Prepare per-action rewards once, not for every state in the beam.
-    local statCtx = resolve_exam_targets(ps, schedule)
+    local statCtx = resolve_exam_targets(ps, schedule, avoidBelow)
     local initVo = math.floor(ps.vocal or 0)
     local initDa = math.floor(ps.dance or 0)
     local initVi = math.floor(ps.visual or 0)
@@ -826,11 +846,11 @@ function M.plan_dp(ps, opts, schedule, cfg)
             outingGain = outing_gain(cfg.outingRecoveryPermil or 400),
             freeOutingGain = outing_gain(cfg.outingFreeRecoveryPermil or 250),
             presentGain = round((cfg.presentStaminaGain or 0) * rec_mult),
-            lessonNormalCost = round((cfg.lessonStaminaCost or 6) * cost_mult),
-            lessonSpCost = round((cfg.spLessonStaminaCost or 8) * cost_mult),
-            lessonSelfNormalCost = round((cfg.selfLessonStaminaCost or 6) * cost_mult),
-            lessonSelfSpCost = round((cfg.spSelfLessonStaminaCost or 8) * cost_mult),
-            eventSchoolCost = round((cfg.eventSchoolStaminaCost or 5) * cost_mult * schoolMult),
+            lessonNormalCost = round((cfg.lessonStaminaCost or defaults.lessonStaminaCost) * cost_mult),
+            lessonSpCost = round((cfg.spLessonStaminaCost or defaults.spLessonStaminaCost) * cost_mult),
+            lessonSelfNormalCost = round((cfg.selfLessonStaminaCost or defaults.selfLessonStaminaCost) * cost_mult),
+            lessonSelfSpCost = round((cfg.spSelfLessonStaminaCost or defaults.spSelfLessonStaminaCost) * cost_mult),
+            eventSchoolCost = round((cfg.eventSchoolStaminaCost or defaults.eventSchoolStaminaCost) * cost_mult * schoolMult),
             examRec = (t < disableTurn) and 0 or preExamAutoRec,
         }
     end
@@ -866,14 +886,17 @@ function M.plan_dp(ps, opts, schedule, cfg)
         elseif kind == "lesson" then
             local st = a.stepType or ""
             local cost
-            if st:find("SelfLesson") or st:find("Hard") then
+            -- The resolved reward already includes modifiers. Zero is a valid
+            -- cost. Card-play lessons without a fixed cost use the UI settings.
+            if reward and type(reward.staminaCost) == "number" and reward.staminaCost >= 0 then
+                cost = reward.staminaCost
+            elseif st:find("SelfLesson") then
                 cost = st:find("Sp") and dp.lessonSelfSpCost or dp.lessonSelfNormalCost
             elseif st:find("Sp") then
                 cost = dp.lessonSpCost
             else
                 cost = dp.lessonNormalCost
             end
-            cost = reward and reward.staminaCost or cost
             next_s = math.max(0, s - cost)
             if s < cost then
                 fraction = s / cost
@@ -922,7 +945,7 @@ function M.plan_dp(ps, opts, schedule, cfg)
             local lim = statCtx.limits
             vo, da, vi = vo + round(a.vo * fraction), da + round(a.da * fraction), vi + round(a.vi * fraction)
             if reward and reward.bonuses and fraction == 1 then
-                vo, da, vi, spent = apply_bonuses(reward.bonuses, spent, vo, da, vi, next_s, S_max)
+                vo, da, vi, spent = apply_bonuses(a, spent, vo, da, vi, next_s, S_max)
             end
             vo, da, vi = bounded(vo, lim.Vocal), bounded(da, lim.Dance), bounded(vi, lim.Visual)
         end

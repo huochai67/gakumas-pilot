@@ -83,6 +83,7 @@ function M.build(ps, schedule, ctx)
     local finalScore, midScore = predictor(final), predictor(mid)
     if (firstStar or hif) and not finalScore then return end
     local limits = ctx.limits
+    local threshold = ctx.dangerStamina
     local coefficient = (hif or qualifier) and 20 or (legend and 21 or 23)
     local function value(vo, da, vi, hp, voteCount, star)
         local stats = ((vo + da + vi) * coefficient) // 10
@@ -93,7 +94,7 @@ function M.build(ps, schedule, ctx)
             return stats + ((star or 0) * 135) // 10 - 2160
         end
         -- Only the imminent exam uses its projected post-recovery stamina.
-        local availability = hp and math.min(1, hp / math.max(1, schedule.examStaminaThreshold or 10)) or 1
+        local availability = hp and threshold and threshold > 0 and math.min(1, hp / threshold) or 1
         local score = finalScore(vo, da, vi, mid and 1 or availability)
         local previous = midScore and midScore(vo, da, vi, availability)
         if hif then

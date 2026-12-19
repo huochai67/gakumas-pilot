@@ -1,8 +1,6 @@
 -- 0-LLM Produce & Exam strategy configuration.
 -- Changes take effect on the next run.
 
-local pilot = require("pilot")
-
 local M = {}
 
 M.namespace = "produce.run"
@@ -136,10 +134,10 @@ M.schema = {
     },
     {
         key = "avoidLessonBelowStamina",
-        label = "避开课程的低体力警戒线",
+        label = "课程与考试体力警戒线",
         type = "integer",
         section = "体力与经济策略",
-        description = "低于该体力值时 DP 会大幅惩罚排课与高消耗授業，优先外出或休息。",
+        description = "低于该值时优先外出或休息。考前按自动回复后的体力判断，低于警戒线时下调考试估分。设为 0 可关闭警戒线。",
         default = 6,
         min = 0,
         max = 20,
@@ -221,6 +219,7 @@ M.schema = {
     {
         key = "lessonStaminaCost",
         label = "普通课程预计体力消耗",
+        description = "优先使用游戏返回的体力费用。仅在普通课程没有固定费用时采用此设置。",
         type = "integer",
         section = "体力与经济策略",
         default = 6,
@@ -231,6 +230,7 @@ M.schema = {
     {
         key = "spLessonStaminaCost",
         label = "SP 课程预计体力消耗",
+        description = "优先使用游戏返回的体力费用。仅在 SP 课程没有固定费用时采用此设置。",
         type = "integer",
         section = "体力与经济策略",
         default = 8,
@@ -302,16 +302,9 @@ M.defaults = {
     skipUnreadStory = true,
 
     -- Stamina management thresholds & zero-refresh DP parameters
-    avoidLessonBelowStamina = 6,
-    preExamAutoRecoveryPermil = 500,
     refreshPenalty = 12,
     dpHorizonDays = 10,
     dpBeamWidth = 64,
-    lessonStaminaCost = 6,
-    spLessonStaminaCost = 8,
-    selfLessonStaminaCost = 6,
-    spSelfLessonStaminaCost = 8,
-    eventSchoolStaminaCost = 5,
     outingRecoveryPermil = 400,
     outingFreeRecoveryPermil = 250,
     outingStaminaGain = 0,
@@ -349,12 +342,22 @@ M.defaults = {
     },
 }
 
+-- Share stamina defaults between the configuration form and offline planning.
+for _, field in ipairs(M.schema) do
+    if field.key:match("StaminaCost$") or field.key == "avoidLessonBelowStamina"
+        or field.key == "preExamAutoRecoveryPermil" then
+        M.defaults[field.key] = field.default
+    end
+end
+M.defaults.spSelfLessonStaminaCost = M.defaults.spLessonStaminaCost
+
 -- An explicit saved snapshot lets callers reproduce decisions without reading disk.
 function M.resolve(args, produceState, saved)
     local cfg = {}
     for k, v in pairs(M.defaults) do cfg[k] = v end
 
-    if saved == nil and pilot and pilot.config and pilot.config.read then
+    local pilot = saved == nil and require("pilot")
+    if pilot and pilot.config and pilot.config.read then
         local ok, s = pcall(pilot.config.read, M.namespace)
         if ok and type(s) == "table" then
             saved = s
