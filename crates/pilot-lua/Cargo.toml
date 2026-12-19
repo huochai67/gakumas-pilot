@@ -15,3 +15,6 @@ tokio.workspace = true
 tracing.workspace = true
 chrono.workspace = true
 notify.workspace = true
+
+[dev-dependencies]
+engine-core.workspace = true

@@ -335,7 +335,7 @@ function M.run(ctx)
             training = {}
             trace:checkpoint("before_customize")
         end
-        local handled, msg = handlers.handle_customize(cards, training)
+        local handled, msg = handlers.handle_customize(cards, training, cfg)
         if handled then
             stallCount = 0
             trace:checkpoint("customize", { phase = cards.customizePhase, message = msg,

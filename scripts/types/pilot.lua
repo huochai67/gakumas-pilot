@@ -504,18 +504,85 @@
 ---@field exam_end_turn fun(): table
 ---@field exam_select_cards fun(params: { indices?: integer[], selectorId?: integer, confirmSelection?: boolean, selectionGuard?: string, expectedLayer?: string, index?: integer, skipSelection?: boolean }): table
 
+---@class PilotArmScore
+---@field index? integer
+---@field mean number
+---@field utility number
+---@field rawMean number
+---@field rawStd number
+---@field deltaVsBest number
+---@field pairedSe number
+---@field samples integer
+---@field eliminatedAt? integer
+---@field guaranteed integer
+
+---@class PilotRerollEstimate
+---@field recommend boolean
+---@field utility number
+---@field rawMean number
+---@field advantage number
+---@field pairedSe number
+---@field samples integer
+---@field requiredAdvantage? number
+---@field scarcity? number
+
 ---@class PilotCardChoice
----@field index integer One-based reward slot, not an offset into scores.
+---@field action "take"|"skip"|"reroll"
+---@field index integer One-based reward slot (0 when action is "skip").
 ---@field cardId string
 ---@field upgradeCount integer
 ---@field samples integer
 ---@field elapsedMs number
----@field scores {index: integer, mean: number}[]
+---@field futureSlots? integer
+---@field eligibleFamilies? integer
+---@field earlyStopped? boolean
+---@field eliminatedArms? integer
+---@field totalWorldEvals? integer
+---@field scores PilotArmScore[]
+---@field skip? PilotArmScore
+---@field reroll? PilotRerollEstimate
+
+---@class PilotDeckMutationChoice
+---@field kind "reward"|"upgrade"|"delete"|"change"|"customize"|"shop"
+---@field action "take"|"select"|"customize"|"buy"|"skip"|"reroll"
+---@field index? integer
+---@field indices? integer[]
+---@field customizeIndex? integer
+---@field cardNumber? integer
+---@field cardId? string
+---@field resourceType? string
+---@field resourceId? string
+---@field upgradeCount? integer
+---@field price? integer
+---@field targetDeckIndex? integer
+---@field effectiveReservePP? integer
+---@field ppPenaltyPerPoint? number
+---@field futureSpendDays? integer
+---@field rankings? table[]
+---@field scores? PilotArmScore[]
+---@field skip? PilotArmScore
+---@field reroll? PilotRerollEstimate
+---@field samples integer
+---@field earlyStopped? boolean
+---@field eliminatedArms? integer
+---@field elapsedMs number
+
+---@class PilotMemoryEvaluation
+---@field bestIndex integer One-based index into input loadouts.
+---@field bestId string
+---@field rankings { index: integer, id: string, utility: number, examUtility: number, statRatingDelta: number, extraRatingBonus: number, utilityOffset: number, rawMean: number, rawStd: number, deltaVsBest: number, pairedSe: number, samples: integer, eliminatedAt?: integer }[]
+---@field rejected { index: integer, id: string, reason: string }[]
+---@field samples integer
+---@field earlyStopped boolean
+---@field eliminatedArms integer
+---@field elapsedMs number
 
 ---@class PilotSolver
 ---@field require_master fun() Raises if the local rules cannot be loaded.
 ---@field contest_simulate fun(req: ContestRequest): ContestResult
----@field choose_card fun(req: { state: table, offer: table }): PilotCardChoice
+---@field choose_card fun(req: { state: table, offer: table, options?: table }): PilotCardChoice
+---@field choose_deck_mutation fun(req: { kind: "reward"|"upgrade"|"delete"|"change"|"customize"|"shop", state: table, offer?: table, overlay?: table, shop?: table, cardNumber?: integer, card?: table, customizeOptions?: table[], allowSkip?: boolean, reservePP?: integer, ppPenaltyPerPoint?: number, includeServices?: boolean, options?: table }): PilotDeckMutationChoice
+---@field evaluate_memory_loadouts fun(req: { produceId: string, idolCardId: string, producerLevel?: integer, baseStats?: table, finalExam: table, baseDeck?: table[], items?: table[], supportCards?: table[], drinks?: table[], future?: string[], blocked?: string[], maxMemories?: integer, ratingWeight?: number, options?: table, loadouts: table[] }): PilotMemoryEvaluation
 ---@field solve_exam fun(req: { mode?: string, budgetMs?: integer, threads?: integer, openingJson?: table, obs?: table, loadout?: table }): table
 ---@field exam_session_reset fun()
 ---@field exam_session_info fun(): table

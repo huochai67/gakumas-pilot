@@ -749,7 +749,10 @@ impl PilotEngine {
 
     /// Evaluate before dispatch. No access to the exam session or the game
     /// from the worker, and no historical plan survives a master reload.
-    pub async fn choose_card(&self, request: Value) -> PilotResult<Value> {
+    async fn run_deck_worker<F>(&self, timeout_msg: &'static str, f: F) -> PilotResult<Value>
+    where
+        F: FnOnce(Arc<engine_core::Master>, Instant) -> PilotResult<Value> + Send + 'static,
+    {
         let start = Instant::now();
         let solve = async {
             if self.is_cancelled() {
@@ -757,15 +760,38 @@ impl PilotEngine {
             }
             self.ensure_master_loaded().await?;
             let master = self.master.master()?;
-            let result = tokio::task::spawn_blocking(move || deck::choose(master, request, start))
-                .await.map_err(|e| PilotError::Solver(format!("deck worker: {e}")))??;
+            let result = tokio::task::spawn_blocking(move || f(master, start))
+                .await
+                .map_err(|e| PilotError::Solver(format!("deck worker: {e}")))??;
             if self.is_cancelled() {
                 return Err(PilotError::Cancelled);
             }
             Ok(result)
         };
-        tokio::time::timeout_at((start + Duration::from_secs(10)).into(), solve).await
-            .map_err(|_| PilotError::Solver("card decision timed out".into()))?
+        tokio::time::timeout_at((start + Duration::from_secs(10)).into(), solve)
+            .await
+            .map_err(|_| PilotError::Solver(timeout_msg.into()))?
+    }
+
+    pub async fn choose_card(&self, request: Value) -> PilotResult<Value> {
+        self.run_deck_worker("card decision timed out", move |master, start| {
+            deck::choose(master, request, start)
+        })
+        .await
+    }
+
+    pub async fn choose_deck_mutation(&self, request: Value) -> PilotResult<Value> {
+        self.run_deck_worker("deck mutation decision timed out", move |master, start| {
+            deck::choose_mutation(master, request, start)
+        })
+        .await
+    }
+
+    pub async fn evaluate_memory_loadouts(&self, request: Value) -> PilotResult<Value> {
+        self.run_deck_worker("memory loadout evaluation timed out", move |master, start| {
+            deck::evaluate_memory_loadouts(master, request, start)
+        })
+        .await
     }
 
     pub async fn solve_exam(&self, req: ExamSolveRequest) -> PilotResult<ExamSolveResult> {

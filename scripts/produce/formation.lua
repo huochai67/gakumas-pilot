@@ -137,4 +137,144 @@ function M.run(cfg, result, allow_start)
     return ui.wait_until(advance, 45000) or fail("等待编成超时，请检查桥接插件及游戏画面：" .. stage .. "/" .. phase)
 end
 
+-- Offline-testable upstream memory-loadout validation, generation & evaluation.
+-- Separate from live UI formation clicks so callers and offline tools can rank
+-- 4-memory loadouts combining ability stat/rating bonuses + engine-deck skill evaluation.
+
+local function normalize_stat_bonus(src)
+    local b = type(src) == "table" and src or {}
+    return {
+        vocal = tonumber(b.vocal) or 0,
+        dance = tonumber(b.dance) or 0,
+        visual = tonumber(b.visual) or 0,
+        maxStamina = tonumber(b.maxStamina) or 0,
+    }
+end
+
+--- Validate one candidate memory loadout against slot and conflict constraints.
+--- Returns `true` or `false, reason`.
+function M.validate_memory_loadout(loadout, opts)
+    opts = opts or {}
+    if type(loadout) ~= "table" then return false, "loadout must be a table" end
+    local maxMemories = tonumber(opts.maxMemories) or 4
+    local memoryIds = loadout.memoryIds or {}
+    local memoryCards = loadout.memoryCards or {}
+    local conflictKeys = loadout.conflictKeys or {}
+    if #memoryIds > maxMemories then
+        return false, string.format("exceeds max memories (%d > %d)", #memoryIds, maxMemories)
+    end
+    if #memoryCards > maxMemories then
+        return false, string.format("exceeds max memory cards (%d > %d)", #memoryCards, maxMemories)
+    end
+    local seenIds = {}
+    for _, id in ipairs(memoryIds) do
+        if type(id) == "string" and id ~= "" then
+            if seenIds[id] then return false, "duplicate memoryId: " .. id end
+            seenIds[id] = true
+        end
+    end
+    local seenKeys = {}
+    for _, key in ipairs(conflictKeys) do
+        if type(key) == "string" and key ~= "" then
+            if seenKeys[key] then return false, "duplicate conflictKey: " .. key end
+            seenKeys[key] = true
+        end
+    end
+    return true
+end
+
+--- Build conflict-free K-memory loadouts (default K=4, capped at `maxLoadouts` <= 64)
+--- from a pool of candidate memories. Each memory entry may supply:
+--- `{ memoryId, conflictKey?, produceCard?, statBonus?, items?, extraRatingBonus? }`.
+function M.build_memory_loadouts(memories, opts)
+    opts = opts or {}
+    memories = memories or {}
+    local k = math.min(tonumber(opts.slots) or 4, #memories)
+    local maxLoadouts = math.min(tonumber(opts.maxLoadouts) or 64, 64)
+    if k <= 0 then return {} end
+
+    local out = {}
+    local chosen = {}
+    local usedIds = {}
+    local usedKeys = {}
+
+    local function combine(startIdx)
+        if #out >= maxLoadouts then return end
+        if #chosen == k then
+            local memoryIds, conflictKeys, memoryCards, items = {}, {}, {}, {}
+            local vo, da, vi, hp, extraRating = 0, 0, 0, 0, 0
+            for _, m in ipairs(chosen) do
+                if m.memoryId and m.memoryId ~= "" then memoryIds[#memoryIds + 1] = m.memoryId end
+                if m.conflictKey and m.conflictKey ~= "" then conflictKeys[#conflictKeys + 1] = m.conflictKey end
+                if type(m.produceCard) == "table" and m.produceCard.id and m.produceCard.id ~= "" then
+                    memoryCards[#memoryCards + 1] = m.produceCard
+                end
+                local sb = normalize_stat_bonus(m.statBonus)
+                vo = vo + sb.vocal
+                da = da + sb.dance
+                vi = vi + sb.visual
+                hp = hp + sb.maxStamina
+                extraRating = extraRating + (tonumber(m.extraRatingBonus) or 0)
+                for _, item in ipairs(m.items or {}) do
+                    items[#items + 1] = item
+                end
+            end
+            local id = (#memoryIds > 0) and table.concat(memoryIds, "+") or ("loadout-" .. tostring(#out + 1))
+            out[#out + 1] = {
+                id = id,
+                memoryIds = memoryIds,
+                conflictKeys = conflictKeys,
+                memoryCards = memoryCards,
+                statBonus = { vocal = vo, dance = da, visual = vi, maxStamina = hp },
+                items = items,
+                extraRatingBonus = extraRating,
+            }
+            return
+        end
+        local need = k - #chosen
+        for i = startIdx, #memories - need + 1 do
+            if #out >= maxLoadouts then return end
+            local m = memories[i]
+            local mid = m.memoryId
+            local ckey = m.conflictKey
+            if not (mid and mid ~= "" and usedIds[mid]) and not (ckey and ckey ~= "" and usedKeys[ckey]) then
+                if mid and mid ~= "" then usedIds[mid] = true end
+                if ckey and ckey ~= "" then usedKeys[ckey] = true end
+                chosen[#chosen + 1] = m
+                combine(i + 1)
+                chosen[#chosen] = nil
+                if mid and mid ~= "" then usedIds[mid] = nil end
+                if ckey and ckey ~= "" then usedKeys[ckey] = nil end
+            end
+        end
+    end
+
+    combine(1)
+    return out
+end
+
+--- Evaluate candidate memory loadouts using `pilot.solver.evaluate_memory_loadouts`.
+--- Accepts either pre-built `req.loadouts` or `req.memories` (built via `build_memory_loadouts`).
+function M.evaluate_memory_loadouts(req)
+    assert(type(req) == "table", "memory evaluation request must be a table")
+    local loadouts = req.loadouts
+    if not loadouts and type(req.memories) == "table" then
+        loadouts = M.build_memory_loadouts(req.memories, {
+            slots = req.maxMemories or 4,
+            maxLoadouts = req.maxLoadouts or 64,
+        })
+    end
+    assert(type(loadouts) == "table" and #loadouts > 0, "no candidate memory loadouts to evaluate")
+    local payload = {}
+    for k, v in pairs(req) do
+        if k ~= "memories" and k ~= "maxLoadouts" then payload[k] = v end
+    end
+    payload.loadouts = loadouts
+    local result = pilot.solver.evaluate_memory_loadouts(payload)
+    if type(result) == "table" and type(result.bestIndex) == "number" then
+        result.bestLoadout = loadouts[result.bestIndex]
+    end
+    return result
+end
+
 return M

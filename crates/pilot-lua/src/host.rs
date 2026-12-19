@@ -374,28 +374,48 @@ fn configure_package_path(lua: &Lua, scripts_dir: &Path) -> LuaResult<()> {
     Ok(())
 }
 
-// The only solver exposed in the offline VM. No read/action callbacks, live
-// session state or bridge lookup is needed to simulate a captured snapshot.
+// Offline-safe pure solvers. No read/action callbacks, live session state,
+// or bridge lookup is needed to simulate a captured snapshot or evaluate loadouts.
 fn contest_solver(lua: &Lua, engine: &Arc<PilotEngine>, offline: bool) -> LuaResult<Table> {
     let solver = lua.create_table()?;
-    let engine = Arc::clone(engine);
-    solver.set("contest_simulate", lua.create_async_function(move |lua, req: Table| {
-        let engine = Arc::clone(&engine);
-        async move {
-            // Pure previews never claim the engine. Once this VM simulates,
-            // its guard survives pcall, solver replacement and Lua collection.
-            if offline && lua.app_data_ref::<pilot_core::engine::RunningTask>().is_none() {
-                let task = engine.begin_local_task("offline").map_err(mlua::Error::external)?;
-                lua.set_app_data(task);
+    {
+        let engine = Arc::clone(engine);
+        solver.set("contest_simulate", lua.create_async_function(move |lua, req: Table| {
+            let engine = Arc::clone(&engine);
+            async move {
+                // Pure previews never claim the engine. Once this VM simulates,
+                // its guard survives pcall, solver replacement and Lua collection.
+                if offline && lua.app_data_ref::<pilot_core::engine::RunningTask>().is_none() {
+                    let task = engine.begin_local_task("offline").map_err(mlua::Error::external)?;
+                    lua.set_app_data(task);
+                }
+                if engine.is_cancelled() {
+                    return Err(mlua::Error::external(PilotError::Cancelled));
+                }
+                let request = serde_json::to_value(&req).map_err(mlua::Error::external)?;
+                let result = engine.contest_in_task(request).await.map_err(mlua::Error::external)?;
+                lua.to_value(&result)
             }
-            if engine.is_cancelled() {
-                return Err(mlua::Error::external(PilotError::Cancelled));
+        })?)?;
+    }
+    {
+        let engine = Arc::clone(engine);
+        solver.set("evaluate_memory_loadouts", lua.create_async_function(move |lua, req: Table| {
+            let engine = Arc::clone(&engine);
+            async move {
+                if offline && lua.app_data_ref::<pilot_core::engine::RunningTask>().is_none() {
+                    let task = engine.begin_local_task("offline").map_err(mlua::Error::external)?;
+                    lua.set_app_data(task);
+                }
+                if engine.is_cancelled() {
+                    return Err(mlua::Error::external(PilotError::Cancelled));
+                }
+                let request = serde_json::to_value(&req).map_err(mlua::Error::external)?;
+                let result = engine.evaluate_memory_loadouts(request).await.map_err(mlua::Error::external)?;
+                lua.to_value(&result)
             }
-            let request = serde_json::to_value(&req).map_err(mlua::Error::external)?;
-            let result = engine.contest_in_task(request).await.map_err(mlua::Error::external)?;
-            lua.to_value(&result)
-        }
-    })?)?;
+        })?)?;
+    }
     Ok(solver)
 }
 
@@ -758,6 +778,20 @@ fn build_pilot_module(
                 async move {
                     let request = serde_json::to_value(&req).map_err(mlua::Error::external)?;
                     let result = eng.choose_card(request).await.map_err(mlua::Error::external)?;
+                    lua.to_value(&result)
+                }
+            })?,
+        )?;
+    }
+    {
+        let eng = Arc::clone(&engine);
+        solver_tbl.set(
+            "choose_deck_mutation",
+            lua.create_async_function(move |lua, req: Table| {
+                let eng = Arc::clone(&eng);
+                async move {
+                    let request = serde_json::to_value(&req).map_err(mlua::Error::external)?;
+                    let result = eng.choose_deck_mutation(request).await.map_err(mlua::Error::external)?;
                     lua.to_value(&result)
                 }
             })?,
