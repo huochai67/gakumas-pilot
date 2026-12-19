@@ -764,7 +764,7 @@ namespace GakumasPilotBridge
                             sel.CardSelect(cell);
                         }
                     }
-                    else if (preview)
+                    else if (preview || (selectorId != 0 && GameReaders.DetectScreenState() == "ScheduleShop"))
                     {
                         grid.MoveScrollByHeadIndex(index);
                         return $"card select NOT confirmed: scrolling to card {index}";

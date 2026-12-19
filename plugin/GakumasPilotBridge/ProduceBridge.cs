@@ -3019,13 +3019,16 @@ namespace GakumasPilotBridge
             try
             {
                 if (GameReaders.DetectLoading()) return "SHOP_BUSY_LOADING";
-                var ps = UnityEngine.Object.FindObjectsOfType<Campus.InGame.Schedule.ScheduleShopScreenPresenter>();
-                if (ps == null || ps.Length == 0 || ps[0] == null || !ps[0].gameObject.activeInHierarchy)
+                if (GameReaders.GoNamedActive("ErrorSheet(Clone)")) return "SHOP_ERROR_SHEET_ACTIVE";
+                var topLayer = Campus.Common.ScreenLayerManager.Instance?.GetTopLayer();
+                if (topLayer != null)
+                    return $"SHOP_OVERLAY_ACTIVE: {PresenterUtil.GetIl2CppTypeName(topLayer)}";
+                var p = GameReaders.TopScreen()?.TryCast<Campus.InGame.Schedule.ScheduleShopScreenPresenter>();
+                if (p == null || !p.gameObject.activeInHierarchy)
                     return "no produce shop screen";
-                var p = ps[0];
-                var views = UnityEngine.Object.FindObjectsOfType<Campus.InGame.Schedule.ScheduleShopScreenView>();
-                var view = (views != null && views.Length > 0) ? views[0] : null;
-                if (view == null || view._rootCanvasGroup == null || !IsCanvasChainReady(view._rootCanvasGroup.transform))
+                var view = p._view;
+                if (view == null || !view.gameObject.activeInHierarchy || view._rootCanvasGroup == null
+                    || !IsCanvasChainReady(view._rootCanvasGroup.transform))
                     return "SHOP_VIEW_NOT_READY";
 
                 var model = p._model;
@@ -3038,20 +3041,54 @@ namespace GakumasPilotBridge
                 if (item.Lock) return $"SHOP_ITEM_LOCKED: {item.Name}";
                 if (model.InProgress) return "SHOP_ALREADY_IN_PROGRESS";
 
+                int price = 0;
+                try { price = item.GetCurrentPrice(); } catch { try { price = item.Price; } catch { } }
+                var prog = Campus.Common.User.UserDataManager.UserProduceProgress;
+                int pp = prog != null ? prog.ProducePoint : 0;
+                if (price > pp)
+                    return $"SHOP_BUY_DISABLED: insufficient PP (price={price}, pp={pp}) index={index0} pos={item.PositionNumber} name={item.Name}";
+
+                var btnList = view.ProductButtonList;
+                var prodBtn = (btnList != null && index0 < btnList.Length) ? btnList[index0] : null;
+                if (prodBtn != null)
+                {
+                    if (prodBtn._isSoldout) return $"SHOP_ALREADY_PURCHASED: {item.Name}";
+                    if (prodBtn._isLock) return $"SHOP_ITEM_LOCKED: {item.Name}";
+                    if (prodBtn._isExclude) return $"SHOP_BUY_DISABLED: excluded index={index0} pos={item.PositionNumber} name={item.Name}";
+                }
+
+                // CardUpgrade and CardDelete buttons directly open their card selector overlay
+                // on click instead of selecting into view.BuyButton (ExchangeButton).
+                bool isDirectService = item.ResourceType == ProduceResourceType.CardUpgrade
+                    || item.ResourceType == ProduceResourceType.CardDelete;
+                if (isDirectService)
+                {
+                    var svcBtn = prodBtn?.Button;
+                    if (svcBtn == null || !svcBtn.gameObject.activeInHierarchy || !svcBtn.IsEnabled || svcBtn.IsDisabled
+                        || !IsCanvasChainReady(svcBtn.transform))
+                        return $"SHOP_BUY_DISABLED: service button not ready index={index0} pos={item.PositionNumber} name={item.Name}";
+                    if (prodBtn != null && !prodBtn._canBuy)
+                        return $"SHOP_BUY_DISABLED: service unavailable (canBuy=false) index={index0} pos={item.PositionNumber} name={item.Name}";
+                    if (PresenterUtil.InvokeCampusButton(svcBtn, out var svcDetail))
+                        return $"produce shop buy clicked (service={item.ResourceType}, index={index0}, pos={item.PositionNumber}, name={item.Name}, via={svcDetail})";
+                    return $"SHOP_BUY_DISABLED: service button blocked ({svcDetail}) index={index0} pos={item.PositionNumber} name={item.Name}";
+                }
+
                 // Select via the real UI product button so the presenter's native click handler binds selection & BuyButton
                 bool clickedProductBtn = false;
                 string selectDetail = "";
                 try
                 {
-                    var btnList = view.ProductButtonList;
-                    if (btnList != null && index0 < btnList.Length && btnList[index0] != null && btnList[index0].Button != null)
+                    if (prodBtn?.Button != null)
                     {
-                        clickedProductBtn = PresenterUtil.InvokeCampusButton(btnList[index0].Button, out selectDetail);
+                        clickedProductBtn = PresenterUtil.InvokeCampusButton(prodBtn.Button, out selectDetail);
                     }
                 }
                 catch { }
                 if (!clickedProductBtn)
                 {
+                    if (selectDetail.StartsWith("blocked:", StringComparison.Ordinal))
+                        return $"SHOP_BUY_DISABLED: product button {selectDetail} index={index0} pos={item.PositionNumber} name={item.Name}";
                     p.SelectProduct(index0);
                     selectDetail = "SelectProduct(" + index0 + ")";
                 }
@@ -3082,6 +3119,11 @@ namespace GakumasPilotBridge
 
         internal static string ProduceShopExit()
         {
+            if (GameReaders.DetectLoading()) return "SHOP_EXIT_BUSY_LOADING";
+            if (GameReaders.GoNamedActive("ErrorSheet(Clone)")) return "SHOP_EXIT_ERROR_SHEET_ACTIVE";
+            var topLayer = Campus.Common.ScreenLayerManager.Instance?.GetTopLayer();
+            if (topLayer != null)
+                return $"SHOP_EXIT_OVERLAY_ACTIVE: {PresenterUtil.GetIl2CppTypeName(topLayer)}";
             var views = UnityEngine.Object.FindObjectsOfType<Campus.InGame.Schedule.ScheduleShopScreenView>();
             if (views != null && views.Length > 0 && views[0] != null && views[0].gameObject.activeInHierarchy)
             {
