@@ -1426,6 +1426,39 @@ mod tests {
             assert(run("blocked",true).error:match("IDOL_READY_TIMEOUT") and not clicked)
             assert(run("changed",true).error:match("IDOL_SELECT_NOT_APPLIED") and attempts == 2)
             assert(run("no_transition",true).error == "confirm_idol_timeout" and clicked)
+            local pilot=package.loaded.pilot
+            local closed=0
+            local layer="IdolCardSkinNewConfirmSheetPresenter"
+            local root="Canvas/UIContentArea/SheetMoveRoot/SheetRoot/"
+            local original=pilot.read.produce_prepare_state
+            pilot.read.produce_prepare_state=function()
+                if clicked and (closed==0 or now<closed+700) then
+                    return {idolSelectOpen=true,selectedProduceId="produce-006",
+                        selectedIdolCardId=mode=="wrong_card" and "changed" or id}
+                end
+                return original()
+            end
+            pilot.state=function()
+                if clicked and (closed==0 or now<closed+700) then
+                    return {screen="ProduceIdolSelect",topLayer=layer,sheetReady=true,layersActive=true}
+                end
+                return {loading=false}
+            end
+            pilot.read.layout=function()
+                return {nodes={
+                    {active=true,path=root.."Title",text="プロデュースアイドル変更"},
+                    {active=true,path=root.."Buttons/CancelButton",interactable=true,clickable=true},
+                    {active=true,path=root.."Buttons/CancelButton/ButtonRoot/Main/Text",
+                        text=mode=="wrong_label" and "切り替える" or "切り替えない"}}}
+            end
+            pilot.act.sheet_close=function(p)
+                assert(closed==0 and p.expectedLayer==layer)
+                closed=now
+                return {status="requested"}
+            end
+            assert(run("wrong_card",true).error=="skin_prompt" and closed==0)
+            assert(run("wrong_label",true).error=="skin_prompt" and closed==0)
+            assert(run("skin",true).stage=="support_select" and closed>0 and now>=closed+700)
         "#).exec().unwrap();
     }
 

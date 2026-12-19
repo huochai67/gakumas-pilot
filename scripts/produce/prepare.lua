@@ -91,6 +91,37 @@ local function scenario_matches_prepare(cfg, prep)
     return true
 end
 
+local skinLayer = "IdolCardSkinNewConfirmSheetPresenter"
+
+-- Keep the chosen version and song when the game offers an alternate skin.
+local function keep_idol_version(expected)
+    local root = "Canvas/UIContentArea/SheetMoveRoot/SheetRoot/"
+    local nodes = {}
+    for _, n in ipairs(pilot.read.layout().nodes) do
+        if n.active and n.path:sub(1, #root) == root then
+            local key = n.path:sub(#root+1)
+            if nodes[key] then return false, "切换偶像弹窗重叠" end
+            nodes[key] = n
+        end
+    end
+    local function text(key) return nodes[key] and nodes[key].text end
+    local cancel = nodes["Buttons/CancelButton"]
+    if text("Title") ~= "プロデュースアイドル変更"
+        or text("Buttons/CancelButton/ButtonRoot/Main/Text") ~= "切り替えない"
+        or not cancel or not cancel.clickable or not cancel.interactable then
+        return false, "无法确认保留当前偶像版本"
+    end
+    local p = pilot.read.produce_prepare_state()
+    local s = pilot.state()
+    if not p.idolSelectOpen or p.selectedIdolCardId ~= expected.selectedIdolCardId
+        or p.selectedProduceId ~= expected.selectedProduceId or s.screen ~= "ProduceIdolSelect"
+        or s.topLayer ~= skinLayer or not s.layersActive or not s.sheetReady or s.loading or s.errorSheetActive then
+        return false, "剧本、偶像或前台弹窗已变化"
+    end
+    local reply = pilot.act.sheet_close({expectedLayer=skinLayer})
+    return require("lib.ui").requested(reply), reply.message or reply.status
+end
+
 local function select_idol(cfg, want_card, want_char, confirm)
     -- Resolve auto-best only once. Confirmation is pinned to that exact instance's card ID.
     local selected, msg
@@ -303,11 +334,20 @@ function M.select_scenario_and_idol(cfg, opts)
 
     if confirm_idol then
         pilot.sleep(600)
-        local ok_next, prep_next = wait_for_prepare(function(p)
+        local declined, failure
+        local ok_next, prep_next = wait_for_prepare(function(p, st)
+            if st.topLayer == skinLayer then
+                if declined or not st.sheetReady or st.loading then return false end
+                local ok, why = keep_idol_version(after_prep)
+                if not ok then failure = why or "无法关闭切换偶像提示"; return true end
+                declined = true
+                return false
+            end
             return p.supportSelectOpen == true
                 or p.memorySelectOpen == true
                 or p.startConfirmOpen == true
         end, 12000)
+        if failure then return {ok=false, stage="select_idol", error="skin_prompt", message=failure} end
         local next_stage = (prep_next and prep_next.startConfirmOpen) and "start_confirm"
             or ((prep_next and prep_next.memorySelectOpen) and "memory_select"
                 or ((prep_next and prep_next.supportSelectOpen) and "support_select"
