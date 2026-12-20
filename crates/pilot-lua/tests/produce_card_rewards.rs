@@ -748,3 +748,251 @@ fn shop_upgrade_and_delete_services_handle_fade_scroll_confirm_and_abort_safely(
         assert(#bought == 1 and confirms == 0 and exitCalls == 0 and curPP == 200)
     "#);
 }
+
+#[test]
+fn pre_final_interval_shop_pp_refresh_buys_after_refresh_and_guards_stale_or_failed_refresh() {
+    run(r#"
+        local h = require('produce.handlers')
+        local warnings = {}
+        pilot.warn = function(m) warnings[#warnings+1] = tostring(m) end
+        pilot.wait.event = function() end
+        pilot.act.produce_advance = function() return {message='nothing to advance'} end
+        pilot.read.find = function() return {matches={}} end
+
+        -- H.I.F Main pre-final Interval shop: remaining has only AuditionFinal|exam -> future_spend_days == 0!
+        step, stepType = 8, 'Interval'
+        remaining = {['9']={'AuditionFinal|exam'}}
+        local origPs = pilot.read.produce_state
+        pilot.read.produce_state = function(opts)
+            local ps = origPs(opts)
+            ps.produceId = 'produce-008'
+            return ps
+        end
+
+        local curPP = 190
+        local refreshPrice = 50
+        local shelfVersion = 1
+        local itemsByVersion = {
+            [1] = {
+                {index=0, resourceType='ProduceCard', resourceId='weak_card', upgradeCount=0, price=80, purchased=false, locked=false, canBuy=true, isExclude=false, rarity='R'},
+                {index=1, resourceType='ProduceCard', resourceId='excluded_card', upgradeCount=0, price=40, purchased=false, locked=false, canBuy=false, isExclude=true, rarity='Ssr'},
+            },
+            [2] = {
+                {index=0, resourceType='ProduceCard', resourceId='ace_card', upgradeCount=1, price=90, purchased=false, locked=false, canBuy=true, isExclude=false, rarity='Ssr', name='Ace Card'},
+                {index=1, resourceType='ProduceDrink', resourceId='weak_drink', upgradeCount=0, price=120, purchased=false, locked=false, canBuy=true, isExclude=false, rarity='R'},
+            },
+        }
+        local function shopSnap()
+            local copy = {}
+            for i, it in ipairs(itemsByVersion[shelfVersion]) do
+                local c = {}
+                for k, v in pairs(it) do c[k] = v end
+                copy[i] = c
+            end
+            return {
+                shopScreenOpen = true,
+                shopKind = 'interval',
+                producePoint = curPP,
+                refreshAvailable = true,
+                refreshEnabled = true,
+                refreshReady = true,
+                refreshUsesProducePoint = true,
+                refreshPrice = refreshPrice,
+                refreshRemainCount = -1,
+                items = copy,
+            }
+        end
+
+        local topLayer, layersActive = '(none)', false
+        local bought, refreshes, confirms, exitConfirms = {}, {}, {}, 0
+        local mode = 'normal'
+        pilot.state = function()
+            return {screen='ScheduleInterval', layersActive=layersActive, topLayer=topLayer, sheetReady=true}
+        end
+        pilot.read.produce_shop = shopSnap
+        pilot.act.produce_shop_refresh = function(p)
+            refreshes[#refreshes+1] = p
+            assert(p.expectedPrice == refreshPrice and p.expectedPP == curPP and p.expectedShopKind == 'interval')
+            if mode == 'blocked' then
+                return {status='blocked', message='REROLL_DISABLED'}
+            end
+            layersActive, topLayer = true, 'ScheduleIntervalRerollConfirmSheetPresenter'
+            return {status='requested', message='interval shop reroll clicked'}
+        end
+        pilot.act.produce_shop_buy = function(p)
+            bought[#bought+1] = p.index
+            for _, it in ipairs(itemsByVersion[shelfVersion]) do
+                if it.index == p.index then
+                    it.purchased = true
+                    curPP = curPP - it.price
+                    layersActive, topLayer = true, 'ScheduleShopConfirmSheetPresenter'
+                    return {message='produce shop buy clicked'}
+                end
+            end
+            error('unexpected buy index')
+        end
+        pilot.act.produce_shop_exit = function()
+            layersActive, topLayer = true, 'ProduceShopEndWarningSheetPresenter'
+            return {status='requested'}
+        end
+        pilot.act.sheet_confirm = function(p)
+            if p.expectedLayer == 'ScheduleIntervalRerollConfirmSheetPresenter' then
+                assert(p.expectedPrice == refreshPrice and p.expectedPP == curPP)
+                confirms[#confirms+1] = p
+                if mode ~= 'stale_pp' then
+                    curPP = curPP - refreshPrice
+                    if shelfVersion == 1 then shelfVersion = 2 end
+                end
+                layersActive, topLayer = false, '(none)'
+                return {status='requested', message='sheet_confirmed'}
+            elseif p.expectedLayer == 'ProduceShopEndWarningSheetPresenter' then
+                exitConfirms = exitConfirms + 1
+                layersActive, topLayer = false, '(none)'
+                return {status='requested', message='sheet_confirmed'}
+            else
+                layersActive, topLayer = false, '(none)'
+                return {status='requested', message='sheet_confirmed'}
+            end
+        end
+
+        pilot.solver.choose_deck_mutation = function(req)
+            assert(req.kind == 'shop')
+            if shelfVersion == 1 then
+                -- Skip weak shelf -> recommend PP refresh if affordable and within cap!
+                local canRef = req.shop.producePoint - refreshPrice >= 80
+                    and (req.refreshCount or 0) < (req.maxShopRefreshes or 4)
+                    and remaining['8'] == nil
+                return {
+                    kind='shop', action='skip', index=nil, effectiveReservePP=0, futureSpendDays=0,
+                    skip={utility=100}, rankings={},
+                    shopRefresh={recommend=canRef, reason=canRef and 'pre_final_leftover_pp' or 'conserve_pp', refreshPrice=refreshPrice},
+                    samples=16, elapsedMs=15,
+                }
+            else
+                if not itemsByVersion[2][1].purchased and req.shop.producePoint >= 90 then
+                    return {
+                        kind='shop', action='buy', index=0, effectiveReservePP=0, futureSpendDays=0,
+                        skip={utility=100}, rankings={{index=0, utility=220}},
+                        shopRefresh={recommend=false, reason='buy_current_shelf_first'},
+                        samples=16, elapsedMs=15,
+                    }
+                end
+                return {
+                    kind='shop', action='skip', index=nil, effectiveReservePP=0, futureSpendDays=0,
+                    skip={utility=220}, rankings={},
+                    shopRefresh={recommend=false, reason='insufficient_pp_after_refresh'},
+                    samples=16, elapsedMs=15,
+                }
+            end
+        end
+
+        -- 1. Normal pre-final flow: skip weak shelf -> PP refresh (190->140) -> buy ace_card (140->50) -> stop (50 too low to refresh+buy) -> exit confirm!
+        local ps = h.read_decision_state(cfg)
+        local ok, msg = h.handle_shop(shopSnap(), cfg, ps)
+        assert(ok and msg:find('buys=1') and msg:find('refreshes=1'), msg)
+        assert(#refreshes == 1 and #confirms == 1 and #bought == 1 and bought[1] == 0)
+        assert(curPP == 50 and exitConfirms == 1)
+        assert(rows[#rows].refreshes and #rows[#rows].refreshes == 1 and rows[#rows].refreshes[1].ppDropped == true)
+
+        -- 2. Stale PP safety guard: if PP does NOT strictly drop after refresh confirm, stop immediately (0 retries / 0 infinite loop).
+        mode, curPP, shelfVersion = 'stale_pp', 190, 1
+        bought, refreshes, confirms = {}, {}, {}
+        ok, msg = h.handle_shop(shopSnap(), cfg, ps)
+        assert(ok and msg:find('refreshes=0'), msg)
+        assert(#refreshes == 1 and #confirms == 1 and #bought == 0 and curPP == 190)
+
+        -- 3. Blocked refresh safety guard: never confirm or retry when produce_shop_refresh returns blocked.
+        mode, curPP, shelfVersion = 'blocked', 190, 1
+        bought, refreshes, confirms = {}, {}, {}
+        ok, msg = h.handle_shop(shopSnap(), cfg, ps)
+        assert(ok and msg:find('refreshes=0'), msg)
+        assert(#refreshes == 1 and #confirms == 0 and #bought == 0)
+
+        -- 4. Hard safety cap (maxShopRefreshes = 2): stops cleanly after 2 refreshes even with 500 PP.
+        mode, curPP, shelfVersion = 'normal', 500, 1
+        itemsByVersion[2][1].purchased = true -- nothing to buy on shelf 2 either
+        bought, refreshes, confirms = {}, {}, {}
+        local capCfg = require('produce.config').resolve({maxShopRefreshes=2}, nil, {})
+        pilot.solver.choose_deck_mutation = function(req)
+            local rec = (req.refreshCount or 0) < (req.maxShopRefreshes or 2)
+            return {
+                kind='shop', action='skip', index=nil, effectiveReservePP=0, futureSpendDays=0,
+                skip={utility=100}, rankings={},
+                shopRefresh={recommend=rec, reason='pre_final_leftover_pp', refreshPrice=refreshPrice},
+                samples=16, elapsedMs=10,
+            }
+        end
+        ok, msg = h.handle_shop(shopSnap(), capCfg, ps)
+        assert(ok and msg:find('refreshes=2'), msg)
+        assert(#refreshes == 2 and curPP == 400)
+
+        -- 5. Earlier shop (future_spend_days > 0): conserves PP and does NOT refresh.
+        step = 6
+        remaining = {['7']={'AuditionMid1|exam'}, ['8']={'Interval|interval'}, ['9']={'AuditionFinal|exam'}}
+        curPP, shelfVersion = 180, 1
+        bought, refreshes, confirms = {}, {}, {}
+        pilot.solver.choose_deck_mutation = function()
+            return {
+                kind='shop', action='skip', index=nil, effectiveReservePP=40, futureSpendDays=1,
+                skip={utility=100}, rankings={},
+                shopRefresh={recommend=false, reason='conserve_pp_for_future_shops'},
+                samples=16, elapsedMs=10,
+            }
+        end
+        ps = h.read_decision_state(cfg)
+        ok, msg = h.handle_shop(shopSnap(), cfg, ps)
+        assert(ok and msg:find('refreshes=0'), msg)
+        assert(#refreshes == 0 and curPP == 180)
+
+        -- 6. Regression: unlimited items (remainCount = -1), equal-utility rawMean tie-break,
+        --    and stale pre-solve refresh_disabled recovering once post-solve shop is ready.
+        step = 8
+        remaining = {['9']={'AuditionFinal|exam'}}
+        mode, curPP, shelfVersion = 'normal', 200, 1
+        refreshPrice = 10
+        itemsByVersion = {
+            [1] = {
+                {index=0, position=1, resourceType='ProduceCard', resourceId='tie_card', upgradeCount=1,
+                 rarity='Sr', name='情熱ターン+', price=50, remainCount=-1, purchased=false, locked=false, canBuy=true},
+            },
+            [2] = {
+                {index=0, position=1, resourceType='ProduceCard', resourceId='post_refresh_card', upgradeCount=1,
+                 rarity='Sr', name='祝福+', price=50, remainCount=-1, purchased=false, locked=false, canBuy=true},
+            },
+        }
+        bought, refreshes, confirms = {}, {}, {}
+        local solveCalls = 0
+        pilot.solver.choose_deck_mutation = function()
+            solveCalls = solveCalls + 1
+            if solveCalls == 1 then
+                -- Equal utility (-2000 == -2000) with higher rawMean -> buy idx=0 (remainCount=-1 must be buyable!)
+                return {
+                    kind='shop', action='buy', index=0, effectiveReservePP=0, futureSpendDays=0,
+                    skip={utility=-2000, rawMean=40500},
+                    rankings={{index=0, utility=-2000, rawMean=44700, price=50}},
+                    shopRefresh={recommend=false, reason='buy_current_shelf_first'},
+                    samples=16, elapsedMs=10,
+                }
+            elseif solveCalls == 2 then
+                -- Stale pre-solve refresh_disabled while live shop IS refreshReady=true -> must still refresh on pre-final!
+                return {
+                    kind='shop', action='skip', index=nil, effectiveReservePP=0, futureSpendDays=0,
+                    skip={utility=-2000, rawMean=44700}, rankings={},
+                    shopRefresh={recommend=false, reason='refresh_disabled'},
+                    samples=16, elapsedMs=10,
+                }
+            else
+                return {
+                    kind='shop', action='skip', index=nil, effectiveReservePP=0, futureSpendDays=0,
+                    skip={utility=-2000, rawMean=44700}, rankings={},
+                    shopRefresh={recommend=false, reason='insufficient_pp_after_refresh'},
+                    samples=16, elapsedMs=10,
+                }
+            end
+        end
+        ps = h.read_decision_state(cfg)
+        ok, msg = h.handle_shop(shopSnap(), cfg, ps)
+        assert(ok and msg:find('buys=1') and msg:find('refreshes=1'), msg)
+        assert(#bought == 1 and bought[1] == 0 and #refreshes == 1 and curPP == 140)
+    "#);
+}

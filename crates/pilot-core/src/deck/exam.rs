@@ -115,9 +115,14 @@ pub(super) fn default_objective(produce_id: &str) -> Objective {
                 band(None, 0.0, 8_700.0),
             ],
         },
+        // H.I.F Main's official rating curve is flat (-2000) below 600k combined
+        // Round 1 + Round 2 score, but single-exam Balanced rollouts score below
+        // 600k. Extend the 600k..900k slope (4.0 permil) continuously below 600k
+        // (4.0 * 600 - 4400 = -2000) so deck/shop/interval decisions preserve a
+        // real gradient instead of collapsing every arm to -2000.
         "produce-008" => Objective::RatingCurve {
             bands: vec![
-                band(Some(600_000), 0.0, -2_000.0),
+                band(Some(600_000), 4.0, -4_400.0),
                 band(Some(900_000), 4.0, -4_400.0),
                 band(Some(1_500_000), 8.0, -8_000.0),
                 band(Some(2_000_000), 2.0, 1_000.0),
@@ -628,7 +633,10 @@ mod tests {
         ));
         assert!(matches!(
             default_objective("produce-008"),
-            Objective::RatingCurve { ref bands } if bands.len() == 6
+            Objective::RatingCurve { ref bands }
+                if bands.len() == 6
+                    && bands[0].slope_permil > 0.0
+                    && ((600_000.0 * bands[0].slope_permil / 1000.0 + bands[0].intercept) - (-2_000.0)).abs() < 1e-9
         ));
         assert!(matches!(
             default_objective("produce-004"),

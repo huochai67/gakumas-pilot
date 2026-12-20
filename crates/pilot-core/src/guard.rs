@@ -252,12 +252,28 @@ mod tests {
         assert!(!is_read_only_method("produce_live_action"));
         assert!(is_read_only_method("produce_memory_candidates"));
         assert!(!is_read_only_method("produce_formation"));
+        assert!(!is_read_only_method("produce_shop_refresh"));
         assert!(!is_read_only_method("tower_action"));
         let guard = SafetyGuard::new(SafetyConfig::default());
         let st = GameSnapshot {
             error_sheet_active: Some(true),
             ..Default::default()
         };
+
+        let shop_refresh = ActionRequest {
+            method: "produce_shop_refresh",
+            params: &json!({"expectedPrice": 50, "expectedPP": 200}),
+            confirm_danger: false,
+            is_recovery_action: false,
+        };
+        assert_eq!(
+            guard.check(&shop_refresh, &GameSnapshot::default()),
+            SafetyDecision::Allow
+        );
+        assert!(matches!(
+            guard.check(&shop_refresh, &st),
+            SafetyDecision::Block { .. }
+        ));
 
         let normal = ActionRequest {
             method: "daily_collect_money",

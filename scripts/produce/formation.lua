@@ -5,8 +5,13 @@ local M = {}
 local stages = {
     support_select = { key = "autoSelectSupportCards", deck = "support", label = "支援卡" },
     memory_select = { key = "autoSelectMemoryCards", deck = "memory", label = "回忆卡" },
+    selection_memory_select = { key = "autoSelectMemoryCards", deck = "memory", label = "预选回忆" },
 }
 local rental_prompt = "ProduceMemorySelectRentalEnableConfirmSheetPresenter"
+
+local function is_memory_stage(stage)
+    return stage == "memory_select" or stage == "selection_memory_select"
+end
 
 local function matches(expected, actual)
     return not expected or expected == "" or expected == actual
@@ -58,7 +63,8 @@ local function build_live_memory_request(cand, baseline_ids)
         or type(fe.scoreCurve) ~= "table" or #fe.scoreCurve < 2 then
         return nil, "unsupported scenario or missing finalExam forecast"
     end
-    local slots = tonumber(cand.slotLimitCount) or 4
+    local is_selection = cand.isSelectionMemory == true or cand.stage == "selection_memory_select"
+    local slots = tonumber(cand.slotLimitCount) or (is_selection and 1 or 4)
     local eligible = count_eligible_memories(cand.memories)
     if eligible < slots then
         return nil, string.format("only %d/%d eligible owned memories", eligible, slots)
@@ -68,6 +74,7 @@ local function build_live_memory_request(cand, baseline_ids)
         produceId = cand.produceId,
         idolCardId = cand.idolCardId,
         producerLevel = fc.producerLevel or 60,
+        isSelectionMemory = is_selection,
         baseStats = cand.idolStats or {},
         finalExam = fe,
         baseDeck = cand.baseDeck or {},
@@ -90,7 +97,11 @@ function M.run(cfg, result, allow_start)
     local produce = result.scenarioResult or cfg.produceId
     local idol = result.idolCardId or cfg.targetIdolCardId
     local decks = {}
-    local auto_start = allow_start and cfg.autoSelectSupportCards == true and cfg.autoSelectMemoryCards == true
+    local is_hif_final = result.isHifFinalRound == true
+    local function auto_start_allowed()
+        return allow_start and cfg.autoSelectMemoryCards == true
+            and (is_hif_final or cfg.autoSelectSupportCards == true)
+    end
     local function fail(reason)
         return { ok = false, stage = stage, error = reason, message = "开局编成失败：" .. reason }
     end
@@ -129,7 +140,7 @@ function M.run(cfg, result, allow_start)
     local expected_memory_deck, memory_solver_summary = nil, nil
 
     local function memory_solver_enabled()
-        return stage == "memory_select"
+        return is_memory_stage(stage)
             and not memory_solver_fallback
             and cfg.useMemorySolver ~= false
             and cfg.useDeckSolver ~= false
@@ -150,12 +161,16 @@ function M.run(cfg, result, allow_start)
     local function advance()
         local step = stages[stage]
         if step and cfg[step.key] ~= true then return manual() end
-        if not step and not (stage == "start_confirm" and auto_start) then
+        if not step and (stage ~= "start_confirm" or not allow_start or cfg.autoSelectMemoryCards ~= true) then
             return manual()
         end
         local prep = pilot.read.produce_prepare_state({includeFormation = true})
         local f = prep and prep.formation
         if type(f) ~= "table" then return end
+        if f.isHifFinalRound == true then is_hif_final = true end
+        if not step and not auto_start_allowed() then
+            return manual()
+        end
         if not matches(produce, f.produceId) or not matches(idol, f.idolCardId)
             or not matches(cfg.produceGroupId, f.produceGroupId)
             or not matches(cfg.targetCharacterId, f.characterId)
@@ -167,8 +182,8 @@ function M.run(cfg, result, allow_start)
         -- Resuming after "prepare" has no local receipts. Only carry forward
         -- earlier slots the game still identifies as unmodified recommendations
         -- or bridge-verified solver memory decks.
-        if auto_start and result.alreadyAtFormation and not next(decks) and stage == f.stage
-            and (stage == "memory_select" or stage == "start_confirm") then
+        if auto_start_allowed() and result.alreadyAtFormation and not next(decks) and stage == f.stage
+            and (is_memory_stage(stage) or stage == "start_confirm") then
             if f.supportRecommended and type(f.support) == "string" then decks.support = f.support end
             if stage == "start_confirm" and type(f.memory) == "string"
                 and (f.memoryRecommended or f.memorySelectedBySolver == true) then
@@ -201,10 +216,13 @@ function M.run(cfg, result, allow_start)
             return
         end
         if stage == "start_confirm" then
-            local memory_ok = f.memoryRecommended
-                or (memory_chosen_by_solver and f.memorySelectedBySolver == true)
-            if not decks.support or not decks.memory or not f.supportRecommended or not memory_ok then
-                return fail("无法核对两组推荐编成，请检查阵容")
+            local support_ok = is_hif_final or (decks.support and f.supportRecommended)
+            local memory_ok = decks.memory and (f.memoryRecommended
+                or (memory_chosen_by_solver and f.memorySelectedBySolver == true))
+            if not support_ok or not memory_ok then
+                return fail(is_hif_final
+                    and "无法核对预选回忆编成，请检查阵容"
+                    or "无法核对两组推荐编成，请检查阵容")
             end
             if not f.canStart then return end
             if type(f.apCost) ~= "number" or f.apCost < 0 or type(f.ap) ~= "number" or f.ap < f.apCost then
@@ -224,7 +242,7 @@ function M.run(cfg, result, allow_start)
             return confirmed or fail("开局结果或 AP 消耗未确认，请核对游戏状态，未重复提交")
         end
 
-        -- Memory solver flow on `memory_select` (two-stage pre-screen + paired engine-deck eval).
+        -- Memory solver flow on `memory_select` and `selection_memory_select` (H.I.F Main 1-slot).
         if phase == "baseline_verify" and f.requestId == request then
             if type(f.failure) == "string" then return fail(f.failure) end
             if type(f.resultDeck) ~= "string" or f.resultDeck == "" then return end
@@ -280,6 +298,9 @@ function M.run(cfg, result, allow_start)
                         elseif f.memoryRecommended and not cand.equippedHasRental
                             and type(cand.equippedMemoryIds) == "table" and #cand.equippedMemoryIds > 0 then
                             baseline_ids = cand.equippedMemoryIds
+                        elseif stage == "selection_memory_select"
+                            and type(cand.equippedMemoryIds) == "table" and #cand.equippedMemoryIds > 0 then
+                            baseline_ids = cand.equippedMemoryIds
                         end
                         eval_req.baselineMemoryIds = baseline_ids
                     end
@@ -321,7 +342,7 @@ function M.run(cfg, result, allow_start)
                         -- Re-read fresh formation snapshot after multi-second solve before any write.
                         local prep2 = pilot.read.produce_prepare_state({includeFormation = true})
                         local f2 = prep2 and prep2.formation
-                        if type(f2) ~= "table" or f2.stage ~= "memory_select" or f2.layer ~= "(none)"
+                        if type(f2) ~= "table" or f2.stage ~= stage or f2.layer ~= "(none)"
                             or f2.produceId ~= produce or f2.idolCardId ~= idol or type(f2.problem) == "string" then
                             return fail("回忆卡求解期间编成画面发生变化")
                         end
@@ -329,7 +350,8 @@ function M.run(cfg, result, allow_start)
                             if deck ~= f2[key] then return fail("已核对的阵容发生变化：" .. key) end
                         end
 
-                        if not cand.equippedHasRental
+                        if stage == "memory_select"
+                            and not cand.equippedHasRental
                             and same_id_set(best_ids, cand.equippedMemoryIds)
                             and type(f2.memory) == "string" and f2.memory ~= ""
                             and (f2.memoryRecommended == true or f2.memorySelectedBySolver == true) then
@@ -356,6 +378,23 @@ function M.run(cfg, result, allow_start)
         if phase == "auto" and stage == "memory_select" and memory_solver_fallback
             and baseline_deck and baseline_deck == f.memory and f.memoryRecommended then
             return finish_memory_with_baseline(f)
+        end
+
+        -- H.I.F Main `selection_memory_select` has no `auto` button; if solver is
+        -- disabled or fell back, verify & stamp the game's default selection memory.
+        if phase == "auto" and stage == "selection_memory_select" and not memory_solver_enabled() then
+            if type(f.selectionMemoryId) ~= "string" or f.selectionMemoryId == "" then
+                return fail("无法确定默认预选回忆")
+            end
+            local reply, reason = send(f, "select_memories", { memoryIds = { f.selectionMemoryId } })
+            if not reply then return fail(reason or "select_memories failed") end
+            if type(reply.selectedDeck) ~= "string" or reply.selectedDeck == "" then
+                return fail("缺少预选回忆核对摘要")
+            end
+            expected_memory_deck = reply.selectedDeck
+            memory_chosen_by_solver = true
+            phase = "solver_verify"
+            return
         end
 
         if phase == "auto" and f.canAuto then

@@ -454,7 +454,33 @@ function M.run(ctx)
             goto continue_tick
         end
         if st.screen == "ScheduleInterval" and not st.layersActive then
-            -- This is not ScheduleShop. Only leave, never activate a product.
+            -- H.I.F Main pre-final interval shop (`shopKind == "interval"`).
+            -- Use the unified solver-backed shop/PP-refresh handler when the bridge exposes it;
+            -- fall back to clean CloseButton exit on older bridges.
+            local intervalShop = pilot.read.produce_shop()
+            if intervalShop and intervalShop.shopScreenOpen then
+                stallCount = 0
+                local psNow = handlers.read_decision_state(cfg)
+                local stepNum = (psNow and psNow.stepNumber) or -1
+                if stepNum == lastShopStep then
+                    pilot.log("[produce] interval shop already handled for step " .. tostring(stepNum) .. " -> exiting")
+                    pilot.act.produce_shop_exit()
+                    pilot.sleep(800)
+                    local stEx = pilot.state()
+                    if stEx.layersActive and stEx.topLayer and (stEx.topLayer:find("SimpleSheet") or stEx.topLayer:find("^ScheduleShopExit") or stEx.topLayer == "ProduceShopEndWarningSheetPresenter") then
+                        dialog.confirm(stEx.topLayer)
+                    end
+                    pilot.sleep(1000)
+                else
+                    lastShopStep = stepNum
+                    handlers.handle_shop(intervalShop, cfg, psNow, trace)
+                end
+                goto continue_tick
+            elseif intervalShop and intervalShop.shopKind == "interval" then
+                -- Wait for ScheduleInterval ContentArea fade-in rather than falling through to legacy CloseButton exit.
+                pilot.sleep(300)
+                goto continue_tick
+            end
             local ps = pilot.read.produce_state()
             local close = "ScreenCanvas/ContentArea/CloseButton"
             local ready, label
@@ -723,7 +749,7 @@ function M.run(ctx)
                 pilot.act.produce_shop_exit()
                 pilot.sleep(800)
                 local stEx = pilot.state()
-                if stEx.layersActive and stEx.topLayer and (stEx.topLayer:find("SimpleSheet") or stEx.topLayer:find("^ScheduleShopExit")) then
+                if stEx.layersActive and stEx.topLayer and (stEx.topLayer:find("SimpleSheet") or stEx.topLayer:find("^ScheduleShopExit") or stEx.topLayer == "ProduceShopEndWarningSheetPresenter") then
                     dialog.confirm(stEx.topLayer)
                 end
                 pilot.sleep(1000)

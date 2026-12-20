@@ -216,7 +216,7 @@ fn itinerary(today: u32, remaining: &BTreeMap<u32, Vec<String>>) -> R<Vec<Day>> 
             Day::SpLesson
         } else if has("|lesson") {
             Day::Lesson
-        } else if has("|shop") {
+        } else if has("|shop") || has("|interval") {
             Day::Shop
         } else if has("|event") || has("|outing") {
             Day::Event
@@ -286,7 +286,7 @@ fn future_spend_days(today: u32, remaining: &BTreeMap<u32, Vec<String>>) -> usiz
         }
         if options
             .iter()
-            .any(|s| s.ends_with("|shop") || s.ends_with("|customize"))
+            .any(|s| s.ends_with("|shop") || s.ends_with("|customize") || s.ends_with("|interval"))
         {
             count += 1;
         }
@@ -661,6 +661,12 @@ struct ShopItem {
     purchased: bool,
     #[serde(default)]
     locked: bool,
+    #[serde(default)]
+    can_buy: Option<bool>,
+    #[serde(default)]
+    is_exclude: bool,
+    #[serde(default)]
+    remain_count: Option<i32>,
 }
 
 #[derive(Deserialize)]
@@ -668,6 +674,18 @@ struct ShopItem {
 struct ShopSnapshot {
     #[serde(default)]
     produce_point: i32,
+    #[serde(default)]
+    shop_kind: String,
+    #[serde(default)]
+    refresh_enabled: bool,
+    #[serde(default)]
+    refresh_ready: Option<bool>,
+    #[serde(default)]
+    refresh_uses_produce_point: bool,
+    #[serde(default)]
+    refresh_price: i32,
+    #[serde(default)]
+    refresh_remain_count: Option<i32>,
     #[serde(default)]
     items: Vec<ShopItem>,
 }
@@ -684,8 +702,14 @@ struct ShopMutationRequest {
     #[serde(default)]
     include_services: bool,
     #[serde(default)]
+    refresh_count: usize,
+    #[serde(default)]
+    max_shop_refreshes: Option<usize>,
+    #[serde(default)]
     options: SolveOptions,
 }
+
+const DEFAULT_MAX_SHOP_REFRESHES: usize = 4;
 
 fn default_reserve_pp() -> i32 {
     40
@@ -1161,6 +1185,78 @@ fn card_rarity_rank(master: &Master, id: &str, up: u32) -> u8 {
     }
 }
 
+/// Evaluate whether a PP-paid shop refresh (e.g. H.I.F Main `ScheduleInterval`)
+/// is affordable, within safety caps, and positive-EV after evaluating the current shelf.
+fn evaluate_shop_refresh(
+    shop: &ShopSnapshot,
+    effective_reserve: i32,
+    future_spend_days: usize,
+    refresh_count: usize,
+    max_refreshes: usize,
+    shelf_has_positive_buy: bool,
+) -> Value {
+    let uses_pp = shop.refresh_uses_produce_point || shop.refresh_price > 0;
+    let refresh_price = shop.refresh_price.max(0);
+    let pp_after = shop.produce_point.saturating_sub(refresh_price);
+    let min_target_price = shop
+        .items
+        .iter()
+        .filter(|it| {
+            it.price > 0
+                && !it.is_exclude
+                && (it.resource_type.contains("ProduceCard")
+                    || it.resource_type.contains("Drink")
+                    || it.resource_type.contains("Upgrade")
+                    || it.resource_type.contains("Delete")
+                    || it.resource_type.contains("Change"))
+        })
+        .map(|it| it.price)
+        .min()
+        .map(|p| p.clamp(40, 100))
+        .unwrap_or(60);
+
+    let (recommend, reason) = if !shop.refresh_enabled || shop.refresh_ready == Some(false) {
+        (false, "refresh_disabled")
+    } else if !uses_pp || refresh_price <= 0 {
+        (false, "not_pp_refresh")
+    } else if shop.refresh_remain_count == Some(0) {
+        (false, "no_refresh_remaining")
+    } else if refresh_count >= max_refreshes {
+        (false, "max_refreshes_reached")
+    } else if shelf_has_positive_buy {
+        (false, "buy_current_shelf_first")
+    } else if shop.produce_point < refresh_price
+        || pp_after < effective_reserve.saturating_add(min_target_price)
+    {
+        (false, "insufficient_pp_after_refresh")
+    } else if future_spend_days == 0 {
+        // Pre-final / last shop before AuditionFinal: leftover PP has zero value,
+        // so refreshing whenever we can still afford an impactful item is positive-EV.
+        (true, "pre_final_leftover_pp")
+    } else if refresh_count == 0
+        && refresh_price <= 50
+        && pp_after >= effective_reserve.saturating_add(180)
+    {
+        (true, "abundant_pp_cheap_refresh")
+    } else {
+        (false, "conserve_pp_for_future_shops")
+    };
+
+    json!({
+        "recommend": recommend,
+        "reason": reason,
+        "shopKind": shop.shop_kind,
+        "usesProducePoint": uses_pp,
+        "refreshPrice": refresh_price,
+        "ppAfterRefresh": pp_after,
+        "effectiveReservePP": effective_reserve,
+        "minAffordableTargetPrice": min_target_price,
+        "futureSpendDays": future_spend_days,
+        "refreshCount": refresh_count,
+        "maxRefreshes": max_refreshes,
+    })
+}
+
 fn run_shop_mutation(master: Arc<Master>, req_val: Value, start: Instant) -> PilotResult<Value> {
     let req: ShopMutationRequest = serde_json::from_value(req_val)
         .map_err(|e| PilotError::Solver(format!("invalid shop mutation request: {e}")))?;
@@ -1174,6 +1270,7 @@ fn run_shop_mutation(master: Arc<Master>, req_val: Value, start: Instant) -> Pil
         req.pp_penalty_per_point,
     );
     let budget = req.shop.produce_point - effective_reserve;
+    let max_refreshes = req.max_shop_refreshes.unwrap_or(DEFAULT_MAX_SHOP_REFRESHES);
 
     // Collect already-held unique card IDs so we never submit an illegal noDeckDuplication add.
     let held_unique: HashSet<&str> = prepared
@@ -1195,12 +1292,24 @@ fn run_shop_mutation(master: Arc<Master>, req_val: Value, start: Instant) -> Pil
 
     let mut shop_cands: Vec<ShopCand> = Vec::new();
     for item in &req.shop.items {
-        if item.purchased || item.locked || item.price <= 0 || item.price > budget {
+        if item.purchased
+            || item.locked
+            || item.is_exclude
+            || item.can_buy == Some(false)
+            || item.remain_count == Some(0)
+            || item.price <= 0
+            || item.price > budget
+        {
             continue;
         }
         let offset = -(f64::from(item.price) * pp_weight);
         let rt = item.resource_type.as_str();
-        if rt.contains("ProduceCard") && !rt.contains("Upgrade") && !rt.contains("Delete") {
+        if rt.contains("ProduceCard")
+            && !rt.contains("Upgrade")
+            && !rt.contains("Delete")
+            && !rt.contains("Change")
+            && !rt.contains("Customize")
+        {
             if item.resource_id.is_empty()
                 || master
                     .card(&item.resource_id, item.upgrade_count as i32)
@@ -1284,10 +1393,50 @@ fn run_shop_mutation(master: Arc<Master>, req_val: Value, start: Instant) -> Pil
                     candidate: Candidate::with_offset(Mutation::Delete { deck_index: di }, offset),
                 });
             }
+        } else if req.include_services && rt.contains("Change") {
+            // Prioritize up to 6 distinct weakest/low-rarity cards for CardChange (Interval shop).
+            let mut seen = HashSet::new();
+            let mut targets: Vec<(u8, u32, usize, &Held)> = Vec::new();
+            for (di, c) in prepared.deck_meta.iter().enumerate() {
+                if seen.insert((c.form.id.as_str(), c.form.upgrade_count)) {
+                    let row = master.card(&c.form.id, c.form.upgrade_count as i32);
+                    if tail(s(&row["category"])) == "Trouble" {
+                        continue;
+                    }
+                    let prio = card_rarity_rank(&master, &c.form.id, c.form.upgrade_count);
+                    targets.push((prio, c.form.upgrade_count, di, c));
+                }
+            }
+            targets.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+            for (_, _, di, c) in targets.into_iter().take(6) {
+                shop_cands.push(ShopCand {
+                    shop_index: item.index,
+                    resource_type: item.resource_type.clone(),
+                    resource_id: c.form.id.clone(),
+                    upgrade_count: c.form.upgrade_count,
+                    price: item.price,
+                    target_deck_index: Some(di),
+                    candidate: Candidate::with_offset(
+                        Mutation::Replace {
+                            deck_index: di,
+                            replacement: None,
+                        },
+                        offset,
+                    ),
+                });
+            }
         }
     }
 
     if shop_cands.is_empty() {
+        let shop_refresh = evaluate_shop_refresh(
+            &req.shop,
+            effective_reserve,
+            prepared.future_spend_days,
+            req.refresh_count,
+            max_refreshes,
+            false,
+        );
         return Ok(json!({
             "kind": "shop",
             "action": "skip",
@@ -1299,6 +1448,7 @@ fn run_shop_mutation(master: Arc<Master>, req_val: Value, start: Instant) -> Pil
             "effectiveReservePP": effective_reserve,
             "ppPenaltyPerPoint": pp_weight,
             "futureSpendDays": prepared.future_spend_days,
+            "shopRefresh": shop_refresh,
             "rankings": [],
             "samples": 0,
             "earlyStopped": false,
@@ -1335,6 +1485,14 @@ fn run_shop_mutation(master: Arc<Master>, req_val: Value, start: Instant) -> Pil
         .map_err(PilotError::Solver)?;
 
     let skip_won = decision.choice == 0;
+    let shop_refresh = evaluate_shop_refresh(
+        &req.shop,
+        effective_reserve,
+        prepared.future_spend_days,
+        req.refresh_count,
+        max_refreshes,
+        !skip_won,
+    );
     let mut order: Vec<usize> = (0..shop_cands.len()).collect();
     order.sort_by(|&a, &b| {
         let aa = &decision.arms[a + 1];
@@ -1377,6 +1535,7 @@ fn run_shop_mutation(master: Arc<Master>, req_val: Value, start: Instant) -> Pil
             "effectiveReservePP": effective_reserve,
             "ppPenaltyPerPoint": pp_weight,
             "futureSpendDays": prepared.future_spend_days,
+            "shopRefresh": shop_refresh,
             "rankings": rankings,
             "skip": arm_score_json(&decision.arms[0]),
             "samples": decision.samples,
@@ -1398,6 +1557,7 @@ fn run_shop_mutation(master: Arc<Master>, req_val: Value, start: Instant) -> Pil
             "effectiveReservePP": effective_reserve,
             "ppPenaltyPerPoint": pp_weight,
             "futureSpendDays": prepared.future_spend_days,
+            "shopRefresh": shop_refresh,
             "rankings": rankings,
             "skip": arm_score_json(&decision.arms[0]),
             "samples": decision.samples,

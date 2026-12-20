@@ -745,6 +745,7 @@ fn build_pilot_module(
         "produce_live_action",
         "produce_shop_buy",
         "produce_shop_reroll",
+        "produce_shop_refresh",
         "produce_shop_exit",
         "produce_outing_choose",
         "produce_customize_choose",

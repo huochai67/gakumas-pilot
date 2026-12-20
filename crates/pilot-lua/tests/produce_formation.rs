@@ -431,3 +431,267 @@ fn memory_solver_equips_verified_loadout_starts_without_memory_recommended_and_f
     .exec()
     .unwrap();
 }
+
+#[test]
+fn hif_main_1_selection_memory_prepare_and_start_flow() {
+    let lua = Lua::new();
+    let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/?.lua");
+    lua.globals()
+        .get::<mlua::Table>("package")
+        .unwrap()
+        .set("path", scripts.to_str().unwrap())
+        .unwrap();
+    lua.load(r#"
+        local now, f, calls, started, test, selectedIds, solverCalls, idolSelectCalls
+        local function empty() return {} end
+
+        local function make_selection_memories()
+            return {
+                {
+                    memoryId = "sel_1",
+                    isSelectionMemory = true,
+                    isRental = false,
+                    selectable = true,
+                    star = 120,
+                    statBonus = { vocal = 900, dance = 900, visual = 1000, maxStamina = 32, producePoint = 150 },
+                    produceCards = { { id = "card_sig", upgradeCount = 0, phase = "ProduceStart", valid = true } },
+                    items = {},
+                    examStatusEnchantIds = {},
+                },
+                {
+                    memoryId = "sel_2",
+                    isSelectionMemory = true,
+                    isRental = false,
+                    selectable = true,
+                    star = 240,
+                    statBonus = { vocal = 1200, dance = 1100, visual = 1400, maxStamina = 38, producePoint = 220 },
+                    produceCards = { { id = "card_sig", upgradeCount = 1, phase = "ProduceStart", valid = true } },
+                    items = {},
+                    examStatusEnchantIds = {},
+                },
+            }
+        end
+
+        pilot = {
+            log = empty, warn = empty, recover = empty,
+            sleep = function(ms) now = now + (ms or 0) end,
+            handoff = function() error("unexpected handoff") end,
+            time = {
+                monotonic_ms = function() return now end,
+                now_local = function() return { timestampMs = now } end,
+            },
+            wait = {
+                change = function(ms) now = now + ms end,
+                loading_done = empty,
+            },
+            state = function()
+                return {
+                    screen = f.stage == "start_confirm" and "ProduceStart" or "ProduceIdolSelect",
+                    loading = false,
+                    layersActive = false,
+                    topLayer = "(none)",
+                }
+            end,
+            read = {
+                exam_state = empty, exam_result = empty, produce_cards = empty, produce_event = empty,
+                produce_shop = empty, produce_outing = empty, produce_reward = empty, find = empty,
+                account = function() return { ap = 20 } end,
+                produce_state = function()
+                    if not started then return { inProgress = false, status = "Finished" } end
+                    return { inProgress = now >= started + 250, produceId = "produce-008", idolCardId = "idol_hif" }
+                end,
+                produce_prepare_state = function(opts)
+                    return {
+                        idolSelectOpen = f.stage == "selection_memory_select",
+                        supportSelectOpen = false,
+                        memorySelectOpen = false,
+                        startConfirmOpen = f.stage == "start_confirm",
+                        isHifFinalRound = true,
+                        selectedProduceId = "produce-008",
+                        selectedProduceGroupId = "grp-hif",
+                        selectedIdolCardId = "idol_hif",
+                        selectedSelectionMemoryId = f.selectionMemoryId,
+                        formation = (opts and opts.includeFormation) and f or nil,
+                    }
+                end,
+                produce_memory_candidates = function()
+                    return {
+                        active = true,
+                        stage = "selection_memory_select",
+                        isSelectionMemory = true,
+                        produceId = "produce-008",
+                        produceGroupId = "grp-hif",
+                        idolCardId = "idol_hif",
+                        characterId = "chr-hif",
+                        planType = "Plan1",
+                        guard = f.guard,
+                        layer = f.layer,
+                        slotLimitCount = 1,
+                        currentMemoryDeck = f.memory,
+                        equippedMemoryIds = { f.selectionMemoryId },
+                        equippedHasRental = false,
+                        recommendedMemoryIds = { f.selectionMemoryId },
+                        supportCards = {},
+                        baseDeck = {},
+                        baseItems = {},
+                        idolStats = { vocal = 0, dance = 0, visual = 0, maxStamina = 0, vocalLimit = 1800, danceLimit = 1800, visualLimit = 1800 },
+                        forecast = {
+                            producerLevel = 60,
+                            disabledCardIds = {},
+                            excludedCardIds = {},
+                            finalExam = {
+                                gimmickId = "", turn = 12, vocal = 1, dance = 2, visual = 4,
+                                scoreCurve = {
+                                    { parameter = 100, vocal = 1500, dance = 2000, visual = 3500 },
+                                    { parameter = 1800, vocal = 5000, dance = 6500, visual = 10500 },
+                                },
+                            },
+                        },
+                        memories = make_selection_memories(),
+                    }
+                end,
+            },
+            solver = {
+                evaluate_memory_loadouts = function(req)
+                    solverCalls = solverCalls + 1
+                    assert(req.produceId == "produce-008" and req.maxMemories == 1 and req.isSelectionMemory == true)
+                    if test == "solve_err" then error("solver offline") end
+                    local chosen = (test == "pick_baseline") and "sel_1" or "sel_2"
+                    return {
+                        bestIndex = chosen == "sel_1" and 1 or 2,
+                        bestId = chosen,
+                        bestMemoryIds = { chosen },
+                        baselineId = "sel_1",
+                        baselineDelta = chosen == "sel_1" and 0.0 or 420.5,
+                        eligibleMemoryCount = 2,
+                        prescreenedCount = 2,
+                        evaluatedLoadoutCount = 2,
+                        samples = 16,
+                        elapsedMs = 40,
+                    }
+                end,
+            },
+            act = {
+                produce_select_idol = function(p)
+                    idolSelectCalls = idolSelectCalls + 1
+                    -- H.I.F Main MUST NOT click EnterButton (confirm=true) before selection_memory_select!
+                    assert(p.confirm == false, "H.I.F Main must not confirm idol before selecting Selection Memory")
+                    return { message = "idol selection requested: HIF Idol", idolCardId = "idol_hif" }
+                end,
+                produce_formation = function(p)
+                    assert(p.guard == f.guard and p.stage == f.stage)
+                    assert(p.produceId == "produce-008" and p.idolCardId == "idol_hif")
+                    assert(p.expectedLayer == f.layer)
+                    calls[#calls + 1] = p.op
+                    if p.op == "select_memories" then
+                        assert(f.stage == "selection_memory_select")
+                        assert(type(p.memoryIds) == "table" and #p.memoryIds == 1)
+                        selectedIds = p.memoryIds
+                        f.selectionMemoryId = p.memoryIds[1]
+                        f.memory = "digest_" .. p.memoryIds[1]
+                        f.memoryRecommended = false
+                        f.memorySelectedBySolver = (test ~= "unverified")
+                        f.guard = "g_after_sel"
+                        return {
+                            status = "completed",
+                            message = "selected 1 selection memory",
+                            selectedDeck = "digest_" .. p.memoryIds[1],
+                            memoryIds = p.memoryIds,
+                        }
+                    elseif p.op == "next" then
+                        assert(f.stage == "selection_memory_select")
+                        -- No rental prompt on H.I.F Main -> transitions directly to start_confirm!
+                        f.stage = "start_confirm"
+                        f.layer = "(none)"
+                        f.support = nil
+                        f.supportRecommended = false
+                        if test == "tamper" then f.memory = "tampered_digest" end
+                        return { status = "requested" }
+                    elseif p.op == "start" then
+                        assert(f.stage == "start_confirm" and p.apCost == 20)
+                        assert(f.support == nil and f.memorySelectedBySolver == true)
+                        started = now
+                        return { status = "requested" }
+                    else
+                        error("unexpected op on H.I.F Main: " .. tostring(p.op))
+                    end
+                end,
+            },
+        }
+        package.loaded.pilot = pilot
+        local prepare = require("produce.prepare")
+
+        local function run_hif(case, allow_start, extra_cfg)
+            now, calls, started, test, selectedIds, solverCalls, idolSelectCalls = 0, {}, nil, case, nil, 0, 0
+            f = {
+                stage = "selection_memory_select",
+                isHifFinalRound = true,
+                slotLimitCount = 1,
+                selectionMemoryId = "sel_1",
+                produceId = "produce-008",
+                produceGroupId = "grp-hif",
+                idolCardId = "idol_hif",
+                characterId = "chr-hif",
+                support = nil,
+                memory = "digest_sel_1",
+                supportRecommended = false,
+                memoryRecommended = false,
+                memorySelectedBySolver = false,
+                layer = "(none)",
+                guard = "g_hif",
+                ap = 40,
+                apCost = 20,
+                canAuto = false,
+                canNext = true,
+                canContinue = false,
+                canStart = true,
+            }
+            local cfg = {
+                produceId = "produce-008",
+                targetIdolCardId = "idol_hif",
+                autoSelectSupportCards = false, -- No support stage on H.I.F Main!
+                autoSelectMemoryCards = true,
+                useMemorySolver = true,
+                useDeckSolver = true,
+            }
+            for k, v in pairs(extra_cfg or {}) do cfg[k] = v end
+            return prepare.run(cfg, allow_start)
+        end
+
+        -- 1. mode="prepare" (allow_start=false): picks sel_2 via solver, advances directly to start_confirm, spends 0 AP!
+        local r_prep = run_hif("prepare", false)
+        assert(r_prep.ok and r_prep.stage == "start_confirm" and not started, tostring(r_prep.error))
+        assert(idolSelectCalls == 1 and solverCalls == 1)
+        assert(table.concat(calls, ",") == "select_memories,next", table.concat(calls, ","))
+        assert(selectedIds and #selectedIds == 1 and selectedIds[1] == "sel_2")
+        assert(r_prep.memorySolver and r_prep.memorySolver.baselineDelta == 420.5)
+
+        -- 2. Full auto start (allow_start=true): starts cleanly without supportRecommended!
+        local r_start = run_hif("start", true)
+        assert(r_start.ok and r_start.started, tostring(r_start.error))
+        assert(table.concat(calls, ",") == "select_memories,next,start", table.concat(calls, ","))
+
+        -- 3. Even when solver chooses the already-equipped baseline ("sel_1"), MUST still call select_memories
+        --    to stamp memorySelectedBySolver=true required by start_confirm!
+        local r_base = run_hif("pick_baseline", true)
+        assert(r_base.ok and r_base.started, tostring(r_base.error))
+        assert(selectedIds and selectedIds[1] == "sel_1")
+        assert(table.concat(calls, ",") == "select_memories,next,start", table.concat(calls, ","))
+
+        -- 4. Fallback when solver errors or useMemorySolver=false: stamps default selectionMemoryId (no canAuto stall).
+        local r_fb = run_hif("solve_err", true)
+        assert(r_fb.ok and r_fb.started and selectedIds[1] == "sel_1")
+        local r_off = run_hif("disabled", true, { useMemorySolver = false })
+        assert(r_off.ok and r_off.started and solverCalls == 0 and selectedIds[1] == "sel_1")
+
+        -- 5. Manual mode (autoSelectMemoryCards=false): stops cleanly at selection_memory_select.
+        local r_man = run_hif("manual", true, { autoSelectMemoryCards = false })
+        assert(r_man.ok and r_man.stage == "selection_memory_select" and #calls == 0 and not started)
+
+        -- 6. Strict safety failures: unverified bridge flag or tampered digest at start_confirm.
+        assert(not run_hif("unverified", true).ok and not started)
+        assert(not run_hif("tamper", true).ok and not started)
+    "#)
+    .exec()
+    .unwrap();
+}

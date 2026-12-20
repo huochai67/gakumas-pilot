@@ -230,6 +230,7 @@ function M.select_scenario_and_idol(cfg, opts)
         }
     end
     local need_scenario = true
+    local current_prep = prep0
     if prep0.idolSelectOpen and scenario_matches_prepare(cfg, prep0) then
         pilot.log(string.format(
             "[prepare] already on ProduceIdolSelect for %s (%s)",
@@ -310,25 +311,54 @@ function M.select_scenario_and_idol(cfg, opts)
                 message = "进入的剧本与配置不符，已中止确认偶像: " .. err_detail,
             }
         end
+        current_prep = prep_idol
         pilot.sleep(450)
     end
 
     -- Step 2: Select character / P-Idol card on ProduceIdolSelect
+    local is_hif_final = current_prep and current_prep.isHifFinalRound == true
     local want_card = tostring(cfg.targetIdolCardId or "")
     local want_char = tostring(cfg.targetCharacterId or "")
     pilot.log(string.format(
-        "[prepare] selecting idol (characterId=%s, idolCardId=%s, confirm=%s)",
+        "[prepare] selecting idol (characterId=%s, idolCardId=%s, confirm=%s, hifFinal=%s)",
         want_char ~= "" and want_char or "(default)",
         want_card ~= "" and want_card or "(auto-best)",
-        tostring(confirm_idol)
+        tostring(confirm_idol and not is_hif_final),
+        tostring(is_hif_final)
     ))
-    local selected, idol_msg, after_prep = select_idol(cfg, want_card, want_char, confirm_idol)
+    -- H.I.F Main (`produce-008`) selects its 1 Qualifier/Selection Memory on
+    -- ProduceIdolSelect BEFORE clicking EnterButton to reach ProduceStart.
+    local selected, idol_msg, after_prep = select_idol(cfg, want_card, want_char, confirm_idol and not is_hif_final)
     if not selected then
         return {
             ok = false,
             stage = "select_idol",
             error = idol_msg,
             message = "选择角色/偶像卡失败: " .. idol_msg,
+        }
+    end
+
+    if is_hif_final or (after_prep and after_prep.isHifFinalRound == true) then
+        if confirm_idol then
+            return {
+                ok = true,
+                stage = "selection_memory_select",
+                isHifFinalRound = true,
+                scenarioResult = (after_prep and after_prep.selectedProduceId) or cfg.produceId,
+                idolCardId = after_prep and after_prep.selectedIdolCardId,
+                idolResult = idol_msg,
+                message = "已完成 H.I.F 本战剧本与角色选择：" .. idol_msg,
+            }
+        end
+        return {
+            ok = true,
+            stage = "idol_select",
+            isHifFinalRound = true,
+            produceId = (after_prep and after_prep.selectedProduceId) or cfg.produceId,
+            produceName = (after_prep and after_prep.selectedProduceName) or "",
+            idolCardId = (after_prep and after_prep.selectedIdolCardId) or want_card,
+            idolCardName = (after_prep and after_prep.selectedIdolCardName) or "",
+            message = "已选定 H.I.F 本战剧本与偶像卡：" .. idol_msg,
         }
     end
 

@@ -1051,7 +1051,9 @@ end
 
 local function difference_foreground(st, screen)
     return st.screen == screen and (screen == "ScheduleEvent" or screen == "RemainActivateEffect"
-        or screen == "ScheduleCustomize" or screen == "ScheduleShop" or screen == "ExamResult")
+        or screen == "ScheduleCustomize" or screen == "ScheduleShop" or screen == "ScheduleInterval"
+        or screen == "ScheduleOpenLesson" or screen == "ScheduleLesson" or screen == "ScheduleSelfLesson"
+        or screen == "SchedulePresent" or screen == "ScheduleBusiness" or screen == "ExamResult")
         and not st.loading and not st.layersActive and not st.errorSheetActive
         and (not st.topLayer or st.topLayer == "" or st.topLayer == "(none)")
 end
@@ -1402,7 +1404,84 @@ local function is_shop_selector_layer(layer)
 end
 
 local function is_shop_service_type(rt)
-    return rt:find("Upgrade") ~= nil or rt:find("Delete") ~= nil
+    return rt:find("Upgrade") ~= nil or rt:find("Delete") ~= nil or rt:find("Change") ~= nil
+end
+
+local function is_shop_item_buyable(it)
+    if type(it) ~= "table" or it.purchased or it.locked or it.isExclude == true or it.canBuy == false then
+        return false
+    end
+    -- Bridge emits remainCount = -1 for unlimited slots; only 0 means exhausted.
+    if type(it.remainCount) == "number" and it.remainCount == 0 then
+        return false
+    end
+    return true
+end
+
+local function min_shop_target_price(items)
+    local best = nil
+    for _, it in ipairs(items or {}) do
+        local price = tonumber(it.price) or 0
+        local rt = tostring(it.resourceType or "")
+        if price > 0 and it.isExclude ~= true
+            and (rt:find("ProduceCard") ~= nil or rt:find("Drink") ~= nil or is_shop_service_type(rt)) then
+            if not best or price < best then best = price end
+        end
+    end
+    if not best then return 60 end
+    if best < 40 then return 40 end
+    if best > 100 then return 100 end
+    return best
+end
+
+local function should_refresh_shop(curShop, solverRes, pp, reservePP, spendDays, refreshCount, maxRefreshes)
+    if not (pilot.act and type(pilot.act.produce_shop_refresh) == "function") then
+        return false, "refresh_api_unavailable", 0
+    end
+    if refreshCount >= maxRefreshes then
+        return false, "max_refreshes_reached", 0
+    end
+    if curShop.refreshEnabled ~= true or curShop.refreshReady == false then
+        return false, "refresh_disabled", 0
+    end
+    local refreshPrice = tonumber(curShop.refreshPrice) or 0
+    local usesPP = curShop.refreshUsesProducePoint == true or refreshPrice > 0
+    if not usesPP or refreshPrice <= 0 then
+        return false, "not_pp_refresh", 0
+    end
+    if type(curShop.refreshRemainCount) == "number" and curShop.refreshRemainCount == 0 then
+        return false, "no_refresh_remaining", refreshPrice
+    end
+    local minTarget = min_shop_target_price(curShop.items)
+    local ppAfter = pp - refreshPrice
+    if pp < refreshPrice or ppAfter < reservePP + minTarget then
+        return false, "insufficient_pp_after_refresh", refreshPrice
+    end
+    if type(solverRes) == "table" and type(solverRes.shopRefresh) == "table" then
+        local sr = solverRes.shopRefresh
+        -- Pre-solve snapshots can briefly report refreshReady=false while the
+        -- shop intro fade finishes; if the fresh post-solve shop is now ready,
+        -- fall through to the live policy instead of honoring stale disable.
+        if not (sr.reason == "refresh_disabled" and curShop.refreshEnabled == true and curShop.refreshReady ~= false) then
+            return sr.recommend == true, tostring(sr.reason or "solver"), refreshPrice
+        end
+    end
+    if spendDays == 0 then
+        return true, "pre_final_leftover_pp", refreshPrice
+    end
+    if type(spendDays) == "number" and spendDays > 0
+        and refreshCount == 0 and refreshPrice <= 50 and ppAfter >= reservePP + 180 then
+        return true, "abundant_pp_cheap_refresh", refreshPrice
+    end
+    return false, "conserve_pp_for_future_shops", refreshPrice
+end
+
+local function is_shop_exit_confirm_layer(layer)
+    return type(layer) == "string" and (
+        layer:find("SimpleSheet") ~= nil
+        or layer:find("^ScheduleShopExit") ~= nil
+        or layer == "ProduceShopEndWarningSheetPresenter"
+    )
 end
 
 local function future_spend_days_before_final(ps)
@@ -1426,7 +1505,7 @@ local function future_spend_days_before_final(ps)
         local d = tonumber(day)
         if d and d > ps.stepNumber and d < finalDay then
             for _, option in ipairs(options or {}) do
-                if option:sub(-5) == "|shop" or option:sub(-10) == "|customize" then
+                if option:sub(-5) == "|shop" or option:sub(-10) == "|customize" or option:sub(-9) == "|interval" then
                     count = count + 1
                     break
                 end
@@ -1439,7 +1518,9 @@ end
 function M.handle_shop(shop, cfg, ps, trace)
     cfg = cfg or {}
     local buyCount = 0
+    local refreshCount = 0
     local baseReservePP = cfg.shopReservePP or 40
+    local maxRefreshes = math.max(0, math.floor(tonumber(cfg.maxShopRefreshes) or 4))
     if trace then trace:observe(ps, "before_shop") end
     local row <close> = cfg.recordDeckDecisions and capture("shop", shop, ps, trace)
     if row then
@@ -1449,7 +1530,7 @@ function M.handle_shop(shop, cfg, ps, trace)
 
     local solverMode = cfg.useDeckSolver and pilot.solver and pilot.solver.choose_deck_mutation
         and supported_deck_scenario(ps)
-    local maxPasses = solverMode and 6 or 1
+    local maxPasses = solverMode and (8 + maxRefreshes * 4) or (1 + maxRefreshes)
     local curShop = shop
     local curPs = ps
     local prevPP
@@ -1459,7 +1540,10 @@ function M.handle_shop(shop, cfg, ps, trace)
         if pass > 1 then
             if not pilot.read or not pilot.read.produce_shop or not pilot.read.produce_state then break end
             local nextShop = pilot.read.produce_shop()
-            local nextPs = pilot.read.produce_state({ includeDeckContext = true, includeDeckForecast = true })
+            local nextPs = pilot.read.produce_state(
+                (solverMode or cfg.recordDeckDecisions)
+                and { includeDeckContext = true, includeDeckForecast = true } or nil
+            )
             local stCheck = pilot.state()
             if stCheck.errorSheetActive or stCheck.layersActive
                 or not nextShop or not nextShop.shopScreenOpen
@@ -1484,7 +1568,7 @@ function M.handle_shop(shop, cfg, ps, trace)
         local minHeldDrink = isDrinkFull and min_held_drink_score(curPs, cfg) or nil
 
         local shopPs = curPs
-        local solverChoices, postSolveShop
+        local solverChoices, solverShopRes, postSolveShop
         if solverMode then
             if not has_deck_forecast(shopPs) and pilot.read and pilot.read.produce_state then
                 local hasAffordableDeckOpt = false
@@ -1493,13 +1577,15 @@ function M.handle_shop(shop, cfg, ps, trace)
                     local price = it.price or 999999
                     local deckOpt = (rt:find("ProduceCard") ~= nil and not is_shop_service_type(rt))
                         or is_shop_service_type(rt)
-                    if deckOpt and not it.purchased and not it.locked
+                    if deckOpt and is_shop_item_buyable(it)
                         and price > 0 and price <= (pp - reservePP) then
                         hasAffordableDeckOpt = true
                         break
                     end
                 end
-                if hasAffordableDeckOpt then
+                local canRefreshPP = curShop.refreshEnabled == true
+                    and (curShop.refreshUsesProducePoint == true or (tonumber(curShop.refreshPrice) or 0) > 0)
+                if hasAffordableDeckOpt or canRefreshPP then
                     local okRead, fullPs = pcall(pilot.read.produce_state, { includeDeckContext = true, includeDeckForecast = true })
                     if okRead then
                         shopPs = fullPs
@@ -1520,6 +1606,8 @@ function M.handle_shop(shop, cfg, ps, trace)
                     shop = curShop,
                     reservePP = reservePP,
                     includeServices = true,
+                    refreshCount = refreshCount,
+                    maxShopRefreshes = maxRefreshes,
                 })
                 if okShop and type(resShop) == "table" then
                     -- The solver yields. Re-read live step and shop state before
@@ -1532,19 +1620,27 @@ function M.handle_shop(shop, cfg, ps, trace)
                         break
                     end
                     postSolveShop = liveShop
+                    solverShopRes = resShop
                     if type(resShop.effectiveReservePP) == "number" then
                         reservePP = resShop.effectiveReservePP
                     end
                     if row then row.mean = resShop end
                     solverChoices = {}
                     local skipUtil = (resShop.skip and resShop.skip.utility) or 0
+                    local skipRaw = (resShop.skip and resShop.skip.rawMean) or -1e18
                     if resShop.action == "buy" then
                         for rankIdx, r in ipairs(resShop.rankings or {}) do
-                            if type(r.index) == "number" and (r.utility or -1e9) > skipUtil then
+                            local u = r.utility or -1e9
+                            local beatsSkip = (u > skipUtil)
+                                or (u == skipUtil and (r.rawMean or -1e18) > skipRaw)
+                            if type(r.index) == "number" and beatsSkip then
                                 -- Map solver rank above Skip onto the shop priority scale (competes with SSR drinks ~400-470)
                                 local bonus = math.max(0, 120 - (rankIdx - 1) * 20)
                                 solverChoices[r.index] = 360 + bonus
                             end
+                        end
+                        if type(resShop.index) == "number" and solverChoices[resShop.index] == nil then
+                            solverChoices[resShop.index] = 480
                         end
                     end
                     local idxLabel = (type(resShop.index) == "number") and tostring(resShop.index) or "none"
@@ -1560,10 +1656,10 @@ function M.handle_shop(shop, cfg, ps, trace)
         for _, it in ipairs(items) do
             local rt = tostring(it.resourceType or "")
             local isService = is_shop_service_type(rt)
-            local isCard = rt:find("ProduceCard") ~= nil and not isService
+            local isCard = rt:find("ProduceCard") ~= nil and not isService and rt:find("Customize") == nil
             local isDrink = rt:find("ProduceDrink") ~= nil
             local eligible = isCard or isDrink or (solverChoices ~= nil and isService)
-            if eligible and not it.purchased and not it.locked then
+            if eligible and is_shop_item_buyable(it) then
                 local price = it.price or 999999
                 local want = false
                 local priority = 0
@@ -1671,8 +1767,8 @@ function M.handle_shop(shop, cfg, ps, trace)
                     end
                     goto next_item
                 end
-                -- Wait for ShopConfirm sheet and/or card selector overlay (for CardUpgrade / CardDelete).
-                local confirmed, handledSelector, idleAfterSelect = false, false, 0
+                -- Wait for ShopConfirm sheet and/or card selector overlay (for CardUpgrade / CardDelete / CardChange).
+                local confirmed, handledSelector, idleAfterSelect, idleAfterConfirm = false, false, 0, 0
                 local waitTicks = service and 24 or 10
                 for _ = 1, waitTicks do
                     pilot.sleep(350)
@@ -1720,8 +1816,16 @@ function M.handle_shop(shop, cfg, ps, trace)
                             pilot.sleep(500)
                             pcall(function() pilot.wait.loading_done(10000) end)
                         end
-                    elseif confirmed and not st.layersActive then
-                        break
+                    elseif confirmed and not st.layersActive and not st.loading then
+                        if not service or handledSelector then
+                            break
+                        end
+                        idleAfterConfirm = idleAfterConfirm + 1
+                        local postShop = pilot.read.produce_shop and pilot.read.produce_shop()
+                        if (postShop and type(postShop.producePoint) == "number" and postShop.producePoint < pp)
+                            or idleAfterConfirm >= 3 then
+                            break
+                        end
                     elseif handledSelector and not st.layersActive and not st.loading then
                         idleAfterSelect = idleAfterSelect + 1
                         local postShop = pilot.read.produce_shop and pilot.read.produce_shop()
@@ -1764,7 +1868,8 @@ function M.handle_shop(shop, cfg, ps, trace)
                         local adv = pilot.act.produce_advance()
                         local advMsg = tostring(adv and adv.message or "")
                         if advMsg == "nothing to advance" then
-                            if service and not serviceSettleChecked and st2.screen == "ScheduleShop"
+                            if service and not serviceSettleChecked
+                                and (st2.screen == "ScheduleShop" or st2.screen == "ScheduleInterval")
                                 and not st2.layersActive and pilot.read and pilot.read.find then
                                 serviceSettleChecked = true
                                 pilot.sleep(350)
@@ -1788,8 +1893,156 @@ function M.handle_shop(shop, cfg, ps, trace)
             ::next_item::
         end
 
-        if abortLoop or not boughtThisPass then
+        if abortLoop then
             break
+        end
+
+        if boughtThisPass and not solverMode then
+            break
+        end
+
+        if not boughtThisPass then
+            local wantRefresh, refReason, refreshPrice = should_refresh_shop(
+                live, solverShopRes, pp, reservePP, spendDays, refreshCount, maxRefreshes
+            )
+            if not wantRefresh then
+                break
+            end
+            -- Re-verify clean foreground and fresh shop PP/price immediately before refreshing.
+            local stBeforeRef = pilot.state()
+            local liveBeforeRef = pilot.read and pilot.read.produce_shop and pilot.read.produce_shop()
+            if stBeforeRef.loading or stBeforeRef.errorSheetActive or stBeforeRef.layersActive
+                or not liveBeforeRef or not liveBeforeRef.shopScreenOpen
+                or liveBeforeRef.producePoint ~= pp
+                or liveBeforeRef.refreshEnabled ~= true
+                or (tonumber(liveBeforeRef.refreshPrice) or 0) ~= refreshPrice then
+                pilot.warn("[produce.shop] shop state changed before PP refresh -> stopping")
+                break
+            end
+
+            pilot.log(string.format(
+                "[produce.shop] PP refresh #%d/%d (price=%d, pp=%d, reserve=%d, reason=%s)",
+                refreshCount + 1, maxRefreshes, refreshPrice, pp, reservePP, tostring(refReason)
+            ))
+            local refAttempt = {
+                decisionId = row and row.decisionId,
+                action = "refresh",
+                shopKind = liveBeforeRef.shopKind or curShop.shopKind,
+                expectedPrice = refreshPrice,
+                expectedPP = pp,
+                reason = refReason,
+                refreshIndex = refreshCount + 1,
+                stepNumber = shopPs and shopPs.stepNumber,
+                confirmRequested = false,
+                ppDropped = false,
+            }
+            if row then
+                row.refreshes = row.refreshes or {}
+                row.attempts = row.attempts or {}
+                row.refreshes[#row.refreshes + 1] = refAttempt
+                row.attempts[#row.attempts + 1] = refAttempt
+                if buyCount == 0 then row.decision = refAttempt end
+            end
+
+            local refRes = pilot.act.produce_shop_refresh({
+                expectedPrice = refreshPrice,
+                expectedPP = pp,
+                expectedShopKind = liveBeforeRef.shopKind or curShop.shopKind,
+            })
+            local refMsg = tostring(refRes and refRes.message or "")
+            local refStatus = tostring(refRes and refRes.status or "")
+            refAttempt.status = refStatus
+            refAttempt.message = refMsg
+            pilot.log("[produce.shop] refresh -> " .. refStatus .. ": " .. refMsg)
+            if refStatus ~= "requested" and refStatus ~= "completed" then
+                break
+            end
+
+            -- Handle ScheduleIntervalRerollConfirmSheetPresenter / ScheduleShopRerollConfirmSheetPresenter
+            -- or direct PP drop when skip-confirm is active, then verify strict PP decrease.
+            local refConfirmed, refDropped, postRefShop = false, false, nil
+            local idleTicks = 0
+            for _ = 1, 14 do
+                pilot.sleep(350)
+                local stRef = pilot.state()
+                if stRef.errorSheetActive then
+                    abortLoop = true
+                    break
+                end
+                if stRef.loading then
+                    pcall(function() pilot.wait.loading_done(10000) end)
+                else
+                    local topRef = tostring(stRef.topLayer or "")
+                    if stRef.layersActive and (topRef == "ScheduleIntervalRerollConfirmSheetPresenter"
+                        or topRef == "ScheduleShopRerollConfirmSheetPresenter") then
+                        if not refConfirmed and stRef.sheetReady ~= false then
+                            pilot.sleep(250)
+                            refAttempt.confirmRequested = true
+                            local cf = pilot.act.sheet_confirm({
+                                expectedLayer = topRef,
+                                expectedPrice = refreshPrice,
+                                expectedPP = pp,
+                            })
+                            local cfMsg = tostring(cf and cf.message or "")
+                            refAttempt.confirmMessage = cfMsg
+                            pilot.log("[produce.shop] refresh confirm -> " .. cfMsg)
+                            if (cf and cf.status == "requested")
+                                or cfMsg:find("sheet_confirmed", 1, true) ~= nil
+                                or cfMsg == "" then
+                                refConfirmed = true
+                                pilot.sleep(600)
+                                pcall(function() pilot.wait.loading_done(10000) end)
+                            elseif cfMsg:find("not ready", 1, true) == nil and cfMsg:find("blocked:", 1, true) == nil then
+                                abortLoop = true
+                                break
+                            end
+                        end
+                    elseif stRef.layersActive then
+                        pilot.warn("[produce.shop] unexpected overlay after refresh: " .. topRef)
+                        abortLoop = true
+                        break
+                    else
+                        postRefShop = pilot.read and pilot.read.produce_shop and pilot.read.produce_shop()
+                        if postRefShop and postRefShop.shopScreenOpen
+                            and type(postRefShop.producePoint) == "number"
+                            and postRefShop.producePoint < pp then
+                            refDropped = true
+                            break
+                        end
+                        idleTicks = idleTicks + 1
+                        if (refConfirmed and idleTicks >= 3) or idleTicks >= 4 then
+                            break
+                        end
+                    end
+                end
+            end
+
+            if abortLoop then
+                break
+            end
+            pcall(function() pilot.wait.loading_done(10000) end)
+            local stAfterRef = pilot.state()
+            if not postRefShop and pilot.read and pilot.read.produce_shop then
+                postRefShop = pilot.read.produce_shop()
+            end
+            if stAfterRef.errorSheetActive or stAfterRef.layersActive
+                or not postRefShop or not postRefShop.shopScreenOpen
+                or type(postRefShop.producePoint) ~= "number"
+                or postRefShop.producePoint >= pp then
+                pilot.warn(string.format(
+                    "[produce.shop] PP refresh did not strictly reduce PP (before=%d, after=%s) -> stopping",
+                    pp, tostring(postRefShop and postRefShop.producePoint)
+                ))
+                break
+            end
+
+            refreshCount = refreshCount + 1
+            prevPP = pp
+            refAttempt.observedPP = postRefShop.producePoint
+            refAttempt.ppDropped = true
+            if trace and row then
+                trace:checkpoint("shop_refresh", refAttempt)
+            end
         end
     end
 
@@ -1800,18 +2053,20 @@ function M.handle_shop(shop, cfg, ps, trace)
             tostring(stBeforeExit.topLayer or ""), buyCount))
         return false, "shop overlay active before exit"
     end
-    pilot.log(string.format("[produce.shop] exiting shop (buyClicked=%s, buys=%d)", tostring(buyClicked), buyCount))
+    pilot.log(string.format("[produce.shop] exiting shop (buyClicked=%s, buys=%d, refreshes=%d)",
+        tostring(buyClicked), buyCount, refreshCount))
     pilot.act.produce_shop_exit()
     pilot.sleep(1000)
     local stExit = pilot.state()
-    if stExit.layersActive and stExit.topLayer and (stExit.topLayer:find("SimpleSheet") or stExit.topLayer:find("^ScheduleShopExit")) then
+    if stExit.layersActive and is_shop_exit_confirm_layer(stExit.topLayer) then
         pilot.act.sheet_confirm({ expectedLayer = stExit.topLayer })
         pilot.sleep(1200)
     end
     pcall(function() pilot.wait.event("state_changed", { timeout_ms = 6000 }) end)
     pcall(function() pilot.wait.loading_done(12000) end)
     if trace and trace.started then trace:checkpoint("after_shop") end
-    return true, "shop handled (buyClicked=" .. tostring(buyClicked) .. ", buys=" .. tostring(buyCount) .. ")"
+    return true, string.format("shop handled (buyClicked=%s, buys=%d, refreshes=%d)",
+        tostring(buyClicked), buyCount, refreshCount)
 end
 
 function M.handle_outing(outing, ps)

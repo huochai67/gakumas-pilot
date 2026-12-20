@@ -1090,3 +1090,84 @@ async fn same_id_instances_and_late_exam_result_keep_distinct_evidence() {
     assert_eq!(rows[9]["params"]["rank"], "SS");
     assert_eq!(rows.len(), 10);
 }
+
+#[tokio::test]
+async fn open_lesson_card_change_overlay_dismisses_via_dialog_button() {
+    let rows = capture("open_lesson_card_change", r#"
+        local visible = true
+        local clickedPath = nil
+        local st = {screen='ScheduleOpenLesson', layersActive=false, loading=false, errorSheetActive=false, topLayer='(none)'}
+        pilot.state = function() return st end
+        pilot.recover = function() end
+        pilot.sleep = function() end
+        pilot.read.produce_state = function()
+            return {inProgress=true, stepNumber=2, deckContext={cards={
+                {id=visible and 'p_card-01-men-0_026' or 'p_card-01-act-2_061', number=2, upgradeCount=1, deleted=false}}}}
+        end
+        pilot.read.find = function(p)
+            if p.pattern == 'ScreenButton' then
+                return {matches={{active=visible, path='ProduceCardDifferenceView(Clone)/ScreenButton'}}}
+            elseif p.pattern == 'OverlayButton' then
+                return {matches={{active=visible, path='ProduceDialogOverlay/FullScreen/OverlayButton'}}}
+            elseif p.pattern == 'Message Text' then
+                return {matches={{active=visible, path='ProduceCardDifferenceView(Clone)/UIContentArea/Message Container/Animation Root/Message Text',
+                    text='思考の基本+をスタンドプレー+にチェンジしました'}}}
+            end
+            return {matches={}}
+        end
+        pilot.act.invoke_callback = function(p)
+            clickedPath = p.path
+            visible = false
+            return {message='invoked ButtonBase.onClickedCallback on OverlayButton'}
+        end
+        require('produce.run_produce').run({args={maxProduceTicks=1}})
+        assert(not visible, 'expected ProduceCardDifferenceView to be dismissed')
+        assert(clickedPath == 'ProduceDialogOverlay/FullScreen/OverlayButton', tostring(clickedPath))
+        return true
+    "#).await;
+    assert!(rows.iter().any(|r| r["params"]["source"] == "card_change"));
+}
+
+#[tokio::test]
+async fn hif_main_result_last_hif_settles_to_home_via_bottom_complete_button() {
+    let rows = capture("hif_main_settlement", r#"
+        local run = require("produce.run_produce")
+        local phase = "ProduceResultLastHif"
+        local complete = "ScreenHeaderFooterCanvas/ContentArea/BottomRoot/Button/ProduceCompleteButton"
+        local clicked = nil
+        pilot.recover = function() end
+        pilot.sleep = function() end
+        pilot.wait.loading_done = function() end
+        pilot.state = function()
+            return {screen=phase, layersActive=false, loading=false, errorSheetActive=false, topLayer="(none)"}
+        end
+        pilot.read.produce_state = function(opts)
+            local p = {
+                produceId="produce-008", idolCardId="i_card-fktn-3-013",
+                stepNumber=9, inProgress=false, status="Finished",
+                produceScore=20885, vocal=1075, dance=3173, visual=1569,
+            }
+            if opts and opts.includeEvaluation then
+                p.evaluation = {rank="Sss", source="UserProduceProgress.ResultMemory.Grade"}
+            end
+            return p
+        end
+        pilot.read.layout = function()
+            return {nodes={
+                {path=complete, active=true, interactable=true, clickable=true},
+                {path=complete .. "/ButtonRoot/Main/Text", active=true, text="完了する"},
+            }}
+        end
+        pilot.act.click_path = function(p)
+            clicked = p.path
+            assert(phase == "ProduceResultLastHif" and p.path == complete, tostring(p.path))
+            phase = "home"
+            return {status="requested", message="clicked ProduceCompleteButton"}
+        end
+        local res = run.run({args={mode="settle", produceId="produce-008", targetIdolCardId="i_card-fktn-3-013"}})
+        assert(res.completed == true and res.screen == "home" and res.produceScore == 20885)
+        assert(clicked == complete)
+        return true
+    "#).await;
+    assert!(rows.iter().any(|r| r["params"]["rank"] == "Sss" && r["params"]["produceScore"] == 20885));
+}

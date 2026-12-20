@@ -15,6 +15,7 @@ local photo = "ScreenCanvas/MemorySelect/MemorySelectContentArea/"
 local closeDetail = "ScreenCanvas/MemoryDetail/MemoryDetailView/FixedHeaderLayout/Canvas/UIContentArea/MemoryDetailCloseButton"
 local complete = "ScreenHeaderFooterCanvas/ContentArea/InfoUIRoot/BottomRoot/Button/ProduceCompleteButton"
 local hifComplete = "ScreenHeaderFooterCanvas/ContentArea/PaperArea/BottomRoot/Button/ProduceCompleteButton"
+local hifMainComplete = "ScreenHeaderFooterCanvas/ContentArea/BottomRoot/Button/ProduceCompleteButton"
 local hifTag = "ScreenHeaderFooterCanvas/ContentArea/Base/InfoUIRoot/Root/NameHeader/CharacterNameBg/CharacterNameTag/Title"
 local hifFromResult = "ScreenCanvas/ContentArea/HeaderContent/ProducePrepareProgressTitle/HifFinalRoundFromResultTitle/Background/Confirm/TItle"
 local hifHome = "Canvas/ContentArea/FooterRoot/FooterTransitionRoot/HorizontalLayout/HomeButtonRoot/HomeButton"
@@ -54,7 +55,8 @@ local function is_photo_dialog(nodes)
 end
 
 function M.is_result(screen)
-    return screen == "ProduceResult" or screen == "ProduceResultLast" or screen == "ProduceResultLastHifQualify"
+    return screen == "ProduceResult" or screen == "ProduceResultLast"
+        or screen == "ProduceResultLastHif" or screen == "ProduceResultLastHifQualify"
 end
 
 function M.is_ending_story(st, ps)
@@ -238,7 +240,7 @@ function M.finish(trace, initial, resumeAnimation, cfg, advance_reward_animation
                 elseif not ui.path_not_ready(result) then return fail(result.message or result.status) end
                 return
             end
-            if st.screen == "ProduceResultLast" and st.topLayer == rankingLayer then
+            if (st.screen == "ProduceResultLast" or st.screen == "ProduceResultLastHif") and st.topLayer == rankingLayer then
                 if sent.ranking then return end
                 local nodes = controls()
                 local score = nodes["Canvas/UIContentArea/ContentRoot/ScoreRoot/TotalScoreRoot/ScoreLabel"]
@@ -278,6 +280,14 @@ function M.finish(trace, initial, resumeAnimation, cfg, advance_reward_animation
             local label = nodes[selectionDetail .. "/ButtonRoot/Main/Text"]
             if not label or label.text ~= "次へ" then return end
             return advance(st, st.screen == "ProduceResultLast" and "last_detail" or "detail", selectionDetail)
+        end
+        if st.screen == "ProduceResultLastHif" then
+            local label = nodes[hifMainComplete .. "/ButtonRoot/Main/Text"]
+            if ready(nodes, hifMainComplete) and label and label.text == "完了する"
+                and current.status == "Finished" and current.inProgress == false then
+                return advance(st, "complete", hifMainComplete)
+            end
+            return
         end
         if st.screen == "ProduceResultLast" then
             if ready(nodes, closeDetail) then return advance(st, "last_detail", closeDetail) end

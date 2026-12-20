@@ -169,6 +169,10 @@ struct MemoryCandidateInput {
     is_rental: bool,
     #[serde(default = "default_true")]
     selectable: bool,
+    #[serde(default)]
+    is_selection_memory: bool,
+    #[serde(default)]
+    star: i32,
     #[serde(default, deserialize_with = "de_string_or_null")]
     conflict_key: String,
     #[serde(default)]
@@ -199,6 +203,16 @@ impl MemoryCandidateInput {
             }
         }
         cards
+    }
+
+    /// Extra rating points beyond stat delta (including H.I.F Main's 7.5 rating/star).
+    fn effective_extra_rating(&self, produce_id: &str) -> f64 {
+        let star_bonus = if produce_id == "produce-008" && self.star > 0 {
+            f64::from(self.star) * 7.5
+        } else {
+            0.0
+        };
+        self.extra_rating_bonus + star_bonus
     }
 }
 
@@ -250,6 +264,8 @@ struct MemoryEvaluationRequest {
     #[serde(default = "default_max_memories")]
     max_memories: usize,
     #[serde(default)]
+    is_selection_memory: bool,
+    #[serde(default)]
     rating_weight: Option<f64>,
     #[serde(default)]
     pool_size: Option<usize>,
@@ -296,6 +312,7 @@ fn default_full_run_future(produce_id: &str) -> Vec<Day> {
             Day::Shop,
             Day::Lesson,
         ],
+        "produce-008" => vec![Day::Shop, Day::Midterm, Day::Shop],
         _ => vec![
             Day::SpLesson,
             Day::Lesson,
@@ -540,6 +557,7 @@ fn canonical_id_key(memory_ids: &[String]) -> Vec<String> {
 fn loadout_from_indices(
     pool: &[EligibleMemory],
     indices: &[usize],
+    produce_id: &str,
     is_baseline: bool,
 ) -> MemoryLoadoutInput {
     let mut memory_ids = Vec::with_capacity(indices.len());
@@ -560,7 +578,7 @@ fn loadout_from_indices(
         items.extend(m.candidate.items.iter().cloned());
         exam_status_enchant_ids.extend(m.candidate.exam_status_enchant_ids.iter().cloned());
         stat_bonus.add_assign(&m.candidate.stat_bonus);
-        extra_rating_bonus += m.candidate.extra_rating_bonus;
+        extra_rating_bonus += m.candidate.effective_extra_rating(produce_id);
     }
 
     let id = memory_ids.join("+");
@@ -582,7 +600,11 @@ fn has_unique_card_conflict(
     base_unique: &HashSet<String>,
     pool: &[EligibleMemory],
     indices: &[usize],
+    selection_mode: bool,
 ) -> bool {
+    if selection_mode && base_unique.is_empty() && indices.len() <= 1 {
+        return false;
+    }
     let mut seen = base_unique.clone();
     for &idx in indices {
         for mc in &pool[idx].cards {
@@ -614,6 +636,7 @@ fn prescreen_and_build_loadouts(
     future: &[Day],
     has_midterm: bool,
     rating_coeff: f64,
+    selection_mode: bool,
 ) -> Result<PrescreenResult, String> {
     let idol_plan = tail(s(&master.row("IdolCard", &req.idol_card_id)["planType"]));
     let mut eligible: Vec<EligibleMemory> = Vec::new();
@@ -636,7 +659,7 @@ fn prescreen_and_build_loadouts(
                     future,
                     rating_coeff,
                     &cand.stat_bonus,
-                    cand.extra_rating_bonus,
+                    cand.effective_extra_rating(&req.produce_id),
                 );
                 let card_score = score_memory_cards_and_items(
                     master,
@@ -716,7 +739,9 @@ fn prescreen_and_build_loadouts(
             }
             idxs.push(idx);
         }
-        if ok && !idxs.is_empty() && !has_unique_card_conflict(master, &base_unique, &eligible, &idxs)
+        if ok
+            && !idxs.is_empty()
+            && !has_unique_card_conflict(master, &base_unique, &eligible, &idxs, selection_mode)
         {
             let key = canonical_id_key(raw_ids);
             if seen_loadout_keys.insert(key) {
@@ -725,12 +750,23 @@ fn prescreen_and_build_loadouts(
         }
     }
 
+    let max_loadouts = req
+        .max_loadouts
+        .unwrap_or(DEFAULT_MAX_LOADOUTS)
+        .clamp(1, 64);
+
     // Build diverse pre-screened pool: always retain baseline memories, then
-    // interleave top combined, top stat, and top skill-card memories with
-    // conflict-key diversity cap (<=2 per key in first pass).
+    // interleave top combined, top stat, and top skill-card memories.
+    // For 1-slot H.I.F Selection Memories, screen top 16-24 diverse candidates
+    // (defaulting to max_loadouts clamped to [16, 24]) with no conflict-key cap.
+    let default_pool = if k == 1 {
+        max_loadouts.clamp(16, 24)
+    } else {
+        DEFAULT_POOL_SIZE
+    };
     let pool_limit = req
         .pool_size
-        .unwrap_or(DEFAULT_POOL_SIZE)
+        .unwrap_or(default_pool)
         .clamp(k.max(4), 24)
         .min(eligible.len());
 
@@ -796,6 +832,7 @@ fn prescreen_and_build_loadouts(
             .then_with(|| eligible[a].candidate.memory_id.cmp(&eligible[b].candidate.memory_id))
     });
 
+    let enforce_key_cap = k > 1;
     let mut cursors = [0usize; 3];
     let lists: [&[usize]; 3] = [&by_combined, &by_stat, &by_card];
     while pool_indices.len() < pool_limit {
@@ -806,7 +843,7 @@ fn prescreen_and_build_loadouts(
                 cursors[slot] += 1;
                 if try_add_to_pool(
                     idx,
-                    true,
+                    enforce_key_cap,
                     &eligible,
                     &mut in_pool,
                     &mut key_counts,
@@ -840,11 +877,6 @@ fn prescreen_and_build_loadouts(
         }
     }
 
-    let max_loadouts = req
-        .max_loadouts
-        .unwrap_or(DEFAULT_MAX_LOADOUTS)
-        .clamp(1, 64);
-
     // Output loadouts always start with guaranteed baseline(s).
     let mut loadouts: Vec<MemoryLoadoutInput> = Vec::with_capacity(max_loadouts);
     let mut selected_sets: Vec<HashSet<usize>> = Vec::with_capacity(max_loadouts);
@@ -852,7 +884,7 @@ fn prescreen_and_build_loadouts(
         if loadouts.len() >= max_loadouts {
             break;
         }
-        loadouts.push(loadout_from_indices(&eligible, bset, true));
+        loadouts.push(loadout_from_indices(&eligible, bset, &req.produce_id, true));
         selected_sets.push(bset.iter().copied().collect());
     }
 
@@ -882,6 +914,7 @@ fn prescreen_and_build_loadouts(
         base_projected: exam::ProjectedStats,
         future: &[Day],
         rating_coeff: f64,
+        selection_mode: bool,
         current: &mut Vec<usize>,
         used_keys: &mut HashSet<&'a str>,
         combos: &mut Vec<ScoredCombo>,
@@ -890,7 +923,7 @@ fn prescreen_and_build_loadouts(
             return;
         }
         if current.len() == k {
-            if has_unique_card_conflict(master, base_unique, eligible, current) {
+            if has_unique_card_conflict(master, base_unique, eligible, current, selection_mode) {
                 return;
             }
             let mut sum_bonus = StatBlock::default();
@@ -900,7 +933,7 @@ fn prescreen_and_build_loadouts(
             for &idx in current.iter() {
                 let m = &eligible[idx];
                 sum_bonus.add_assign(&m.candidate.stat_bonus);
-                extra_rating += m.candidate.extra_rating_bonus;
+                extra_rating += m.candidate.effective_extra_rating(&req.produce_id);
                 card_score += m.card_score;
                 for mc in &m.cards {
                     distinct_cards.insert(mc.form.id.as_str());
@@ -958,6 +991,7 @@ fn prescreen_and_build_loadouts(
                 base_projected,
                 future,
                 rating_coeff,
+                selection_mode,
                 current,
                 used_keys,
                 combos,
@@ -982,6 +1016,7 @@ fn prescreen_and_build_loadouts(
         base_projected,
         future,
         rating_coeff,
+        selection_mode,
         &mut current,
         &mut used_keys,
         &mut combos,
@@ -1007,6 +1042,7 @@ fn prescreen_and_build_loadouts(
         min_diff: usize,
         k: usize,
         max_loadouts: usize,
+        produce_id: &str,
         combos: &[ScoredCombo],
         eligible: &[EligibleMemory],
         seen_loadout_keys: &mut HashSet<Vec<String>>,
@@ -1036,7 +1072,7 @@ fn prescreen_and_build_loadouts(
         }
         seen_loadout_keys.insert(key);
         selected_sets.push(idxs.iter().copied().collect());
-        loadouts.push(loadout_from_indices(eligible, idxs, false));
+        loadouts.push(loadout_from_indices(eligible, idxs, produce_id, false));
         true
     }
 
@@ -1051,6 +1087,7 @@ fn prescreen_and_build_loadouts(
             0,
             k,
             max_loadouts,
+            &req.produce_id,
             &combos,
             &eligible,
             &mut seen_loadout_keys,
@@ -1070,6 +1107,7 @@ fn prescreen_and_build_loadouts(
             0,
             k,
             max_loadouts,
+            &req.produce_id,
             &combos,
             &eligible,
             &mut seen_loadout_keys,
@@ -1089,6 +1127,7 @@ fn prescreen_and_build_loadouts(
             0,
             k,
             max_loadouts,
+            &req.produce_id,
             &combos,
             &eligible,
             &mut seen_loadout_keys,
@@ -1098,22 +1137,25 @@ fn prescreen_and_build_loadouts(
             added += 1;
         }
     }
-    // Pass 2: explore distinct builds differing by >=2 slots from existing picks.
-    for &ci in &order_total {
-        if loadouts.len() >= max_loadouts {
-            break;
+    // Pass 2: explore distinct multi-slot builds differing by >=2 slots from existing picks.
+    if k > 1 {
+        for &ci in &order_total {
+            if loadouts.len() >= max_loadouts {
+                break;
+            }
+            try_add_combo(
+                ci,
+                2,
+                k,
+                max_loadouts,
+                &req.produce_id,
+                &combos,
+                &eligible,
+                &mut seen_loadout_keys,
+                &mut selected_sets,
+                &mut loadouts,
+            );
         }
-        try_add_combo(
-            ci,
-            2,
-            k,
-            max_loadouts,
-            &combos,
-            &eligible,
-            &mut seen_loadout_keys,
-            &mut selected_sets,
-            &mut loadouts,
-        );
     }
     // Pass 3: fill remaining slots with best distinct loadouts.
     for &ci in &order_total {
@@ -1125,6 +1167,7 @@ fn prescreen_and_build_loadouts(
             0,
             k,
             max_loadouts,
+            &req.produce_id,
             &combos,
             &eligible,
             &mut seen_loadout_keys,
@@ -1146,6 +1189,7 @@ fn validate_loadout_conflicts(
     base_deck: &[Cell],
     loadout: &MemoryLoadoutInput,
     max_memories: usize,
+    selection_mode: bool,
 ) -> Result<(), String> {
     if loadout.memory_ids.len() > max_memories {
         return Err(format!(
@@ -1174,11 +1218,14 @@ fn validate_loadout_conflicts(
             return Err(format!("duplicate conflictKey: {key}"));
         }
     }
+    let check_unique_cards = !(selection_mode && base_deck.is_empty() && loadout.memory_ids.len() <= 1);
     let mut unique_cards: HashSet<String> = HashSet::new();
-    for card in base_deck {
-        let id = s(&card["id"]);
-        if b(&master.card(id, 0)["noDeckDuplication"]) {
-            unique_cards.insert(id.to_owned());
+    if check_unique_cards {
+        for card in base_deck {
+            let id = s(&card["id"]);
+            if b(&master.card(id, 0)["noDeckDuplication"]) {
+                unique_cards.insert(id.to_owned());
+            }
         }
     }
     for mc in &loadout.memory_cards {
@@ -1189,7 +1236,8 @@ fn validate_loadout_conflicts(
                 mc.form.id, mc.form.upgrade_count
             ));
         }
-        if mc.phase == "ProduceStart"
+        if check_unique_cards
+            && mc.phase == "ProduceStart"
             && b(&master.card(&mc.form.id, 0)["noDeckDuplication"])
             && !unique_cards.insert(mc.form.id.clone())
         {
@@ -1220,6 +1268,9 @@ pub(crate) fn evaluate_memory_loadouts(
     let req: MemoryEvaluationRequest = serde_json::from_value(request)
         .map_err(|e| PilotError::Solver(format!("invalid memory evaluation request: {e}")))?;
 
+    let selection_mode = req.is_selection_memory
+        || req.memories.iter().any(|m| m.is_selection_memory);
+
     let future = req
         .future
         .clone()
@@ -1230,12 +1281,16 @@ pub(crate) fn evaluate_memory_loadouts(
     for form in &req.base_deck {
         base_deck.push(form.clone().card().map_err(PilotError::Solver)?);
     }
-    if base_deck.is_empty() {
+    if base_deck.is_empty() && !selection_mode {
         base_deck = default_idol_base_deck(&master, &req.idol_card_id);
     }
 
-    let base_max_stamina = req.base_stats.max_stamina.max(20);
-    let base_stamina = req.base_stats.stamina.unwrap_or(base_max_stamina);
+    let base_max_stamina = if selection_mode {
+        req.base_stats.max_stamina.max(0)
+    } else {
+        req.base_stats.max_stamina.max(20)
+    };
+    let base_stamina = req.base_stats.stamina.unwrap_or(base_max_stamina).max(0);
     let limits = [
         req.base_stats.vocal_limit,
         req.base_stats.dance_limit,
@@ -1281,6 +1336,7 @@ pub(crate) fn evaluate_memory_loadouts(
             &future,
             has_midterm,
             rating_coeff,
+            selection_mode,
         )
         .map_err(PilotError::Solver)?;
         eligible_memory_count = Some(pre.eligible_count);
@@ -1299,12 +1355,17 @@ pub(crate) fn evaluate_memory_loadouts(
         ));
     }
 
+    let mut template_projected = base_projected;
+    if template_projected.max_stamina < 1 {
+        template_projected.max_stamina = 20;
+        template_projected.stamina = 20;
+    }
     let (base_exam, schedule_weights) = exam::build_exam_cell(
         &master,
         &req.produce_id,
         &req.idol_card_id,
         &req.final_exam,
-        base_projected,
+        template_projected,
         req.drinks.clone(),
         req.items.clone(),
         req.support_cards.clone(),
@@ -1339,7 +1400,7 @@ pub(crate) fn evaluate_memory_loadouts(
             loadout.id.clone()
         };
         if let Err(reason) =
-            validate_loadout_conflicts(&master, &base_deck, loadout, req.max_memories)
+            validate_loadout_conflicts(&master, &base_deck, loadout, req.max_memories, selection_mode)
         {
             rejected.push(json!({
                 "index": idx + 1,
@@ -1714,6 +1775,7 @@ mod tests {
             &future,
             true,
             exam::rating_coefficient("produce-006"),
+            false,
         )
         .unwrap();
 
@@ -1739,7 +1801,7 @@ mod tests {
                 assert_ne!(mid, "m_locked");
             }
             assert!(
-                validate_loadout_conflicts(&master, &[], lo, 4).is_ok(),
+                validate_loadout_conflicts(&master, &[], lo, 4, false).is_ok(),
                 "invalid generated loadout {}",
                 lo.id
             );
@@ -1887,5 +1949,232 @@ mod tests {
         assert_eq!(res["baselineIndex"], 1);
         assert!(res["baselineDelta"].as_f64().unwrap() > 0.0);
         assert_eq!(res["eligibleMemoryCount"], 8);
+    }
+
+    #[test]
+    fn prescreen_1_slot_hif_selection_memories_screens_top_20_includes_baseline_and_scores_stars() {
+        let master = synthetic_master();
+        let target = sample_target();
+        let future = default_full_run_future("produce-008");
+        assert_eq!(future.len(), 3);
+
+        // 28 H.I.F Main Selection Memories sharing the same idol (and same conflictKey)
+        // plus 1 weak baseline equipped memory -> verifies 1-slot pre-screen picks 20 diverse
+        // candidates with baseline guaranteed first, no phantom base_deck signature conflict,
+        // exact carried-over stamina (no +20 floor), and +7.5 rating/star scoring.
+        let mut memories = Vec::new();
+        memories.push(json!({
+            "memoryId": "sel_baseline",
+            "isSelectionMemory": true,
+            "isRental": false,
+            "selectable": true,
+            "star": 10,
+            "conflictKey": "same_idol",
+            "statBonus": {"vocal": 600, "dance": 600, "visual": 700, "maxStamina": 30},
+            "produceCards": [
+                {"phase": "ProduceStart", "id": "card_sig", "upgradeCount": 0},
+                {"phase": "ProduceStart", "id": "card_ssr", "upgradeCount": 0},
+                {"phase": "ProduceStart", "id": "card_r", "upgradeCount": 0}
+            ]
+        }));
+        for i in 1..28 {
+            memories.push(json!({
+                "memoryId": format!("sel_{i:02}"),
+                "isSelectionMemory": true,
+                "isRental": false,
+                "selectable": true,
+                "star": 100 + i * 5,
+                "conflictKey": "same_idol",
+                "statBonus": {
+                    "vocal": 700 + i * 10,
+                    "dance": 650 + i * 8,
+                    "visual": 900 + i * 15,
+                    "maxStamina": 32 + (i % 6),
+                    "producePoint": 120 + i * 5
+                },
+                "produceCards": [
+                    {"phase": "ProduceStart", "id": "card_sig", "upgradeCount": 0},
+                    {"phase": "ProduceStart", "id": "card_ssr", "upgradeCount": 1},
+                    {"phase": "ProduceStart", "id": "card_sr", "upgradeCount": 1}
+                ],
+                "examStatusEnchantIds": ["ench_test"]
+            }));
+        }
+
+        let req: MemoryEvaluationRequest = serde_json::from_value(json!({
+            "produceId": "produce-008",
+            "idolCardId": "idol_a",
+            "isSelectionMemory": true,
+            "maxMemories": 1,
+            "baseStats": {
+                "vocal": 0, "dance": 0, "visual": 0,
+                "maxStamina": 0,
+                "vocalLimit": 1800, "danceLimit": 1800, "visualLimit": 1800,
+                "beforeAuditionRefreshRecoveryPermil": 500
+            },
+            "finalExam": {
+                "gimmickId": "",
+                "turn": 12,
+                "vocal": 1, "dance": 2, "visual": 4,
+                "scoreCurve": [
+                    {"parameter": 100, "vocal": 1500, "dance": 2000, "visual": 3500},
+                    {"parameter": 1800, "vocal": 5000, "dance": 6500, "visual": 10500}
+                ]
+            },
+            "baseDeck": [],
+            "equippedMemoryIds": ["sel_baseline"],
+            "recommendedMemoryIds": ["sel_baseline"],
+            "memories": memories
+        }))
+        .unwrap();
+
+        let base_proj = exam::project_final_stats(
+            "produce-008",
+            [0, 0, 0],
+            [0, 0, 0],
+            [1800, 1800, 1800],
+            0,
+            0,
+            500,
+            &target,
+            &future,
+        );
+        let pre = prescreen_and_build_loadouts(
+            &master,
+            &req,
+            &[],
+            0,
+            0,
+            base_proj,
+            &future,
+            true,
+            exam::rating_coefficient("produce-008"),
+            true,
+        )
+        .unwrap();
+
+        assert_eq!(pre.eligible_count, 28);
+        assert_eq!(pre.prescreened_count, 20);
+        assert_eq!(pre.loadouts.len(), 20);
+        assert!(pre.loadouts[0].is_baseline);
+        assert_eq!(pre.loadouts[0].memory_ids, vec!["sel_baseline"]);
+        // Star bonus: 10 * 7.5 = 75.0 on baseline.
+        assert!((pre.loadouts[0].extra_rating_bonus - 75.0).abs() < 1e-6);
+        for lo in &pre.loadouts {
+            assert_eq!(lo.memory_ids.len(), 1);
+            assert!(validate_loadout_conflicts(&master, &[], lo, 1, true).is_ok());
+        }
+    }
+
+    #[test]
+    fn hif_main_1_slot_selection_memory_paired_eval_when_master_present() {
+        let Some(master_path) = resolve_master_path() else {
+            eprintln!("skipping HIF 1-slot paired eval test: master.gkmp not found");
+            return;
+        };
+        let master = Arc::new(Master::open(&master_path).unwrap());
+        let idol_row = master
+            .table("IdolCard")
+            .iter()
+            .find(|row| tail(s(&row["planType"])) == "Plan1")
+            .expect("Plan1 idol card");
+        let idol_id = s(&idol_row["id"]).to_owned();
+        let sig_id = s(&idol_row["produceCardId"]).to_owned();
+
+        let mut cards = Vec::new();
+        let pool_row = master.row("ProduceCardPool", "p_random_pool-all-upgrade_1");
+        for entry in arr(&pool_row["produceCardRatios"]) {
+            let Some(id) = entry["id"]
+                .as_str()
+                .or_else(|| entry["produceCardId"].as_str())
+            else {
+                continue;
+            };
+            let row = master.card(id, 0);
+            if !row.is_null()
+                && (tail(s(&row["planType"])) == "Plan1" || tail(s(&row["planType"])) == "Common")
+                && !b(&row["isRestrict"])
+                && !b(&row["isInitialDeckProduceCard"])
+                && !cards.iter().any(|c| c == id)
+            {
+                cards.push(id.to_owned());
+            }
+            if cards.len() >= 4 {
+                break;
+            }
+        }
+        assert!(cards.len() >= 4);
+
+        let make_deck = |up: u32| {
+            let mut v = vec![json!({"phase": "ProduceStart", "id": sig_id, "upgradeCount": up})];
+            for c in &cards {
+                v.push(json!({"phase": "ProduceStart", "id": c, "upgradeCount": up}));
+            }
+            v
+        };
+
+        let res = evaluate_memory_loadouts(
+            master,
+            json!({
+                "produceId": "produce-008",
+                "idolCardId": idol_id,
+                "producerLevel": 60,
+                "isSelectionMemory": true,
+                "maxMemories": 1,
+                "baseStats": {
+                    "vocal": 0, "dance": 0, "visual": 0,
+                    "maxStamina": 0,
+                    "vocalLimit": 1800, "danceLimit": 1800, "visualLimit": 1800,
+                    "beforeAuditionRefreshRecoveryPermil": 500
+                },
+                "finalExam": {
+                    "gimmickId": "",
+                    "turn": 12,
+                    "vocal": 1, "dance": 2, "visual": 4,
+                    "scoreCurve": [
+                        {"parameter": 100, "vocal": 1500, "dance": 2000, "visual": 3500},
+                        {"parameter": 1800, "vocal": 5000, "dance": 6500, "visual": 10500}
+                    ]
+                },
+                "baseDeck": [],
+                "equippedMemoryIds": ["sel_weak"],
+                "recommendedMemoryIds": ["sel_weak"],
+                "options": {"maxSamples": 16, "minSamples": 8},
+                "memories": [
+                    {
+                        "memoryId": "sel_weak",
+                        "isSelectionMemory": true,
+                        "star": 50,
+                        "statBonus": {"vocal": 650, "dance": 650, "visual": 800, "maxStamina": 30},
+                        "produceCards": make_deck(0)
+                    },
+                    {
+                        "memoryId": "sel_strong",
+                        "isSelectionMemory": true,
+                        "star": 220,
+                        "statBonus": {"vocal": 1050, "dance": 1050, "visual": 1450, "maxStamina": 38},
+                        "produceCards": make_deck(1)
+                    }
+                ]
+            }),
+            Instant::now(),
+        )
+        .unwrap();
+
+        assert_eq!(res["bestMemoryIds"], json!(["sel_strong"]));
+        assert_eq!(res["baselineIndex"], 1);
+        assert!(res["baselineDelta"].as_f64().unwrap() > 0.0);
+        // Verify exact carried-over stamina (38 + small growth, NOT 20 + 38 = 58!).
+        let strong_row = res["rankings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == "sel_strong")
+            .unwrap();
+        let proj_max_hp = strong_row["projectedStats"]["maxStamina"].as_i64().unwrap();
+        assert!(
+            (38..=42).contains(&proj_max_hp),
+            "expected carried-over stamina ~38..42 without +20 floor, got {proj_max_hp}"
+        );
     }
 }

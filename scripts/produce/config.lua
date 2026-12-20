@@ -71,7 +71,7 @@ M.schema = {
         label = "回忆卡使用求解器择优",
         type = "boolean",
         section = "开局配置",
-        description = "开启「自动选择回忆卡」时，读取自有回忆卡库存并通过 engine-deck 对比游戏推荐编成选出最优 4 张回忆卡；关闭或不可用时自动回退游戏推荐。",
+        description = "开启「自动选择回忆卡」时，读取自有回忆卡库存并通过 engine-deck 对比游戏推荐编成选出最优回忆卡（普通剧本 4 张 / H.I.F 本战 1 张预选回忆）；关闭或不可用时自动回退游戏默认。",
         default = true,
     },
     {
@@ -321,6 +321,7 @@ M.defaults = {
     -- Economy & shop thresholds
     shopMinPP = 150,
     shopReservePP = 40,
+    maxShopRefreshes = 4,
     customizeMinPP = 100,
 
     -- Prefer SP lessons strongly over normal lessons

@@ -150,3 +150,67 @@ fn dynamic_shop_economics_drops_reserve_and_penalty_on_last_shop() {
     assert_eq!(res_one, 20);
     assert!(pen_one < pen_mid);
 }
+
+#[test]
+fn interval_steps_count_as_shop_and_shop_refresh_evaluates_pre_final_and_caps() {
+    let hif_days: BTreeMap<u32, Vec<String>> = serde_json::from_value(json!({
+        "6": ["Interval|interval"],
+        "7": ["AuditionMid1|exam"],
+        "8": ["Interval|interval"],
+        "9": ["AuditionFinal|exam"]
+    }))
+    .unwrap();
+    assert!(matches!(
+        itinerary(5, &hif_days).unwrap().as_slice(),
+        [Day::Shop, Day::Midterm, Day::Shop]
+    ));
+    assert_eq!(future_spend_days(6, &hif_days), 1);
+    assert_eq!(future_spend_days(8, &hif_days), 0);
+
+    let make_shop = |pp: i32, price: i32, enabled: bool| -> ShopSnapshot {
+        serde_json::from_value(json!({
+            "producePoint": pp,
+            "shopKind": "interval",
+            "refreshEnabled": enabled,
+            "refreshReady": true,
+            "refreshUsesProducePoint": true,
+            "refreshPrice": price,
+            "refreshRemainCount": -1,
+            "items": [
+                {"index": 0, "resourceType": "ProduceCard", "resourceId": "c1", "price": 80},
+                {"index": 1, "resourceType": "ProduceDrink", "resourceId": "d1", "price": 60}
+            ]
+        }))
+        .unwrap()
+    };
+
+    // Pre-final shop (future_spend_days == 0): recommends PP refresh when pp - price >= minTarget (60).
+    let pre_final = evaluate_shop_refresh(&make_shop(140, 50, true), 0, 0, 0, 4, false);
+    assert_eq!(pre_final["recommend"], true);
+    assert_eq!(pre_final["reason"], "pre_final_leftover_pp");
+    assert_eq!(pre_final["ppAfterRefresh"], 90);
+
+    // Pre-final shop with low PP (100 - 50 = 50 < 60 minTarget): does NOT waste PP refreshing.
+    let low_pp = evaluate_shop_refresh(&make_shop(100, 50, true), 0, 0, 0, 4, false);
+    assert_eq!(low_pp["recommend"], false);
+    assert_eq!(low_pp["reason"], "insufficient_pp_after_refresh");
+
+    // Buy current shelf first if solver found a positive-EV buy.
+    let buy_first = evaluate_shop_refresh(&make_shop(250, 50, true), 0, 0, 0, 4, true);
+    assert_eq!(buy_first["recommend"], false);
+    assert_eq!(buy_first["reason"], "buy_current_shelf_first");
+
+    // Respects hard refresh cap.
+    let capped = evaluate_shop_refresh(&make_shop(300, 50, true), 0, 0, 4, 4, false);
+    assert_eq!(capped["recommend"], false);
+    assert_eq!(capped["reason"], "max_refreshes_reached");
+
+    // Earlier shop (future_spend_days > 0): conserves PP unless abundant surplus & cheap first refresh.
+    let early_conserve = evaluate_shop_refresh(&make_shop(180, 50, true), 40, 1, 0, 4, false);
+    assert_eq!(early_conserve["recommend"], false);
+    assert_eq!(early_conserve["reason"], "conserve_pp_for_future_shops");
+
+    let early_rich = evaluate_shop_refresh(&make_shop(320, 50, true), 40, 1, 0, 4, false);
+    assert_eq!(early_rich["recommend"], true);
+    assert_eq!(early_rich["reason"], "abundant_pp_cheap_refresh");
+}
