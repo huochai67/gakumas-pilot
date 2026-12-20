@@ -220,6 +220,7 @@ namespace GakumasPilotBridge
                 case "produce_live_action": return ProduceLiveBridge.Act(p);
                 case "produce_shop_buy": return Msg(ProduceBridge.ProduceShopBuy(Int(p, "index", 0)));
                 case "produce_shop_reroll": return Msg(ProduceBridge.ProduceShopReroll());
+                case "produce_shop_refresh": return ProduceBridge.ProduceShopRefresh(p);
                 case "produce_shop_exit": return Msg(ProduceBridge.ProduceShopExit());
                 case "produce_outing_choose": return Msg(ProduceBridge.ProduceOutingChoose(Str(p, "businessType"), Int(p, "index", 1)));
                 case "produce_customize_choose": return Msg(ProduceBridge.ProduceCustomizeChoose(

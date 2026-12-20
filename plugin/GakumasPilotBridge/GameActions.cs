@@ -298,6 +298,32 @@ namespace GakumasPilotBridge
                 if (expected != actual || exchange == null) return Blocked("exchange authorization required");
                 return ShopBridge.ExchangeBuy(p, exchange);
             }
+            if (actual == nameof(Campus.InGame.ScheduleIntervalRerollConfirmSheetPresenter))
+            {
+                var rerollModel = PresenterUtil.ReadModel<Campus.InGame.ScheduleIntervalRerollConfirmSheetModel>(sheet);
+                if (expected != actual || rerollModel == null)
+                    return Blocked("interval reroll confirmation requires matching expectedLayer and model");
+                bool hasExpectedPrice = p.ValueKind == JsonValueKind.Object
+                    && p.TryGetProperty("expectedPrice", out var priceEl)
+                    && priceEl.ValueKind != JsonValueKind.Null;
+                bool hasExpectedPP = p.ValueKind == JsonValueKind.Object
+                    && p.TryGetProperty("expectedPP", out var ppEl)
+                    && ppEl.ValueKind != JsonValueKind.Null;
+                if (hasExpectedPrice)
+                {
+                    int expPrice = BridgeDispatch.Int(p, "expectedPrice", -1);
+                    if (expPrice < 0 || rerollModel.RerollPrice != expPrice)
+                        return Blocked($"interval reroll price mismatch: expected={expPrice}, actual={rerollModel.RerollPrice}");
+                }
+                if (hasExpectedPP)
+                {
+                    int expPP = BridgeDispatch.Int(p, "expectedPP", -1);
+                    if (expPP < 0 || rerollModel.ProducePoint != expPP)
+                        return Blocked($"interval reroll PP mismatch: expected={expPP}, actual={rerollModel.ProducePoint}");
+                }
+                if (rerollModel.ProducePoint < rerollModel.RerollPrice)
+                    return Blocked($"interval reroll insufficient PP: price={rerollModel.RerollPrice}, pp={rerollModel.ProducePoint}");
+            }
             if (actual == nameof(ShopProductConfirmSheetPresenter))
             {
                 if (expected != actual) return Blocked("free pack authorization required");

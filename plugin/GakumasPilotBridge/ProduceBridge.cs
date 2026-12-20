@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Reflection;
 using System.Text;
+using System.Text.Json;
 using Campus.ADV;
 using Campus.Common.Proto.Client.Enums;
 using Campus.InGame;
@@ -389,6 +390,8 @@ namespace GakumasPilotBridge
                         shopProduceCardUpgradePrice = 0,
                         shopProduceCardDeletePrice = 0,
                         shopRemainRerollCount = 0,
+                        intervalRerollPrice = 0,
+                        userSelectionMemoryId = "",
                         produceCardRemainSelectRerollCount = 0,
                         produceCardRemainExcludeCount = 0,
                         currentOptions,
@@ -436,10 +439,13 @@ namespace GakumasPilotBridge
                 int voteCount = 0, star = 0;
                 try { voteCount = p.VoteCount; } catch { }
                 try { star = p.Star; } catch { }
-                int shopUp = 0, shopDel = 0, shopReroll = 0, cardReroll = 0, cardExclude = 0;
+                int shopUp = 0, shopDel = 0, shopReroll = 0, intervalRerollPrice = 0, cardReroll = 0, cardExclude = 0;
+                string userSelectionMemoryId = "";
                 try { shopUp = p.ShopProduceCardUpgradePrice; } catch { }
                 try { shopDel = p.ShopProduceCardDeletePrice; } catch { }
                 try { shopReroll = p.ShopRemainRerollCount; } catch { }
+                try { intervalRerollPrice = p.IntervalRerollPrice; } catch { }
+                try { userSelectionMemoryId = p.UserSelectionMemoryId ?? ""; } catch { }
                 try { cardReroll = p.ProduceCardRemainSelectRerollCount; } catch { }
                 try { cardExclude = p.ProduceCardRemainExcludeCount; } catch { }
                 int staminaRecoverRatePermil = 0, staminaReduceRatePermil = 0, staminaRecoverDisableTurn = 0;
@@ -599,6 +605,8 @@ namespace GakumasPilotBridge
                     shopProduceCardUpgradePrice = shopUp,
                     shopProduceCardDeletePrice = shopDel,
                     shopRemainRerollCount = shopReroll,
+                    intervalRerollPrice,
+                    userSelectionMemoryId,
                     produceCardRemainSelectRerollCount = cardReroll,
                     produceCardRemainExcludeCount = cardExclude,
                     currentOptions,
@@ -1101,7 +1109,8 @@ namespace GakumasPilotBridge
                         var c = candidates[i];
                         if (c == null) continue;
                         string tn = c.StepType.ToString();
-                        if (tn == "Refresh" || tn == "Interval") { if (refreshOk) selectable.Add(tn); continue; }
+                        if (tn == "Refresh") { if (refreshOk) selectable.Add(tn); continue; }
+                        if (tn == "Interval") { selectable.Add(tn); continue; }
                         selectable.Add(tn);
                     }
                 }
@@ -1468,48 +1477,354 @@ namespace GakumasPilotBridge
             }
         }
 
+        private sealed class IntervalSlotEntry
+        {
+            internal Campus.InGame.Schedule.ScheduleIntervalProduct Product;
+            internal string SlotCategory;
+            internal int CategoryIndex;
+        }
+
+        private static List<IntervalSlotEntry> CollectIntervalProducts(Campus.InGame.ScheduleIntervalScreenModel model)
+        {
+            var list = new List<IntervalSlotEntry>();
+            if (model == null) return list;
+
+            void AddList(Il2CppSystem.Collections.Generic.IReadOnlyList<Campus.InGame.Schedule.ScheduleIntervalProduct> src, string category)
+            {
+                if (src == null) return;
+                try
+                {
+                    var col = src.Cast<Il2CppSystem.Collections.Generic.IReadOnlyCollection<Campus.InGame.Schedule.ScheduleIntervalProduct>>();
+                    int count = col.Count;
+                    for (int i = 0; i < count; i++)
+                    {
+                        var prod = src[i];
+                        if (prod == null) continue;
+                        list.Add(new IntervalSlotEntry { Product = prod, SlotCategory = category, CategoryIndex = i });
+                    }
+                }
+                catch { }
+            }
+
+            try { AddList(model.BuyCardProductList?.Value, "buy_card"); } catch { }
+            try { AddList(model.ChangeCardProductList?.Value, "change_card"); } catch { }
+            try { AddList(model.BuyDrinkProductList?.Value, "buy_drink"); } catch { }
+            try
+            {
+                var up = model.CardUpgradeProduct?.Value;
+                if (up != null) list.Add(new IntervalSlotEntry { Product = up, SlotCategory = "card_upgrade", CategoryIndex = 0 });
+            }
+            catch { }
+            try
+            {
+                var cust = model.CardCustomizeProduct?.Value;
+                if (cust != null) list.Add(new IntervalSlotEntry { Product = cust, SlotCategory = "card_customize", CategoryIndex = 0 });
+            }
+            catch { }
+            try
+            {
+                var sta = model.RecoverStaminaProduct?.Value;
+                if (sta != null) list.Add(new IntervalSlotEntry { Product = sta, SlotCategory = "recover_stamina", CategoryIndex = 0 });
+            }
+            catch { }
+            return list;
+        }
+
+        private static object BuildIntervalShopItem(
+            Campus.InGame.Schedule.ScheduleIntervalProduct prod,
+            Campus.Common.Proto.Client.Transaction.UserProduceProgressInterval raw,
+            int idx,
+            string slotCategory)
+        {
+            var src = raw ?? prod?._product;
+            var resourceType = prod != null ? prod.ResourceType : (src?.ResourceType ?? ProduceResourceType.Unknown);
+            string resourceId = src?.ResourceId ?? "";
+            if (string.IsNullOrEmpty(resourceId) && prod != null)
+            {
+                try { resourceId = prod.Card?.Id ?? prod.Drink?.Id ?? prod.Item?.Id ?? ""; } catch { }
+            }
+            int upgradeCount = src != null ? src.UpgradeCount : (prod?.Card?.UpgradeCount ?? 0);
+            int position = prod != null ? prod.PositionNumber : (src?.PositionNumber ?? 0);
+            int price = prod != null ? prod.Price : (src?.Price ?? 0);
+            int nextPrice = src?.NextPrice ?? 0;
+            bool purchased = prod != null ? prod.Purchased : (src?.Purchased ?? false);
+            bool isExclude = prod != null && prod.IsExclude;
+            bool canBuy = prod != null ? prod.CanBuy : !purchased;
+            int remainCount = -1;
+            int staminaRecoverValue = src?.StaminaRecoverValue ?? 0;
+            if (prod != null)
+            {
+                var edit = prod.TryCast<Campus.InGame.Schedule.ScheduleIntervalCardEditProduct>();
+                if (edit != null) remainCount = edit.RemainCount;
+                var rec = prod.TryCast<Campus.InGame.Schedule.ScheduleIntervalRecoverStaminaProduct>();
+                if (rec != null) staminaRecoverValue = rec.StaminaRecoverValue;
+            }
+
+            string name = "";
+            try { name = (prod != null ? prod.Name : src?.Name) ?? ""; } catch { }
+            string description = "";
+            try { description = DescribeSegments(prod != null ? prod.DescriptionList : src?.DescriptionList); } catch { }
+            string rarity = LookupShopItemRarity(resourceType, resourceId, upgradeCount);
+            if (string.IsNullOrEmpty(rarity) && resourceType == ProduceResourceType.CardChange && !string.IsNullOrEmpty(resourceId))
+                rarity = LookupShopItemRarity(ProduceResourceType.ProduceCard, resourceId, upgradeCount);
+
+            string planType = "";
+            if (resourceType == ProduceResourceType.ProduceDrink)
+            {
+                try
+                {
+                    var drink = prod?.Drink ?? src?.Drink;
+                    if (drink != null) planType = DrinkPlanLabel(drink.PlanType);
+                }
+                catch { }
+                if ((string.IsNullOrEmpty(planType) || string.IsNullOrEmpty(description)) && !string.IsNullOrEmpty(resourceId))
+                {
+                    try
+                    {
+                        var dm = Campus.Common.Master.MasterManager.ProduceDrinkMaster?.FindByKey(resourceId);
+                        if (dm != null)
+                        {
+                            if (string.IsNullOrEmpty(planType)) planType = DrinkPlanLabel(dm.PlanType);
+                            if (string.IsNullOrEmpty(description)) description = DescribeSegments(dm.ProduceDescriptions);
+                        }
+                    }
+                    catch { }
+                }
+            }
+
+            return new
+            {
+                index = idx,
+                position,
+                name,
+                resourceId,
+                resourceType = resourceType.ToString(),
+                rarity,
+                planType,
+                description,
+                price,
+                nextPrice,
+                purchased,
+                locked = false,
+                upgradeCount,
+                discount = false,
+                canBuy,
+                isExclude,
+                remainCount,
+                staminaRecoverValue,
+                slotCategory
+            };
+        }
+
+        private static string SlotCategoryForIntervalResourceType(ProduceResourceType rt)
+        {
+            return rt switch
+            {
+                ProduceResourceType.ProduceCard or ProduceResourceType.IdolCardProduceCard or ProduceResourceType.SupportCardProduceCard => "buy_card",
+                ProduceResourceType.CardChange => "change_card",
+                ProduceResourceType.ProduceDrink => "buy_drink",
+                ProduceResourceType.CardUpgrade => "card_upgrade",
+                ProduceResourceType.CardCustomize => "card_customize",
+                ProduceResourceType.Stamina => "recover_stamina",
+                _ => "interval"
+            };
+        }
+
         internal static object ReadProduceShop()
         {
             var items = new List<object>();
             try
             {
-                var shops = UnityEngine.Object.FindObjectsOfType<Campus.InGame.Schedule.ScheduleShopScreenPresenter>();
-                Campus.InGame.Schedule.ScheduleShopScreenPresenter shop = null;
-                if (shops != null)
-                {
-                    foreach (var s in shops)
-                    {
-                        if (s != null && s.gameObject != null && s.gameObject.activeInHierarchy) { shop = s; break; }
-                    }
-                }
-                var views = UnityEngine.Object.FindObjectsOfType<Campus.InGame.Schedule.ScheduleShopScreenView>();
-                Campus.InGame.Schedule.ScheduleShopScreenView view = null;
-                if (views != null)
-                {
-                    foreach (var v in views)
-                    {
-                        if (v != null && v.gameObject != null && v.gameObject.activeInHierarchy) { view = v; break; }
-                    }
-                }
-
-                var model = shop?._model;
-                var prodArr = model?.ProductList;
-                bool viewReady = view != null
-                    && view._rootCanvasGroup != null
-                    && IsCanvasChainReady(view._rootCanvasGroup.transform)
-                    && !GameReaders.DetectLoading();
-                bool shopScreenOpen = shop != null && viewReady && prodArr != null && prodArr.Length > 0;
-
                 var p = Campus.Common.User.UserDataManager.UserProduceProgress;
                 bool inProgress = p != null && p.IsInProgress;
                 int producePoint = p != null ? p.ProducePoint : 0;
-                int upgradePrice = 0, deletePrice = 0, remainReroll = 0;
+                int upgradePrice = 0, deletePrice = 0, remainReroll = 0, intervalRerollPrice = 0;
+                bool hiddenShopReroll = false;
                 if (p != null)
                 {
                     try { upgradePrice = p.ShopProduceCardUpgradePrice; } catch { }
                     try { deletePrice = p.ShopProduceCardDeletePrice; } catch { }
                     try { remainReroll = p.ShopRemainRerollCount; } catch { }
+                    try { intervalRerollPrice = p.IntervalRerollPrice; } catch { }
+                    try { hiddenShopReroll = p.HiddenShopReroll; } catch { }
                 }
+
+                var topScreen = GameReaders.TopScreen();
+                var layers = Campus.Common.ScreenLayerManager.Instance;
+                var topLayer = layers?.GetTopLayer();
+                bool noOverlay = topLayer == null && (layers == null || !layers.HasActive);
+                bool loading = GameReaders.DetectLoading();
+                bool errorSheet = GameReaders.GoNamedActive("ErrorSheet(Clone)");
+
+                var topInterval = topScreen?.TryCast<Campus.InGame.Schedule.ScheduleIntervalScreenPresenter>();
+                var topShop = topScreen?.TryCast<Campus.InGame.Schedule.ScheduleShopScreenPresenter>();
+
+                Campus.InGame.Schedule.ScheduleIntervalScreenPresenter interval = topInterval;
+                if (interval == null && topShop == null)
+                {
+                    var intervals = UnityEngine.Object.FindObjectsOfType<Campus.InGame.Schedule.ScheduleIntervalScreenPresenter>();
+                    if (intervals != null)
+                    {
+                        foreach (var s in intervals)
+                        {
+                            if (s != null && s.gameObject != null && s.gameObject.activeInHierarchy) { interval = s; break; }
+                        }
+                    }
+                }
+
+                bool preferInterval = interval != null || (topShop == null && p != null && p.StepType == ProduceStepType.Interval);
+                if (preferInterval)
+                {
+                    Campus.InGame.Schedule.ScheduleIntervalScreenView iview = interval?._view;
+                    if (iview == null)
+                    {
+                        var iviews = UnityEngine.Object.FindObjectsOfType<Campus.InGame.Schedule.ScheduleIntervalScreenView>();
+                        if (iviews != null)
+                        {
+                            foreach (var v in iviews)
+                            {
+                                if (v != null && v.gameObject != null && v.gameObject.activeInHierarchy) { iview = v; break; }
+                            }
+                        }
+                    }
+                    var imodel = interval?._model;
+                    var entries = CollectIntervalProducts(imodel);
+                    if (entries.Count > 0)
+                    {
+                        for (int idx = 0; idx < entries.Count; idx++)
+                        {
+                            var e = entries[idx];
+                            if (e.SlotCategory == "card_upgrade" && upgradePrice == 0) upgradePrice = e.Product.Price;
+                            items.Add(BuildIntervalShopItem(e.Product, null, idx, e.SlotCategory));
+                        }
+                    }
+                    else
+                    {
+                        var allInt = Campus.Common.User.UserDataManager.UserProduceProgressIntervalList?.GetAll();
+                        if (allInt != null)
+                        {
+                            var fallback = new List<Campus.Common.Proto.Client.Transaction.UserProduceProgressInterval>();
+                            foreach (var s in allInt) if (s != null) fallback.Add(s);
+                            fallback.Sort((a, b) => a.PositionNumber.CompareTo(b.PositionNumber));
+                            for (int idx = 0; idx < fallback.Count; idx++)
+                            {
+                                var raw = fallback[idx];
+                                items.Add(BuildIntervalShopItem(null, raw, idx, SlotCategoryForIntervalResourceType(raw.ResourceType)));
+                            }
+                        }
+                    }
+
+                    bool viewReady = iview != null
+                        && iview._rootCanvasGroup != null
+                        && IsCanvasChainReady(iview._rootCanvasGroup.transform)
+                        && (iview.CloseButton == null || IsCanvasChainReady(iview.CloseButton.transform))
+                        && !loading;
+                    bool shopScreenOpen = interval != null && viewReady && entries.Count > 0;
+
+                    int liveRerollPrice = intervalRerollPrice;
+                    try
+                    {
+                        var rp = imodel?.RerollPrice;
+                        if (rp != null) liveRerollPrice = rp.Value;
+                    }
+                    catch { }
+
+                    var rerollBtn = iview?.RerollButton;
+                    bool refreshAvailable = liveRerollPrice >= 0 && rerollBtn != null && rerollBtn.gameObject.activeInHierarchy;
+                    bool refreshEnabled = refreshAvailable && rerollBtn.IsEnabled && !rerollBtn.IsDisabled && producePoint >= liveRerollPrice;
+                    bool refreshReady = refreshEnabled && viewReady && !errorSheet && noOverlay
+                        && topInterval != null
+                        && IsCanvasChainReady(rerollBtn.transform)
+                        && !PresenterUtil.IsBlockedByOverlay(rerollBtn.transform, out _);
+
+                    int selectIndex = -1;
+                    try
+                    {
+                        var selProd = imodel?.SelectedProduct?.Value;
+                        if (selProd != null)
+                        {
+                            for (int idx = 0; idx < entries.Count; idx++)
+                            {
+                                if (entries[idx].Product.PositionNumber == selProd.PositionNumber) { selectIndex = idx; break; }
+                            }
+                        }
+                    }
+                    catch { }
+                    string selectedName = "";
+                    try { selectedName = CampusTextValue(iview?._selectedProductContents?.productName); } catch { }
+                    bool buyDisabled = true;
+                    try
+                    {
+                        var execBtn = iview?.ExecuteButton;
+                        var execModel = imodel?.ExecuteButtonModel?.Value;
+                        buyDisabled = execBtn == null || execBtn.IsDisabled || !execBtn.IsEnabled
+                            || (execModel != null && execModel.IsDisabled);
+                    }
+                    catch { }
+                    int intervalUpgradeRemainCount = -1, intervalCustomizeRemainCount = -1;
+                    if (imodel != null)
+                    {
+                        try { intervalUpgradeRemainCount = imodel.GetRemainCardUpgradeCount(); } catch { }
+                        try { intervalCustomizeRemainCount = imodel.GetRemainCardCustomizeCount(); } catch { }
+                    }
+
+                    return new
+                    {
+                        inProgress,
+                        shopScreenOpen,
+                        shopKind = "interval",
+                        producePoint,
+                        upgradePrice,
+                        deletePrice,
+                        remainRerollCount = -1,
+                        refreshAvailable,
+                        refreshEnabled,
+                        refreshReady,
+                        refreshPrice = liveRerollPrice,
+                        refreshUsesProducePoint = true,
+                        refreshRemainCount = -1,
+                        intervalUpgradeRemainCount,
+                        intervalCustomizeRemainCount,
+                        selectIndex,
+                        selectedName,
+                        buyDisabled,
+                        items,
+                        error = (items.Count == 0 && !shopScreenOpen) ? "not in produce shop" : ""
+                    };
+                }
+
+                Campus.InGame.Schedule.ScheduleShopScreenPresenter shop = topShop;
+                if (shop == null)
+                {
+                    var shops = UnityEngine.Object.FindObjectsOfType<Campus.InGame.Schedule.ScheduleShopScreenPresenter>();
+                    if (shops != null)
+                    {
+                        foreach (var s in shops)
+                        {
+                            if (s != null && s.gameObject != null && s.gameObject.activeInHierarchy) { shop = s; break; }
+                        }
+                    }
+                }
+                Campus.InGame.Schedule.ScheduleShopScreenView view = shop?._view;
+                if (view == null)
+                {
+                    var views = UnityEngine.Object.FindObjectsOfType<Campus.InGame.Schedule.ScheduleShopScreenView>();
+                    if (views != null)
+                    {
+                        foreach (var v in views)
+                        {
+                            if (v != null && v.gameObject != null && v.gameObject.activeInHierarchy) { view = v; break; }
+                        }
+                    }
+                }
+
+                var model = shop?._model;
+                var prodArr = model?.ProductList;
+                bool shopViewReady = view != null
+                    && view._rootCanvasGroup != null
+                    && IsCanvasChainReady(view._rootCanvasGroup.transform)
+                    && !loading;
+                bool regularShopOpen = shop != null && shopViewReady && prodArr != null && prodArr.Length > 0;
 
                 if (prodArr != null && prodArr.Length > 0)
                 {
@@ -1535,36 +1850,54 @@ namespace GakumasPilotBridge
                     }
                 }
 
-                int selectIndex = -1;
+                int shopSelectIndex = -1;
                 try
                 {
                     var sv = ReadReactiveValue(model, "SelectIndex");
-                    if (sv is int si) selectIndex = si;
+                    if (sv is int si) shopSelectIndex = si;
                 }
                 catch { }
-                string selectedName = "";
-                try { selectedName = CampusTextValue(view?._selectProductName); } catch { }
-                bool buyDisabled = true;
-                try { buyDisabled = view?.BuyButton == null || view.BuyButton.IsDisabled; } catch { }
+                string shopSelectedName = "";
+                try { shopSelectedName = CampusTextValue(view?._selectProductName); } catch { }
+                bool shopBuyDisabled = true;
+                try { shopBuyDisabled = view?.BuyButton == null || view.BuyButton.IsDisabled; } catch { }
+
+                var shopRerollBtn = view?.RerollButton;
+                bool shopRefreshAvailable = !hiddenShopReroll && remainReroll > 0
+                    && shopRerollBtn != null && shopRerollBtn.gameObject.activeInHierarchy;
+                bool shopRefreshEnabled = shopRefreshAvailable && shopRerollBtn.IsEnabled && !shopRerollBtn.IsDisabled;
+                bool shopRefreshReady = shopRefreshEnabled && shopViewReady && !errorSheet && noOverlay
+                    && topShop != null && (model == null || !model.InProgress)
+                    && IsCanvasChainReady(shopRerollBtn.transform)
+                    && !PresenterUtil.IsBlockedByOverlay(shopRerollBtn.transform, out _);
 
                 return new
                 {
                     inProgress,
-                    shopScreenOpen,
+                    shopScreenOpen = regularShopOpen,
+                    shopKind = (regularShopOpen || items.Count > 0) ? "shop" : "",
                     producePoint,
                     upgradePrice,
                     deletePrice,
                     remainRerollCount = remainReroll,
-                    selectIndex,
-                    selectedName,
-                    buyDisabled,
+                    refreshAvailable = shopRefreshAvailable,
+                    refreshEnabled = shopRefreshEnabled,
+                    refreshReady = shopRefreshReady,
+                    refreshPrice = 0,
+                    refreshUsesProducePoint = false,
+                    refreshRemainCount = remainReroll,
+                    intervalUpgradeRemainCount = -1,
+                    intervalCustomizeRemainCount = -1,
+                    selectIndex = shopSelectIndex,
+                    selectedName = shopSelectedName,
+                    buyDisabled = shopBuyDisabled,
                     items,
-                    error = (items.Count == 0 && !shopScreenOpen) ? "not in produce shop" : ""
+                    error = (items.Count == 0 && !regularShopOpen) ? "not in produce shop" : ""
                 };
             }
             catch (Exception e)
             {
-                return new { inProgress = false, shopScreenOpen = false, items, error = "produce_shop failed: " + e.Message };
+                return new { inProgress = false, shopScreenOpen = false, shopKind = "", items, error = "produce_shop failed: " + e.Message };
             }
         }
 
@@ -1620,7 +1953,12 @@ namespace GakumasPilotBridge
                 purchased = s.Purchased,
                 locked = s.Lock,
                 upgradeCount = s.UpgradeCount,
-                discount
+                discount,
+                canBuy = !s.Purchased && !s.Lock,
+                isExclude = false,
+                remainCount = -1,
+                staminaRecoverValue = 0,
+                slotCategory = "shop"
             };
         }
 
@@ -2069,10 +2407,23 @@ namespace GakumasPilotBridge
             string selectedIdolCardName = "";
             bool selectedIdolDisabled = false;
             string selectedIdolDisableReason = "";
+            bool isHifFinalRound = false;
+            string selectedSelectionMemoryId = "";
             var screen = GameReaders.TopScreen();
             bool supportSelectOpen = screen?.TryCast<Campus.OutGame.ProduceSupportCardSelectScreenPresenter>() != null;
             bool memorySelectOpen = screen?.TryCast<Campus.OutGame.ProduceMemorySelectScreenPresenter>() != null;
-            bool startConfirmOpen = screen?.TryCast<Campus.OutGame.ProduceStartScreenPresenter>() != null;
+            var startPresenter = screen?.TryCast<Campus.OutGame.ProduceStartScreenPresenter>();
+            bool startConfirmOpen = startPresenter != null;
+            if (startPresenter != null)
+            {
+                try
+                {
+                    var startInfo = startPresenter._model?.SelectInfo;
+                    isHifFinalRound = startInfo?.Produce?.ProduceSplitType == ProduceSplitType.Final;
+                    selectedSelectionMemoryId = startInfo?.SelectionMemory?.Id ?? "";
+                }
+                catch { }
+            }
 
             try
             {
@@ -2094,6 +2445,13 @@ namespace GakumasPilotBridge
                     var model = idols[0]._model;
                     if (model != null)
                     {
+                        try
+                        {
+                            isHifFinalRound = model.IsHifFinalRound;
+                            selectedSelectionMemoryId = model.CurrentSelectionMemory?.Value?.Id
+                                ?? model.SelectInfo?.SelectionMemory?.Id ?? "";
+                        }
+                        catch { }
                         try
                         {
                             var si = model.SelectInfo;
@@ -2154,10 +2512,12 @@ namespace GakumasPilotBridge
                 selectedIdolCardName,
                 selectedIdolDisabled,
                 selectedIdolDisableReason,
+                isHifFinalRound,
+                selectedSelectionMemoryId,
                 supportSelectOpen,
                 memorySelectOpen,
                 startConfirmOpen,
-                formation = includeFormation && (supportSelectOpen || memorySelectOpen || startConfirmOpen)
+                formation = includeFormation && (supportSelectOpen || memorySelectOpen || startConfirmOpen || (idolSelectOpen && isHifFinalRound))
                     ? ProduceFormation.Read() : null
             };
         }
@@ -2737,6 +3097,29 @@ namespace GakumasPilotBridge
                 Campus.Common.Proto.Client.Transaction.UserIdolCard targetUserCard = null;
                 Campus.Common.Proto.Client.Master.IdolCard targetMaster = null;
 
+                bool isHifFinal = false;
+                try { isHifFinal = model.IsHifFinalRound; } catch { }
+                HashSet<string> hifCardIds = null;
+                if (isHifFinal)
+                {
+                    hifCardIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    try
+                    {
+                        var sms = model._selectionMemories ?? Campus.Common.User.UserDataManager.ApiResponseCacheData?.SelectionMemories;
+                        if (sms != null)
+                        {
+                            var col = sms.Cast<Il2CppSystem.Collections.Generic.IReadOnlyCollection<Campus.Common.Data.ISelectionMemory>>();
+                            for (int i = 0; i < col.Count; i++)
+                            {
+                                var sm = sms[i];
+                                if (sm != null && !string.IsNullOrEmpty(sm.IdolCardId))
+                                    hifCardIds.Add(sm.IdolCardId);
+                            }
+                        }
+                    }
+                    catch { }
+                }
+
                 var allOwned = Campus.Common.User.UserDataManager.UserIdolCardList?.GetAll();
                 if (!string.IsNullOrEmpty(wantCardId))
                 {
@@ -2754,6 +3137,8 @@ namespace GakumasPilotBridge
                     }
                     if (targetUserCard == null)
                         return $"IDOL_CARD_NOT_OWNED: {wantCardId}";
+                    if (isHifFinal && hifCardIds != null && hifCardIds.Count > 0 && !hifCardIds.Contains(targetUserCard.IdolCardId))
+                        return $"IDOL_NO_SELECTION_MEMORY: {wantCardId}";
                 }
                 else if (!string.IsNullOrEmpty(wantCharId))
                 {
@@ -2766,6 +3151,7 @@ namespace GakumasPilotBridge
                             var ic = uc.GetIdolCard() ?? Campus.Common.Master.MasterManager.IdolCardMaster?.FindByKey(uc.IdolCardId);
                             if (ic == null) continue;
                             if (!string.Equals(ic.CharacterId, wantCharId, StringComparison.OrdinalIgnoreCase)) continue;
+                            if (isHifFinal && hifCardIds != null && hifCardIds.Count > 0 && !hifCardIds.Contains(uc.IdolCardId)) continue;
                             int pot = 0, lim = 0;
                             try { pot = uc.PotentialRankInt; } catch { }
                             try { lim = uc.LevelLimitRankInt; } catch { }
@@ -2779,7 +3165,9 @@ namespace GakumasPilotBridge
                         }
                     }
                     if (targetUserCard == null)
-                        return $"CHARACTER_CARD_NOT_OWNED: {wantCharId}";
+                        return isHifFinal
+                            ? $"IDOL_NO_SELECTION_MEMORY: character={wantCharId}"
+                            : $"CHARACTER_CARD_NOT_OWNED: {wantCharId}";
                 }
                 else
                 {
@@ -3014,16 +3402,146 @@ namespace GakumasPilotBridge
             catch (Exception e) { return "produce_reward_action failed: " + e.Message; }
         }
 
+        private static Campus.InGame.Schedule.ScheduleIntervalProductButton ResolveIntervalProductButton(
+            Campus.InGame.Schedule.ScheduleIntervalScreenView view,
+            IntervalSlotEntry entry)
+        {
+            var content = view?._productButtons;
+            if (content == null || entry == null) return null;
+            switch (entry.SlotCategory)
+            {
+                case "buy_card":
+                    return content.buyCardButtons != null && entry.CategoryIndex < content.buyCardButtons.Length
+                        ? content.buyCardButtons[entry.CategoryIndex] : null;
+                case "change_card":
+                    return content.changeCardButtons != null && entry.CategoryIndex < content.changeCardButtons.Length
+                        ? content.changeCardButtons[entry.CategoryIndex] : null;
+                case "buy_drink":
+                    return content.buyDrinkButtons != null && entry.CategoryIndex < content.buyDrinkButtons.Length
+                        ? content.buyDrinkButtons[entry.CategoryIndex] : null;
+                case "card_upgrade":
+                    return content.upgradeCardButton;
+                case "card_customize":
+                    return content.customizeCardButton;
+                case "recover_stamina":
+                    return content.recoverStaminaButton;
+                default:
+                    try { return content.GetProductButton(entry.Product.ResourceType, entry.CategoryIndex); }
+                    catch { return null; }
+            }
+        }
+
+        private static string ProduceIntervalBuy(Campus.InGame.Schedule.ScheduleIntervalScreenPresenter p, int index0)
+        {
+            if (p == null || !p.gameObject.activeInHierarchy)
+                return "no produce shop screen";
+            var view = p._view;
+            if (view == null || !view.gameObject.activeInHierarchy || view._rootCanvasGroup == null
+                || !IsCanvasChainReady(view._rootCanvasGroup.transform))
+                return "SHOP_VIEW_NOT_READY";
+
+            var model = p._model;
+            var entries = CollectIntervalProducts(model);
+            if (index0 < 0 || index0 >= entries.Count)
+                return $"SHOP_INDEX_OUT_OF_RANGE: {index0}";
+
+            var entry = entries[index0];
+            var prod = entry.Product;
+            if (prod == null) return $"SHOP_SLOT_EMPTY: {index0}";
+            if (prod.Purchased) return $"SHOP_ALREADY_PURCHASED: {prod.Name}";
+            if (prod.IsExclude) return $"SHOP_BUY_DISABLED: excluded index={index0} pos={prod.PositionNumber} name={prod.Name}";
+
+            var edit = prod.TryCast<Campus.InGame.Schedule.ScheduleIntervalCardEditProduct>();
+            if (edit != null && edit.RemainCount <= 0)
+                return $"SHOP_BUY_DISABLED: no remaining count index={index0} pos={prod.PositionNumber} name={prod.Name}";
+            if (!prod.CanBuy)
+                return $"SHOP_BUY_DISABLED: interval product unavailable (canBuy=false) index={index0} pos={prod.PositionNumber} name={prod.Name}";
+
+            int price = prod.Price;
+            var prog = Campus.Common.User.UserDataManager.UserProduceProgress;
+            int pp = prog != null ? prog.ProducePoint : 0;
+            if (price > pp)
+                return $"SHOP_BUY_DISABLED: insufficient PP (price={price}, pp={pp}) index={index0} pos={prod.PositionNumber} name={prod.Name}";
+
+            var prodBtn = ResolveIntervalProductButton(view, entry);
+            if (prodBtn != null)
+            {
+                if (prodBtn._isSoldout) return $"SHOP_ALREADY_PURCHASED: {prod.Name}";
+                if (prodBtn._isEmpty) return $"SHOP_SLOT_EMPTY: {index0}";
+            }
+
+            // CardUpgrade / CardCustomize / CardDelete buttons on ScheduleInterval directly open
+            // their card selector overlay on click without updating model.SelectedProduct or using
+            // view.ExecuteButton (same direct-service pattern as ScheduleShop).
+            bool isDirectService = prod.ResourceType == ProduceResourceType.CardUpgrade
+                || prod.ResourceType == ProduceResourceType.CardCustomize
+                || prod.ResourceType == ProduceResourceType.CardDelete;
+            if (isDirectService)
+            {
+                var svcBtn = prodBtn?.Button;
+                if (svcBtn == null || !svcBtn.gameObject.activeInHierarchy || !svcBtn.IsEnabled || svcBtn.IsDisabled
+                    || !IsCanvasChainReady(svcBtn.transform))
+                    return $"SHOP_BUY_DISABLED: interval service button not ready index={index0} pos={prod.PositionNumber} name={prod.Name}";
+                if (PresenterUtil.InvokeCampusButton(svcBtn, out var svcDetail))
+                    return $"produce shop buy clicked (interval, service={prod.ResourceType}, slot={entry.SlotCategory}, index={index0}, pos={prod.PositionNumber}, name={prod.Name}, via={svcDetail})";
+                return $"SHOP_BUY_DISABLED: interval service button blocked ({svcDetail}) index={index0} pos={prod.PositionNumber} name={prod.Name}";
+            }
+
+            bool selected = false;
+            string selectDetail = "";
+            try
+            {
+                if (prodBtn?.Button != null)
+                    selected = PresenterUtil.InvokeCampusButton(prodBtn.Button, out selectDetail);
+            }
+            catch { }
+            if (!selected)
+            {
+                if (selectDetail.StartsWith("blocked:", StringComparison.Ordinal))
+                    return $"SHOP_BUY_DISABLED: interval product button {selectDetail} index={index0} pos={prod.PositionNumber} name={prod.Name}";
+                p.OnSelectProduct(prod.ResourceType, entry.CategoryIndex);
+                selectDetail = $"OnSelectProduct({prod.ResourceType},{entry.CategoryIndex})";
+            }
+
+            if (prod.ResourceType == ProduceResourceType.CardChange
+                && Campus.Common.ScreenLayerManager.Instance?.HasActive == true)
+                return $"produce shop buy clicked (interval, service={prod.ResourceType}, slot={entry.SlotCategory}, index={index0}, pos={prod.PositionNumber}, name={prod.Name}, via={selectDetail})";
+
+            var selProd = model.SelectedProduct?.Value;
+            if (selProd == null || selProd.PositionNumber != prod.PositionNumber)
+                return $"SHOP_BUY_DISABLED: interval selection mismatch index={index0} pos={prod.PositionNumber} name={prod.Name}";
+
+            var execModel = model.ExecuteButtonModel?.Value;
+            if (execModel != null && execModel.IsDisabled)
+                return $"SHOP_BUY_DISABLED: execute disabled ({execModel.DisabledStatus}) index={index0} pos={prod.PositionNumber} name={prod.Name}";
+
+            var execBtn = view.ExecuteButton;
+            if (execBtn == null || execBtn.IsDisabled || !execBtn.IsEnabled || !IsCanvasChainReady(execBtn.transform))
+                return $"SHOP_BUY_DISABLED: execute button not ready index={index0} pos={prod.PositionNumber} name={prod.Name} via={selectDetail}";
+
+            if (PresenterUtil.InvokeCampusButton(execBtn, out var detail))
+                return $"produce shop buy clicked (interval, slot={entry.SlotCategory}, index={index0}, pos={prod.PositionNumber}, name={prod.Name}, sel={selectDetail}, exec={detail})";
+
+            return $"SHOP_BUY_BUTTON_UNWIRED: index={index0} pos={prod.PositionNumber}";
+        }
+
         internal static string ProduceShopBuy(int index0)
         {
             try
             {
                 if (GameReaders.DetectLoading()) return "SHOP_BUSY_LOADING";
                 if (GameReaders.GoNamedActive("ErrorSheet(Clone)")) return "SHOP_ERROR_SHEET_ACTIVE";
-                var topLayer = Campus.Common.ScreenLayerManager.Instance?.GetTopLayer();
+                var layers = Campus.Common.ScreenLayerManager.Instance;
+                var topLayer = layers?.GetTopLayer();
                 if (topLayer != null)
                     return $"SHOP_OVERLAY_ACTIVE: {PresenterUtil.GetIl2CppTypeName(topLayer)}";
-                var p = GameReaders.TopScreen()?.TryCast<Campus.InGame.Schedule.ScheduleShopScreenPresenter>();
+                if (layers != null && layers.HasActive)
+                    return "SHOP_OVERLAY_ACTIVE: unknown";
+                var topScreen = GameReaders.TopScreen();
+                var interval = topScreen?.TryCast<Campus.InGame.Schedule.ScheduleIntervalScreenPresenter>();
+                if (interval != null)
+                    return ProduceIntervalBuy(interval, index0);
+                var p = topScreen?.TryCast<Campus.InGame.Schedule.ScheduleShopScreenPresenter>();
                 if (p == null || !p.gameObject.activeInHierarchy)
                     return "no produce shop screen";
                 var view = p._view;
@@ -3105,6 +3623,128 @@ namespace GakumasPilotBridge
             catch (Exception e) { return "produce_shop_buy failed: " + e.Message; }
         }
 
+        internal static ActionResult ProduceShopRefresh(JsonElement p)
+        {
+            try
+            {
+                if (GameReaders.DetectLoading())
+                    return ActionResult.Blocked("SHOP_BUSY_LOADING");
+                if (GameReaders.GoNamedActive("ErrorSheet(Clone)"))
+                    return ActionResult.Blocked("SHOP_ERROR_SHEET_ACTIVE");
+                var layers = Campus.Common.ScreenLayerManager.Instance;
+                var topLayer = layers?.GetTopLayer();
+                if (topLayer != null)
+                    return ActionResult.Blocked($"SHOP_OVERLAY_ACTIVE: {PresenterUtil.GetIl2CppTypeName(topLayer)}");
+                if (layers != null && layers.HasActive)
+                    return ActionResult.Blocked("SHOP_OVERLAY_ACTIVE: unknown");
+
+                JsonElement priceEl = default;
+                bool hasExpectedPrice = p.ValueKind == JsonValueKind.Object
+                    && p.TryGetProperty("expectedPrice", out priceEl)
+                    && priceEl.ValueKind != JsonValueKind.Null;
+                int expectedPrice = -1;
+                if (hasExpectedPrice)
+                {
+                    if (priceEl.ValueKind != JsonValueKind.Number || !priceEl.TryGetInt32(out expectedPrice) || expectedPrice < 0)
+                        return ActionResult.Blocked("SHOP_REFRESH_INVALID_EXPECTED_PRICE");
+                }
+                JsonElement ppEl = default;
+                bool hasExpectedPP = p.ValueKind == JsonValueKind.Object
+                    && p.TryGetProperty("expectedPP", out ppEl)
+                    && ppEl.ValueKind != JsonValueKind.Null;
+                int expectedPP = -1;
+                if (hasExpectedPP)
+                {
+                    if (ppEl.ValueKind != JsonValueKind.Number || !ppEl.TryGetInt32(out expectedPP) || expectedPP < 0)
+                        return ActionResult.Blocked("SHOP_REFRESH_INVALID_EXPECTED_PP");
+                }
+                string expectedKind = BridgeDispatch.Str(p, "expectedShopKind").Trim();
+
+                var prog = Campus.Common.User.UserDataManager.UserProduceProgress;
+                if (prog == null || !prog.IsInProgress)
+                    return ActionResult.Unavailable("NO_PRODUCE_IN_PROGRESS");
+                int pp = prog.ProducePoint;
+                if (hasExpectedPP && pp != expectedPP)
+                    return ActionResult.Blocked($"SHOP_PP_MISMATCH: expected={expectedPP}, actual={pp}");
+
+                var topScreen = GameReaders.TopScreen();
+                var interval = topScreen?.TryCast<Campus.InGame.Schedule.ScheduleIntervalScreenPresenter>();
+                if (interval != null && interval.gameObject.activeInHierarchy)
+                {
+                    if (!string.IsNullOrEmpty(expectedKind) && !string.Equals(expectedKind, "interval", StringComparison.OrdinalIgnoreCase))
+                        return ActionResult.Blocked($"SHOP_KIND_MISMATCH: expected={expectedKind}, actual=interval");
+                    var view = interval._view;
+                    if (view == null || !view.gameObject.activeInHierarchy || view._rootCanvasGroup == null
+                        || !IsCanvasChainReady(view._rootCanvasGroup.transform))
+                        return ActionResult.Blocked("SHOP_VIEW_NOT_READY");
+
+                    int price = prog.IntervalRerollPrice;
+                    try
+                    {
+                        var rp = interval._model?.RerollPrice;
+                        if (rp != null) price = rp.Value;
+                    }
+                    catch { }
+                    if (price < 0)
+                        return ActionResult.Blocked("SHOP_REFRESH_PRICE_UNAVAILABLE");
+                    if (hasExpectedPrice && price != expectedPrice)
+                        return ActionResult.Blocked($"SHOP_REFRESH_PRICE_MISMATCH: expected={expectedPrice}, actual={price}");
+                    if (pp < price)
+                        return ActionResult.Blocked($"SHOP_REFRESH_INSUFFICIENT_PP: price={price}, pp={pp}");
+
+                    var btn = view.RerollButton;
+                    if (btn == null || !btn.gameObject.activeInHierarchy || !btn.IsEnabled || btn.IsDisabled
+                        || !IsCanvasChainReady(btn.transform))
+                        return ActionResult.Blocked($"SHOP_REFRESH_DISABLED: interval price={price}, pp={pp}");
+                    if (PresenterUtil.IsBlockedByOverlay(btn.transform, out var blocker))
+                        return ActionResult.Blocked("SHOP_REFRESH_BLOCKED: " + blocker);
+
+                    return PresenterUtil.Press(btn, $"produce_shop_refresh (interval, price={price}, pp={pp}): ", "SHOP_REFRESH_BUTTON_UNWIRED");
+                }
+
+                var shop = topScreen?.TryCast<Campus.InGame.Schedule.ScheduleShopScreenPresenter>();
+                if (shop != null && shop.gameObject.activeInHierarchy)
+                {
+                    if (!string.IsNullOrEmpty(expectedKind) && !string.Equals(expectedKind, "shop", StringComparison.OrdinalIgnoreCase))
+                        return ActionResult.Blocked($"SHOP_KIND_MISMATCH: expected={expectedKind}, actual=shop");
+                    var view = shop._view;
+                    if (view == null || !view.gameObject.activeInHierarchy || view._rootCanvasGroup == null
+                        || !IsCanvasChainReady(view._rootCanvasGroup.transform))
+                        return ActionResult.Blocked("SHOP_VIEW_NOT_READY");
+                    if (shop._model != null && shop._model.InProgress)
+                        return ActionResult.Blocked("SHOP_ALREADY_IN_PROGRESS");
+
+                    bool hidden = false;
+                    try { hidden = prog.HiddenShopReroll; } catch { }
+                    int remain = 0;
+                    try { remain = prog.ShopRemainRerollCount; } catch { }
+                    if (hidden || remain <= 0)
+                        return ActionResult.Blocked($"SHOP_REFRESH_NO_REMAINING_COUNT: remain={remain}");
+                    if (hasExpectedPrice && expectedPrice != 0)
+                        return ActionResult.Blocked($"SHOP_REFRESH_PRICE_MISMATCH: expected={expectedPrice}, actual=0");
+
+                    var btn = view.RerollButton;
+                    if (btn == null || !btn.gameObject.activeInHierarchy || !btn.IsEnabled || btn.IsDisabled
+                        || !IsCanvasChainReady(btn.transform))
+                        return ActionResult.Blocked($"SHOP_REFRESH_DISABLED: shop remain={remain}, pp={pp}");
+                    if (PresenterUtil.IsBlockedByOverlay(btn.transform, out var blocker))
+                        return ActionResult.Blocked("SHOP_REFRESH_BLOCKED: " + blocker);
+
+                    return PresenterUtil.Press(btn, $"produce_shop_refresh (shop, remain={remain}, pp={pp}): ", "SHOP_REFRESH_BUTTON_UNWIRED");
+                }
+
+                return ActionResult.Unavailable("NO_PRODUCE_SHOP_SCREEN");
+            }
+            catch (Il2CppInterop.Runtime.Il2CppException e)
+            {
+                return ActionResult.Failed("produce_shop_refresh failed: " + e.Message);
+            }
+            catch (Exception e)
+            {
+                return ActionResult.Failed("produce_shop_refresh failed: " + e.Message);
+            }
+        }
+
         internal static string ProduceShopReroll()
         {
             try
@@ -3121,14 +3761,30 @@ namespace GakumasPilotBridge
         {
             if (GameReaders.DetectLoading()) return "SHOP_EXIT_BUSY_LOADING";
             if (GameReaders.GoNamedActive("ErrorSheet(Clone)")) return "SHOP_EXIT_ERROR_SHEET_ACTIVE";
-            var topLayer = Campus.Common.ScreenLayerManager.Instance?.GetTopLayer();
+            var layers = Campus.Common.ScreenLayerManager.Instance;
+            var topLayer = layers?.GetTopLayer();
             if (topLayer != null)
                 return $"SHOP_EXIT_OVERLAY_ACTIVE: {PresenterUtil.GetIl2CppTypeName(topLayer)}";
+            if (layers != null && layers.HasActive)
+                return "SHOP_EXIT_OVERLAY_ACTIVE: unknown";
+            var topInterval = GameReaders.TopScreen()?.TryCast<Campus.InGame.Schedule.ScheduleIntervalScreenPresenter>();
+            if (topInterval != null && topInterval.gameObject.activeInHierarchy && topInterval._view?.CloseButton != null)
+            {
+                if (PresenterUtil.InvokeCampusButton(topInterval._view.CloseButton, out var idetail))
+                    return "shop exit (interval): " + idetail;
+                return "SHOP_EXIT_BLOCKED: interval close button " + idetail;
+            }
             var views = UnityEngine.Object.FindObjectsOfType<Campus.InGame.Schedule.ScheduleShopScreenView>();
             if (views != null && views.Length > 0 && views[0] != null && views[0].gameObject.activeInHierarchy)
             {
                 if (PresenterUtil.InvokeCampusButton(views[0].CloseButton, out var detail))
                     return "shop exit: " + detail;
+            }
+            var iviews = UnityEngine.Object.FindObjectsOfType<Campus.InGame.Schedule.ScheduleIntervalScreenView>();
+            if (iviews != null && iviews.Length > 0 && iviews[0] != null && iviews[0].gameObject.activeInHierarchy)
+            {
+                if (PresenterUtil.InvokeCampusButton(iviews[0].CloseButton, out var idetail))
+                    return "shop exit (interval): " + idetail;
             }
             var cviews = UnityEngine.Object.FindObjectsOfType<ScheduleCustomizeScreenView>();
             if (cviews != null && cviews.Length > 0 && cviews[0] != null && cviews[0].gameObject.activeInHierarchy)
