@@ -914,7 +914,7 @@ namespace GakumasPilotBridge
             return (config.Turn, config.Vocal, config.Dance, config.Visual, scoreCurve);
         }
 
-        private static object ReadFinalExam(IdolCard idol, string produceId)
+        internal static object ReadFinalExam(IdolCard idol, string produceId)
         {
             var rows = AuditionRows(idol, produceId, true);
             AuditionDifficulty final = null;

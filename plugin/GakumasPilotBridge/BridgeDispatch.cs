@@ -188,6 +188,7 @@ namespace GakumasPilotBridge
                 case "produce_state": return ProduceBridge.ReadProduceState(Bool(p, "includeDeckContext"), Bool(p, "includeEvaluation"), Bool(p, "includeDeckForecast"));
                 case "produce_catalog": return ProduceBridge.ReadProduceCatalog();
                 case "produce_prepare_state": return ProduceBridge.ReadProducePrepareState(Bool(p, "includeFormation"));
+                case "produce_memory_candidates": return ProduceFormation.ReadMemoryCandidates();
                 case "produce_schedule": return ProduceBridge.ReadProduceSchedule();
                 case "produce_options": return ProduceBridge.ReadProduceOptions();
                 case "produce_event": return ProduceBridge.ReadProduceEvent();
