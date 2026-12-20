@@ -12,6 +12,77 @@ local function matches(expected, actual)
     return not expected or expected == "" or expected == actual
 end
 
+local function same_id_set(a, b)
+    if type(a) ~= "table" or type(b) ~= "table" or #a ~= #b or #a == 0 then
+        return false
+    end
+    local counts = {}
+    for _, id in ipairs(a) do
+        counts[id] = (counts[id] or 0) + 1
+    end
+    for _, id in ipairs(b) do
+        local n = counts[id]
+        if not n or n <= 0 then return false end
+        counts[id] = n - 1
+    end
+    return true
+end
+
+local function concat_arrays(a, b)
+    local out = {}
+    if type(a) == "table" then
+        for _, v in ipairs(a) do out[#out + 1] = v end
+    end
+    if type(b) == "table" then
+        for _, v in ipairs(b) do out[#out + 1] = v end
+    end
+    return out
+end
+
+local function count_eligible_memories(memories)
+    if type(memories) ~= "table" then return 0 end
+    local count = 0
+    for _, m in ipairs(memories) do
+        if type(m) == "table" and type(m.memoryId) == "string" and m.memoryId ~= ""
+            and not m.isRental and m.selectable ~= false then
+            count = count + 1
+        end
+    end
+    return count
+end
+
+local function build_live_memory_request(cand, baseline_ids)
+    local fc = type(cand.forecast) == "table" and cand.forecast or {}
+    local fe = fc.finalExam
+    if type(fe) ~= "table" or type(fe.turn) ~= "number" or fe.turn <= 0
+        or type(fe.scoreCurve) ~= "table" or #fe.scoreCurve < 2 then
+        return nil, "unsupported scenario or missing finalExam forecast"
+    end
+    local slots = tonumber(cand.slotLimitCount) or 4
+    local eligible = count_eligible_memories(cand.memories)
+    if eligible < slots then
+        return nil, string.format("only %d/%d eligible owned memories", eligible, slots)
+    end
+    local blocked = concat_arrays(fc.disabledCardIds, fc.excludedCardIds)
+    return {
+        produceId = cand.produceId,
+        idolCardId = cand.idolCardId,
+        producerLevel = fc.producerLevel or 60,
+        baseStats = cand.idolStats or {},
+        finalExam = fe,
+        baseDeck = cand.baseDeck or {},
+        items = cand.baseItems or {},
+        supportCards = cand.supportCards or {},
+        future = fc.future,
+        blocked = blocked,
+        maxMemories = slots,
+        baselineMemoryIds = baseline_ids,
+        recommendedMemoryIds = cand.recommendedMemoryIds,
+        equippedMemoryIds = cand.equippedMemoryIds,
+        memories = cand.memories,
+    }
+end
+
 -- A manual step is a stopping point. On resume the caller reads the new
 -- foreground stage, so it never re-enters the scenario or edits a skipped deck.
 function M.run(cfg, result, allow_start)
@@ -36,11 +107,15 @@ function M.run(cfg, result, allow_start)
         end
         return result
     end
-    local function send(f, op)
-        local reply = pilot.act.produce_formation({
+    local function send(f, op, extra)
+        local params = {
             op = op, stage = stage, guard = f.guard, expectedLayer = f.layer,
             produceId = produce, idolCardId = idol, apCost = op == "start" and f.apCost or nil,
-        })
+        }
+        if type(extra) == "table" then
+            for k, v in pairs(extra) do params[k] = v end
+        end
+        local reply = pilot.act.produce_formation(params)
         pilot.log("[prepare] " .. op .. " -> " .. tostring(reply.message))
         if not ui.requested(reply) then return nil, reply.message or reply.status end
         return reply
@@ -49,6 +124,29 @@ function M.run(cfg, result, allow_start)
     -- Each operation is issued at most once. Only fresh, matching model
     -- observations may advance this state machine.
     local phase, request, continued = "auto", nil, false
+    local memory_chosen_by_solver, memory_solver_fallback = false, false
+    local baseline_captured, baseline_ids, baseline_deck = false, nil, nil
+    local expected_memory_deck, memory_solver_summary = nil, nil
+
+    local function memory_solver_enabled()
+        return stage == "memory_select"
+            and not memory_solver_fallback
+            and cfg.useMemorySolver ~= false
+            and cfg.useDeckSolver ~= false
+            and type(pilot.read) == "table"
+            and type(pilot.read.produce_memory_candidates) == "function"
+            and type(pilot.solver) == "table"
+            and type(pilot.solver.evaluate_memory_loadouts) == "function"
+    end
+
+    local function finish_memory_with_baseline(f)
+        if not f.canNext then return end
+        decks.memory = baseline_deck
+        local reply, reason = send(f, "next")
+        if not reply then return fail(reason) end
+        phase = "transition"
+    end
+
     local function advance()
         local step = stages[stage]
         if step and cfg[step.key] ~= true then return manual() end
@@ -67,12 +165,17 @@ function M.run(cfg, result, allow_start)
         produce, idol = f.produceId, f.idolCardId
         if type(f.problem) == "string" then return fail(f.problem) end
         -- Resuming after "prepare" has no local receipts. Only carry forward
-        -- earlier slots the game still identifies as unmodified recommendations.
+        -- earlier slots the game still identifies as unmodified recommendations
+        -- or bridge-verified solver memory decks.
         if auto_start and result.alreadyAtFormation and not next(decks) and stage == f.stage
             and (stage == "memory_select" or stage == "start_confirm") then
             if f.supportRecommended and type(f.support) == "string" then decks.support = f.support end
-            if stage == "start_confirm" and f.memoryRecommended and type(f.memory) == "string" then
+            if stage == "start_confirm" and type(f.memory) == "string"
+                and (f.memoryRecommended or f.memorySelectedBySolver == true) then
                 decks.memory = f.memory
+                if f.memorySelectedBySolver == true and not f.memoryRecommended then
+                    memory_chosen_by_solver = true
+                end
             end
         end
         for key, deck in pairs(decks) do
@@ -98,7 +201,9 @@ function M.run(cfg, result, allow_start)
             return
         end
         if stage == "start_confirm" then
-            if not decks.support or not decks.memory or not f.supportRecommended or not f.memoryRecommended then
+            local memory_ok = f.memoryRecommended
+                or (memory_chosen_by_solver and f.memorySelectedBySolver == true)
+            if not decks.support or not decks.memory or not f.supportRecommended or not memory_ok then
                 return fail("无法核对两组推荐编成，请检查阵容")
             end
             if not f.canStart then return end
@@ -118,6 +223,141 @@ function M.run(cfg, result, allow_start)
             end, 30000)
             return confirmed or fail("开局结果或 AP 消耗未确认，请核对游戏状态，未重复提交")
         end
+
+        -- Memory solver flow on `memory_select` (two-stage pre-screen + paired engine-deck eval).
+        if phase == "baseline_verify" and f.requestId == request then
+            if type(f.failure) == "string" then return fail(f.failure) end
+            if type(f.resultDeck) ~= "string" or f.resultDeck == "" then return end
+            if f.resultDeck ~= f.memory then return fail("回忆卡编成结果不一致") end
+            baseline_captured, baseline_deck, request, phase = true, f.resultDeck, nil, "auto"
+            return
+        elseif phase == "solver_verify" then
+            if type(f.memory) ~= "string" or f.memory == "" or f.memory ~= expected_memory_deck then
+                return fail("回忆卡编成结果不一致")
+            end
+            if not f.canNext then return end
+            decks.memory = f.memory
+            result.memorySolver = memory_solver_summary
+            local reply, reason = send(f, "next")
+            if not reply then return fail(reason) end
+            phase = "transition"
+            return
+        elseif phase == "auto" and memory_solver_enabled() then
+            local ok_read, cand = pcall(pilot.read.produce_memory_candidates)
+            if not ok_read or type(cand) ~= "table" or cand.active ~= true then
+                pilot.warn("[prepare] produce_memory_candidates unavailable, falling back to auto: "
+                    .. tostring(type(cand) == "table" and cand.error or cand))
+                memory_solver_fallback = true
+                if baseline_deck and baseline_deck == f.memory and f.memoryRecommended then
+                    return finish_memory_with_baseline(f)
+                end
+            elseif cand.produceId ~= produce or cand.idolCardId ~= idol or cand.layer ~= "(none)" then
+                return fail("回忆卡候选与当前编成画面不符")
+            elseif cand.guard ~= f.guard then
+                return
+            else
+                local eval_req, req_err = build_live_memory_request(cand, baseline_ids)
+                if not eval_req then
+                    pilot.log("[prepare] memory solver skipped (" .. tostring(req_err) .. "), falling back to auto")
+                    memory_solver_fallback = true
+                    if baseline_deck and baseline_deck == f.memory and f.memoryRecommended then
+                        return finish_memory_with_baseline(f)
+                    end
+                else
+                    local has_rec = (type(cand.recommendedMemoryIds) == "table" and #cand.recommendedMemoryIds > 0)
+                        or (f.memoryRecommended and not cand.equippedHasRental
+                            and type(cand.equippedMemoryIds) == "table" and #cand.equippedMemoryIds > 0)
+                    if not has_rec and not baseline_captured and f.canAuto then
+                        local reply, reason = send(f, "auto")
+                        if not reply then return fail(reason) end
+                        if type(reply.requestId) ~= "string" then return fail("缺少编成请求编号") end
+                        request, phase = reply.requestId, "baseline_verify"
+                        return
+                    end
+                    if not baseline_ids then
+                        if type(cand.recommendedMemoryIds) == "table" and #cand.recommendedMemoryIds > 0 then
+                            baseline_ids = cand.recommendedMemoryIds
+                        elseif f.memoryRecommended and not cand.equippedHasRental
+                            and type(cand.equippedMemoryIds) == "table" and #cand.equippedMemoryIds > 0 then
+                            baseline_ids = cand.equippedMemoryIds
+                        end
+                        eval_req.baselineMemoryIds = baseline_ids
+                    end
+
+                    local ok_solve, eval_res = pcall(pilot.solver.evaluate_memory_loadouts, eval_req)
+                    if not ok_solve or type(eval_res) ~= "table"
+                        or type(eval_res.bestMemoryIds) ~= "table" or #eval_res.bestMemoryIds == 0 then
+                        pilot.warn("[prepare] memory solver failed, falling back to auto: " .. tostring(eval_res))
+                        memory_solver_fallback = true
+                        if baseline_deck and baseline_deck == f.memory and f.memoryRecommended then
+                            return finish_memory_with_baseline(f)
+                        end
+                    else
+                        local best_ids = eval_res.bestMemoryIds
+                        local delta_str = type(eval_res.baselineDelta) == "number"
+                            and string.format("%+.1f", eval_res.baselineDelta) or "n/a"
+                        pilot.log(string.format(
+                            "[prepare] memory solver: eligible=%s pool=%s loadouts=%s samples=%s elapsed=%sms best=%s deltaVsBaseline=%s",
+                            tostring(eval_res.eligibleMemoryCount or "?"),
+                            tostring(eval_res.prescreenedCount or "?"),
+                            tostring(eval_res.evaluatedLoadoutCount or "?"),
+                            tostring(eval_res.samples or "?"),
+                            tostring(eval_res.elapsedMs or "?"),
+                            table.concat(best_ids, ","),
+                            delta_str
+                        ))
+                        memory_solver_summary = {
+                            bestId = eval_res.bestId,
+                            bestMemoryIds = best_ids,
+                            baselineId = eval_res.baselineId,
+                            baselineDelta = eval_res.baselineDelta,
+                            eligibleMemoryCount = eval_res.eligibleMemoryCount,
+                            prescreenedCount = eval_res.prescreenedCount,
+                            evaluatedLoadoutCount = eval_res.evaluatedLoadoutCount,
+                            samples = eval_res.samples,
+                            elapsedMs = eval_res.elapsedMs,
+                        }
+
+                        -- Re-read fresh formation snapshot after multi-second solve before any write.
+                        local prep2 = pilot.read.produce_prepare_state({includeFormation = true})
+                        local f2 = prep2 and prep2.formation
+                        if type(f2) ~= "table" or f2.stage ~= "memory_select" or f2.layer ~= "(none)"
+                            or f2.produceId ~= produce or f2.idolCardId ~= idol or type(f2.problem) == "string" then
+                            return fail("回忆卡求解期间编成画面发生变化")
+                        end
+                        for key, deck in pairs(decks) do
+                            if deck ~= f2[key] then return fail("已核对的阵容发生变化：" .. key) end
+                        end
+
+                        if not cand.equippedHasRental
+                            and same_id_set(best_ids, cand.equippedMemoryIds)
+                            and type(f2.memory) == "string" and f2.memory ~= ""
+                            and (f2.memoryRecommended == true or f2.memorySelectedBySolver == true) then
+                            expected_memory_deck = f2.memory
+                            memory_chosen_by_solver = (f2.memorySelectedBySolver == true and not f2.memoryRecommended)
+                            phase = "solver_verify"
+                            return
+                        end
+
+                        local reply, reason = send(f2, "select_memories", { memoryIds = best_ids })
+                        if not reply then return fail(reason or "select_memories failed") end
+                        if type(reply.selectedDeck) ~= "string" or reply.selectedDeck == "" then
+                            return fail("缺少回忆卡编成核对摘要")
+                        end
+                        expected_memory_deck = reply.selectedDeck
+                        memory_chosen_by_solver = true
+                        phase = "solver_verify"
+                        return
+                    end
+                end
+            end
+        end
+
+        if phase == "auto" and stage == "memory_select" and memory_solver_fallback
+            and baseline_deck and baseline_deck == f.memory and f.memoryRecommended then
+            return finish_memory_with_baseline(f)
+        end
+
         if phase == "auto" and f.canAuto then
             local reply, reason = send(f, "auto")
             if not reply then return fail(reason) end
@@ -134,7 +374,7 @@ function M.run(cfg, result, allow_start)
             phase = "transition"
         end
     end
-    return ui.wait_until(advance, 45000) or fail("等待编成超时，请检查桥接插件及游戏画面：" .. stage .. "/" .. phase)
+    return ui.wait_until(advance, 60000) or fail("等待编成超时，请检查桥接插件及游戏画面：" .. stage .. "/" .. phase)
 end
 
 -- Offline-testable upstream memory-loadout validation, generation & evaluation.
@@ -148,6 +388,10 @@ local function normalize_stat_bonus(src)
         dance = tonumber(b.dance) or 0,
         visual = tonumber(b.visual) or 0,
         maxStamina = tonumber(b.maxStamina) or 0,
+        vocalGrowthRatePermil = tonumber(b.vocalGrowthRatePermil) or 0,
+        danceGrowthRatePermil = tonumber(b.danceGrowthRatePermil) or 0,
+        visualGrowthRatePermil = tonumber(b.visualGrowthRatePermil) or 0,
+        producePoint = tonumber(b.producePoint) or 0,
     }
 end
 
@@ -163,7 +407,7 @@ function M.validate_memory_loadout(loadout, opts)
     if #memoryIds > maxMemories then
         return false, string.format("exceeds max memories (%d > %d)", #memoryIds, maxMemories)
     end
-    if #memoryCards > maxMemories then
+    if #memoryIds == 0 and #memoryCards > maxMemories then
         return false, string.format("exceeds max memory cards (%d > %d)", #memoryCards, maxMemories)
     end
     local seenIds = {}
@@ -185,7 +429,7 @@ end
 
 --- Build conflict-free K-memory loadouts (default K=4, capped at `maxLoadouts` <= 64)
 --- from a pool of candidate memories. Each memory entry may supply:
---- `{ memoryId, conflictKey?, produceCard?, statBonus?, items?, extraRatingBonus? }`.
+--- `{ memoryId, conflictKey?, produceCard?, produceCards?, statBonus?, items?, examStatusEnchantIds?, extraRatingBonus? }`.
 function M.build_memory_loadouts(memories, opts)
     opts = opts or {}
     memories = memories or {}
@@ -201,22 +445,34 @@ function M.build_memory_loadouts(memories, opts)
     local function combine(startIdx)
         if #out >= maxLoadouts then return end
         if #chosen == k then
-            local memoryIds, conflictKeys, memoryCards, items = {}, {}, {}, {}
-            local vo, da, vi, hp, extraRating = 0, 0, 0, 0, 0
+            local memoryIds, conflictKeys, memoryCards, items, enchants = {}, {}, {}, {}, {}
+            local vo, da, vi, hp, voG, daG, viG, pp, extraRating = 0, 0, 0, 0, 0, 0, 0, 0, 0
             for _, m in ipairs(chosen) do
                 if m.memoryId and m.memoryId ~= "" then memoryIds[#memoryIds + 1] = m.memoryId end
                 if m.conflictKey and m.conflictKey ~= "" then conflictKeys[#conflictKeys + 1] = m.conflictKey end
                 if type(m.produceCard) == "table" and m.produceCard.id and m.produceCard.id ~= "" then
                     memoryCards[#memoryCards + 1] = m.produceCard
                 end
+                for _, pc in ipairs(m.produceCards or {}) do
+                    if type(pc) == "table" and pc.id and pc.id ~= "" and pc.valid ~= false then
+                        memoryCards[#memoryCards + 1] = pc
+                    end
+                end
                 local sb = normalize_stat_bonus(m.statBonus)
                 vo = vo + sb.vocal
                 da = da + sb.dance
                 vi = vi + sb.visual
                 hp = hp + sb.maxStamina
+                voG = voG + sb.vocalGrowthRatePermil
+                daG = daG + sb.danceGrowthRatePermil
+                viG = viG + sb.visualGrowthRatePermil
+                pp = pp + sb.producePoint
                 extraRating = extraRating + (tonumber(m.extraRatingBonus) or 0)
                 for _, item in ipairs(m.items or {}) do
                     items[#items + 1] = item
+                end
+                for _, eid in ipairs(m.examStatusEnchantIds or {}) do
+                    enchants[#enchants + 1] = eid
                 end
             end
             local id = (#memoryIds > 0) and table.concat(memoryIds, "+") or ("loadout-" .. tostring(#out + 1))
@@ -225,8 +481,13 @@ function M.build_memory_loadouts(memories, opts)
                 memoryIds = memoryIds,
                 conflictKeys = conflictKeys,
                 memoryCards = memoryCards,
-                statBonus = { vocal = vo, dance = da, visual = vi, maxStamina = hp },
+                statBonus = {
+                    vocal = vo, dance = da, visual = vi, maxStamina = hp,
+                    vocalGrowthRatePermil = voG, danceGrowthRatePermil = daG,
+                    visualGrowthRatePermil = viG, producePoint = pp,
+                },
                 items = items,
+                examStatusEnchantIds = enchants,
                 extraRatingBonus = extraRating,
             }
             return
@@ -254,11 +515,19 @@ function M.build_memory_loadouts(memories, opts)
 end
 
 --- Evaluate candidate memory loadouts using `pilot.solver.evaluate_memory_loadouts`.
---- Accepts either pre-built `req.loadouts` or `req.memories` (built via `build_memory_loadouts`).
+--- Accepts pre-built `req.loadouts` or raw `req.memories` (small pools <= 8 built
+--- locally unless `req.prescreen == true`; larger pools delegated to Rust pre-screen).
 function M.evaluate_memory_loadouts(req)
     assert(type(req) == "table", "memory evaluation request must be a table")
     local loadouts = req.loadouts
     if not loadouts and type(req.memories) == "table" then
+        if req.prescreen == true or #req.memories > 8 then
+            local payload = {}
+            for k, v in pairs(req) do
+                if k ~= "prescreen" then payload[k] = v end
+            end
+            return pilot.solver.evaluate_memory_loadouts(payload)
+        end
         loadouts = M.build_memory_loadouts(req.memories, {
             slots = req.maxMemories or 4,
             maxLoadouts = req.maxLoadouts or 64,
@@ -267,7 +536,7 @@ function M.evaluate_memory_loadouts(req)
     assert(type(loadouts) == "table" and #loadouts > 0, "no candidate memory loadouts to evaluate")
     local payload = {}
     for k, v in pairs(req) do
-        if k ~= "memories" and k ~= "maxLoadouts" then payload[k] = v end
+        if k ~= "memories" and k ~= "maxLoadouts" and k ~= "prescreen" then payload[k] = v end
     end
     payload.loadouts = loadouts
     local result = pilot.solver.evaluate_memory_loadouts(payload)

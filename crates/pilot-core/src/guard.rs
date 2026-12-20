@@ -136,6 +136,7 @@ pub const READ_METHODS: &[&str] = &[
     "state", "account", "ap_recovery_state", "daily_state", "shop_list", "exchange_items", "mission_list", "achievement_list",
     "gift_list", "pvp_state", "tower_state", "tower_progress", "club_state", "capsule_state", "support_list", "layout",
     "find", "screenshot", "produce_state", "produce_catalog", "produce_prepare_state",
+    "produce_memory_candidates",
     "produce_schedule", "produce_options", "produce_event", "produce_reward", "produce_shop",
     "produce_outing", "produce_cards", "produce_drink_max", "produce_live_state", "exam_state", "exam_hand",
     "exam_forecast", "exam_result",
@@ -249,6 +250,8 @@ mod tests {
         assert!(!is_read_only_method("ap_recover_item"));
         assert!(is_read_only_method("produce_live_state"));
         assert!(!is_read_only_method("produce_live_action"));
+        assert!(is_read_only_method("produce_memory_candidates"));
+        assert!(!is_read_only_method("produce_formation"));
         assert!(!is_read_only_method("tower_action"));
         let guard = SafetyGuard::new(SafetyConfig::default());
         let st = GameSnapshot {

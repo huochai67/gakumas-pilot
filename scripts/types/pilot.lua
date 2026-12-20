@@ -391,6 +391,67 @@
 
 ---@class ProduceFormationResult : ActionResult
 ---@field requestId? string
+---@field selectedDeck? string
+---@field memoryIds? string[]
+
+---@class ProduceMemoryStatBonus
+---@field vocal? integer
+---@field dance? integer
+---@field visual? integer
+---@field maxStamina? integer
+---@field vocalGrowthRatePermil? integer
+---@field danceGrowthRatePermil? integer
+---@field visualGrowthRatePermil? integer
+---@field producePoint? integer
+
+---@class ProduceMemoryCardEntry
+---@field id string
+---@field upgradeCount integer
+---@field customizeCount integer
+---@field customizeGrowEffectIds string[]
+---@field phase "ProduceStart"|"EndAuditionMid"
+---@field valid? boolean
+---@field noDeckDuplication? boolean
+
+---@class ProduceMemoryCandidate
+---@field memoryId string
+---@field idolCardId? string
+---@field characterId? string
+---@field planType? string
+---@field rarity? string
+---@field evaluationValue? integer
+---@field rank? string
+---@field isRental boolean
+---@field selectable boolean
+---@field equippedSlot? integer
+---@field conflictKey? string
+---@field statBonus ProduceMemoryStatBonus
+---@field produceCards ProduceMemoryCardEntry[]
+---@field items { id: string, fireCount: integer }[]
+---@field examStatusEnchantIds? string[]
+
+---@class ProduceMemoryCandidates
+---@field active boolean
+---@field error? string
+---@field produceId? string
+---@field produceGroupId? string
+---@field produceType? string
+---@field idolCardId? string
+---@field characterId? string
+---@field planType? string
+---@field guard? string
+---@field layer? string
+---@field slotLimitCount? integer
+---@field currentMemoryDeck? string
+---@field equippedMemoryIds? string[]
+---@field equippedHasRental? boolean
+---@field recommendedMemoryIds? string[]
+---@field supportCards? { number: integer, supportCardId: string, permil: integer }[]
+---@field baseDeck? { id: string, upgradeCount: integer, customizeCount: integer, customizeGrowEffectIds: string[] }[]
+---@field baseItems? { id: string, fireCount: integer }[]
+---@field idolStats? table
+---@field forecast? { producerLevel: integer, disabledCardIds: string[], excludedCardIds: string[], finalExam?: table, future?: string[] }
+---@field memories? ProduceMemoryCandidate[]
 
 ---@class ProduceFormation
 ---@field stage "support_select"|"memory_select"|"start_confirm"
@@ -404,6 +465,7 @@
 ---@field memory? string
 ---@field supportRecommended boolean
 ---@field memoryRecommended boolean
+---@field memorySelectedBySolver? boolean
 ---@field ap integer
 ---@field apCost integer
 ---@field canAuto boolean
@@ -436,6 +498,7 @@
 ---@field find fun(params: { pattern: string }): { matches: LayoutNode[], count: integer }
 ---@field produce_catalog fun(): table
 ---@field produce_prepare_state fun(params?: {includeFormation?: boolean}): {supportSelectOpen:boolean, memorySelectOpen:boolean, startConfirmOpen:boolean, formation?:ProduceFormation, [string]:any}
+---@field produce_memory_candidates fun(): ProduceMemoryCandidates
 ---@field produce_drink_max fun(): table
 ---@field produce_live_state fun(): {phase:"inactive"|"waiting"|"show"|"skip"|"confirm"|"blocked"|"unsupported", sceneId:integer, sheetId:integer, layer:string}
 ---@field produce_state fun(params?: { includeDeckContext?: boolean, includeDeckForecast?: boolean, includeEvaluation?: boolean }): table
@@ -486,7 +549,7 @@
 ---@field produce_enter fun(): table
 ---@field produce_select_scenario fun(params: {produceId?: string, produceGroupId?: string, scenario?: string}): table
 ---@field produce_select_idol fun(params: {idolCardId?: string, characterId?: string, confirm?: boolean, confirmOnly?: boolean}): table
----@field produce_formation fun(params: {op:"auto"|"next"|"continue_without_rental"|"start", stage:string, guard:string, expectedLayer:string, produceId:string, idolCardId:string, apCost?:integer}): ProduceFormationResult
+---@field produce_formation fun(params: {op:"auto"|"next"|"continue_without_rental"|"start"|"select_memories", stage:string, guard:string, expectedLayer:string, produceId:string, idolCardId:string, apCost?:integer, memoryIds?:string[]}): ProduceFormationResult
 ---@field produce_step_choose fun(params: { step?: string, index?: integer, planning?: table }): table
 ---@field produce_event_choose fun(params: { index: integer, planning?: table }): table
 ---@field produce_reward_action fun(params: { action: string, index?: integer }): table
@@ -570,8 +633,16 @@
 ---@class PilotMemoryEvaluation
 ---@field bestIndex integer One-based index into input loadouts.
 ---@field bestId string
----@field rankings { index: integer, id: string, utility: number, examUtility: number, statRatingDelta: number, extraRatingBonus: number, utilityOffset: number, rawMean: number, rawStd: number, deltaVsBest: number, pairedSe: number, samples: integer, eliminatedAt?: integer }[]
+---@field bestMemoryIds? string[]
+---@field baselineIndex? integer
+---@field baselineId? string
+---@field baselineDelta? number
+---@field eligibleMemoryCount? integer
+---@field prescreenedCount? integer
+---@field evaluatedLoadoutCount? integer
+---@field rankings { index: integer, id: string, memoryIds?: string[], isBaseline?: boolean, utility: number, examUtility: number, statRatingDelta: number, extraRatingBonus: number, utilityOffset: number, rawMean: number, rawStd: number, deltaVsBest: number, pairedSe: number, samples: integer, eliminatedAt?: integer }[]
 ---@field rejected { index: integer, id: string, reason: string }[]
+---@field rejectedMemories? { memoryId: string, reason: string }[]
 ---@field samples integer
 ---@field earlyStopped boolean
 ---@field eliminatedArms integer
@@ -582,7 +653,7 @@
 ---@field contest_simulate fun(req: ContestRequest): ContestResult
 ---@field choose_card fun(req: { state: table, offer: table, options?: table }): PilotCardChoice
 ---@field choose_deck_mutation fun(req: { kind: "reward"|"upgrade"|"delete"|"change"|"customize"|"shop", state: table, offer?: table, overlay?: table, shop?: table, cardNumber?: integer, card?: table, customizeOptions?: table[], allowSkip?: boolean, reservePP?: integer, ppPenaltyPerPoint?: number, includeServices?: boolean, options?: table }): PilotDeckMutationChoice
----@field evaluate_memory_loadouts fun(req: { produceId: string, idolCardId: string, producerLevel?: integer, baseStats?: table, finalExam: table, baseDeck?: table[], items?: table[], supportCards?: table[], drinks?: table[], future?: string[], blocked?: string[], maxMemories?: integer, ratingWeight?: number, options?: table, loadouts: table[] }): PilotMemoryEvaluation
+---@field evaluate_memory_loadouts fun(req: { produceId: string, idolCardId: string, producerLevel?: integer, baseStats?: table, idolStats?: table, finalExam: table, baseDeck?: table[], items?: table[], baseItems?: table[], supportCards?: table[], drinks?: table[], future?: string[], blocked?: string[], maxMemories?: integer, poolSize?: integer, maxLoadouts?: integer, baselineMemoryIds?: string[], recommendedMemoryIds?: string[], equippedMemoryIds?: string[], ratingWeight?: number, options?: table, loadouts?: table[], memories?: ProduceMemoryCandidate[] }): PilotMemoryEvaluation
 ---@field solve_exam fun(req: { mode?: string, budgetMs?: integer, threads?: integer, openingJson?: table, obs?: table, loadout?: table }): table
 ---@field exam_session_reset fun()
 ---@field exam_session_info fun(): table

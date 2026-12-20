@@ -282,6 +282,134 @@ async fn native_v2_reward_mutations_and_memory_loadouts_when_master_present() {
     assert_eq!(offline_out.result["rejected"][0]["id"], "conflicting-loadout");
     assert_eq!(offline_out.result["rankings"].as_array().unwrap().len(), 2);
 
+    // 3. Live VM: produce_memory_candidates (via READ_METHODS / host.rs) -> two-stage Rust pre-screen
+    //    & paired engine-deck evaluation -> produce_formation(op="select_memories") -> start_confirm (0 AP).
+    let mut owned_memories = Vec::new();
+    for i in 0..12usize {
+        let is_strong = i >= 8;
+        let card_id = &normal_cards[i % normal_cards.len()];
+        owned_memories.push(json!({
+            "memoryId": format!("owned_mem_{i}"),
+            "idolCardId": idol_id,
+            "characterId": "chr_test",
+            "planType": "Plan1",
+            "rarity": if is_strong { "Ssr" } else { "Sr" },
+            "evaluationValue": if is_strong { 15000 } else { 9000 },
+            "rank": if is_strong { "SS" } else { "A+" },
+            "isRental": false,
+            "selectable": true,
+            "equippedSlot": if i < 4 { json!(i + 1) } else { Value::Null },
+            "conflictKey": Value::Null,
+            "statBonus": {
+                "vocal": if is_strong { 45 } else { 5 },
+                "dance": if is_strong { 25 } else { 5 },
+                "visual": if is_strong { 15 } else { 5 },
+                "maxStamina": if is_strong { 2 } else { 0 },
+                "vocalGrowthRatePermil": if is_strong { 120 } else { 0 },
+                "danceGrowthRatePermil": if is_strong { 40 } else { 0 },
+                "visualGrowthRatePermil": 0,
+                "producePoint": if is_strong { 40 } else { 0 }
+            },
+            "produceCards": [
+                {
+                    "id": card_id,
+                    "upgradeCount": if is_strong { 1 } else { 0 },
+                    "customizeCount": 0,
+                    "customizeGrowEffectIds": [],
+                    "phase": if i % 2 == 0 { "ProduceStart" } else { "EndAuditionMid" },
+                    "valid": true,
+                    "noDeckDuplication": false
+                }
+            ],
+            "items": [],
+            "examStatusEnchantIds": []
+        }));
+    }
+
+    backend
+        .set_response(
+            "produce_memory_candidates",
+            json!({
+                "active": true,
+                "error": Value::Null,
+                "produceId": "produce-006",
+                "produceGroupId": "grp-legend",
+                "produceType": "FirstStar",
+                "idolCardId": idol_id,
+                "characterId": "chr_test",
+                "planType": "Plan1",
+                "guard": "g_live_mem",
+                "layer": "(none)",
+                "slotLimitCount": 4,
+                "currentMemoryDeck": "digest_initial",
+                "equippedMemoryIds": ["owned_mem_0", "owned_mem_1", "owned_mem_2", "owned_mem_3"],
+                "equippedHasRental": false,
+                "recommendedMemoryIds": ["owned_mem_0", "owned_mem_1", "owned_mem_2", "owned_mem_3"],
+                "supportCards": [],
+                "baseDeck": [
+                    {"id": normal_cards[0], "upgradeCount": 0, "customizeCount": 0, "customizeGrowEffectIds": []}
+                ],
+                "baseItems": [],
+                "idolStats": {
+                    "vocal": 260, "dance": 200, "visual": 160,
+                    "maxStamina": 30,
+                    "vocalGrowthRatePermil": 150, "danceGrowthRatePermil": 80, "visualGrowthRatePermil": 50,
+                    "vocalLimit": 1500, "danceLimit": 1500, "visualLimit": 1500,
+                    "beforeAuditionRefreshRecoveryPermil": 500
+                },
+                "forecast": {
+                    "producerLevel": 60,
+                    "disabledCardIds": [],
+                    "excludedCardIds": [],
+                    "finalExam": final_exam,
+                    "future": Value::Null
+                },
+                "memories": owned_memories
+            }),
+        )
+        .await;
+
+    let live_mem_out = runner
+        .eval_snippet(
+            r#"
+            -- Verify pilot.read.produce_memory_candidates is exposed via READ_METHODS and
+            -- flows cleanly through Lua -> Rust two-stage prescreen -> paired engine-deck eval -> select_memories.
+            local cand = pilot.read.produce_memory_candidates()
+            assert(cand.active == true and #cand.memories == 12)
+            local formation = require("produce.formation")
+            local res = formation.evaluate_memory_loadouts({
+                produceId = cand.produceId,
+                idolCardId = cand.idolCardId,
+                producerLevel = cand.forecast.producerLevel,
+                baseStats = cand.idolStats,
+                finalExam = cand.forecast.finalExam,
+                baseDeck = cand.baseDeck,
+                items = cand.baseItems,
+                supportCards = cand.supportCards,
+                blocked = cand.forecast.disabledCardIds,
+                maxMemories = cand.slotLimitCount,
+                recommendedMemoryIds = cand.recommendedMemoryIds,
+                equippedMemoryIds = cand.equippedMemoryIds,
+                memories = cand.memories,
+                prescreen = true,
+                maxLoadouts = 10,
+                options = { maxSamples = 16, minSamples = 8 },
+            })
+            assert(res.eligibleMemoryCount == 12)
+            assert(res.samples >= 2 and #res.bestMemoryIds == 4)
+            assert(res.baselineIndex == 1 and res.baselineDelta > 0)
+            for _, id in ipairs(res.bestMemoryIds) do
+                assert(id:find("^owned_mem_[89]") or id:find("^owned_mem_1[01]"),
+                    "expected strong growth memory to win, got " .. tostring(id))
+            end
+            return res
+            "#,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(live_mem_out.result["eligibleMemoryCount"], 12);
+
     fs::remove_dir_all(tmp).unwrap();
 }
 

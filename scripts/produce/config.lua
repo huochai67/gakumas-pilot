@@ -63,8 +63,16 @@ M.schema = {
         label = "自动选择回忆卡",
         type = "boolean",
         section = "开局配置",
-        description = "用游戏推荐编成替换当前回忆卡，不租借回忆卡。两项全开时，培育闭环将直接消耗 AP 开局。",
+        description = "自动编成回忆卡（优先使用本地求解器择优，不可用时回退游戏推荐），不租借回忆卡。两项全开时，培育闭环将直接消耗 AP 开局。",
         default = false,
+    },
+    {
+        key = "useMemorySolver",
+        label = "回忆卡使用求解器择优",
+        type = "boolean",
+        section = "开局配置",
+        description = "开启「自动选择回忆卡」时，读取自有回忆卡库存并通过 engine-deck 对比游戏推荐编成选出最优 4 张回忆卡；关闭或不可用时自动回退游戏推荐。",
+        default = true,
     },
     {
         key = "solverBudgetMs",
@@ -291,6 +299,7 @@ M.defaults = {
     targetIdolCardId = "",
     autoSelectSupportCards = false,
     autoSelectMemoryCards = false,
+    useMemorySolver = true,
 
     solverBudgetMs = 350,
     lessonUseDrinks = false,

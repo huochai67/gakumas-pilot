@@ -419,59 +419,75 @@ pub(super) fn project(
     Ok((exam, weights, projected))
 }
 
-/// Build an `exam_override` Cell for a candidate memory loadout by applying
-/// stat/stamina deltas and optional extra P-items on top of the base projection.
+/// Build an `exam_override` Cell for a candidate memory loadout by projecting
+/// final stats/stamina with the loadout's flat stat bonuses, growth-rate bonuses,
+/// max-stamina bonus, and optional extra P-items / exam status enchants.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_loadout_exam_override(
     master: &Master,
     produce_id: &str,
     idol_card_id: &str,
     target: &Target,
-    base_stats: ProjectedStats,
+    base_current: [i32; 3],
+    base_growth_permil: [i32; 3],
     limits: [i32; 3],
+    base_stamina: i32,
+    base_max_stamina: i32,
+    before_audition_recovery_permil: i32,
+    future: &[Day],
     stat_delta: [i32; 3],
+    growth_delta_permil: [i32; 3],
     max_stamina_delta: i32,
     base_drinks: &[engine_core::OpenDrink],
     base_items: &[OpenItem],
     extra_items: &[OpenItem],
+    extra_enchant_ids: &[String],
     base_supports: &[engine_core::OpenSupportCard],
 ) -> R<(Cell, ProjectedStats)> {
     let curve_max = target.max_curve_parameter();
-    let vo = clamp_stat(
-        base_stats.vocal,
-        base_stats.vocal.saturating_add(stat_delta[0]),
-        limits[0],
-        curve_max,
-    );
-    let da = clamp_stat(
-        base_stats.dance,
-        base_stats.dance.saturating_add(stat_delta[1]),
-        limits[1],
-        curve_max,
-    );
-    let vi = clamp_stat(
-        base_stats.visual,
-        base_stats.visual.saturating_add(stat_delta[2]),
-        limits[2],
-        curve_max,
-    );
-    let max_stamina = base_stats
-        .max_stamina
+    let start_stats = [
+        clamp_stat(
+            base_current[0],
+            base_current[0].saturating_add(stat_delta[0]),
+            limits[0],
+            curve_max,
+        ),
+        clamp_stat(
+            base_current[1],
+            base_current[1].saturating_add(stat_delta[1]),
+            limits[1],
+            curve_max,
+        ),
+        clamp_stat(
+            base_current[2],
+            base_current[2].saturating_add(stat_delta[2]),
+            limits[2],
+            curve_max,
+        ),
+    ];
+    let start_growth = [
+        base_growth_permil[0].saturating_add(growth_delta_permil[0]),
+        base_growth_permil[1].saturating_add(growth_delta_permil[1]),
+        base_growth_permil[2].saturating_add(growth_delta_permil[2]),
+    ];
+    let start_max_stamina = base_max_stamina.saturating_add(max_stamina_delta).max(1);
+    let start_stamina = base_stamina
         .saturating_add(max_stamina_delta)
-        .max(1);
-    let stamina = base_stats
-        .stamina
-        .saturating_add(max_stamina_delta)
-        .clamp(1, max_stamina);
-    let updated = ProjectedStats {
-        vocal: vo,
-        dance: da,
-        visual: vi,
-        max_stamina,
-        stamina,
-    };
+        .clamp(1, start_max_stamina);
+    let updated = project_final_stats(
+        produce_id,
+        start_stats,
+        start_growth,
+        limits,
+        start_stamina,
+        start_max_stamina,
+        before_audition_recovery_permil,
+        target,
+        future,
+    );
     let mut items = base_items.to_vec();
     items.extend(extra_items.iter().cloned());
-    let (exam, _) = build_exam_cell(
+    let (mut exam, _) = build_exam_cell(
         master,
         produce_id,
         idol_card_id,
@@ -481,6 +497,26 @@ pub(super) fn build_loadout_exam_override(
         items,
         base_supports.to_vec(),
     )?;
+    if !extra_enchant_ids.is_empty() {
+        let mut extra_cells = Vec::with_capacity(extra_enchant_ids.len());
+        for (idx, eid) in extra_enchant_ids.iter().enumerate() {
+            if eid.is_empty() {
+                continue;
+            }
+            if master.enchant(eid).is_null() {
+                return Err(format!("unknown memory exam status enchant {eid}"));
+            }
+            extra_cells.push(data!({
+                "id": format!("memory-enchant-{idx}"),
+                "effects": [{"id": eid.as_str()}]
+            }));
+        }
+        if !extra_cells.is_empty() {
+            let mut merged = engine_core::arr(&exam["items"]).to_vec();
+            merged.extend(extra_cells);
+            exam["items"] = Cell::Array(merged.into());
+        }
+    }
     let mut ov = data!({});
     for key in [
         "stamina",
@@ -605,5 +641,46 @@ mod tests {
         assert_eq!(rating_coefficient("produce-008"), 2.0);
         assert_eq!(rating_coefficient("produce-006"), 2.1);
         assert_eq!(rating_coefficient("produce-004"), 2.3);
+    }
+
+    #[test]
+    fn growth_rate_bonus_increases_projected_final_stats_on_primary_axis() {
+        let target = sample_target();
+        let future = vec![
+            Day::SpLesson,
+            Day::Lesson,
+            Day::SpLesson,
+            Day::Event,
+            Day::Midterm,
+            Day::SpLesson,
+            Day::Lesson,
+        ];
+        let base = project_final_stats(
+            "produce-006",
+            [180, 150, 220],
+            [100, 50, 150],
+            [1500, 1500, 1500],
+            30,
+            30,
+            500,
+            &target,
+            &future,
+        );
+        let with_growth = project_final_stats(
+            "produce-006",
+            [180, 150, 220],
+            [100, 50, 350],
+            [1500, 1500, 1500],
+            30,
+            30,
+            500,
+            &target,
+            &future,
+        );
+        assert!(with_growth.visual > base.visual + 80);
+        assert!(
+            (with_growth.vocal + with_growth.dance + with_growth.visual)
+                > (base.vocal + base.dance + base.visual) + 50
+        );
     }
 }
