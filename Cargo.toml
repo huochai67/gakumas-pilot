@@ -20,7 +20,7 @@ pilot-core = { path = "crates/pilot-core" }
 pilot-lua = { path = "crates/pilot-lua" }
 engine-core = { git = "https://github.com/huochai67/gakumas-engine.git", branch = "main" }
 engine-bench = { git = "https://github.com/huochai67/gakumas-engine.git", branch = "main" }
-engine-deck = { git = "https://github.com/huochai67/gakumas-engine.git", branch = "main" }
+engine-deck = { git = "https://github.com/huochai67/gakumas-deck.git", branch = "main" }
 engine-contest = { git = "https://github.com/huochai67/gakumas-engine.git", branch = "main" }
 engine-contest-model = { git = "https://github.com/huochai67/gakumas-engine.git", branch = "main" }
 

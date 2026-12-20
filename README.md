@@ -23,7 +23,7 @@ Copy-Item plugin/bin/Release/net6.0/GakumasPilotBridge.dll "<GakumasRoot>\BepInE
 
 ### 2. 构建前端与 Rust 工作区
 
-Cargo 从 GitHub 拉取 `gakumas-engine` 的 `main` 分支，具体提交由 `Cargo.lock` 锁定，无需在本项目同级克隆引擎。首次升级后请更新桥接插件（`GakumasPilotBridge.dll`）并运行 `gkpilot master-sync` 刷新规则包。培育中的选卡决策由内置 `engine-deck` v2 求解器统一驱动：支持技能卡奖励的拿取 / 跳过（Skip）/ 动态重抽（Reroll 期权价值），以及强化、删卡、换卡、改造与商店多轮购买（含商店强化与删卡，依赖新版游戏桥）；同时提供离线的回忆卡编成评估接口（`pilot.solver.evaluate_memory_loadouts` / `scripts/produce/formation.lua`），决策记录随 `produce_deck_decision` 写入 `steps.jsonl`，不需要外部选卡程序或排行榜文件。
+Cargo 从 GitHub 拉取 `gakumas-engine` 与 `gakumas-deck`（`engine-deck`）的 `main` 分支，具体提交由 `Cargo.lock` 锁定，无需在本项目同级克隆引擎。首次升级后请更新桥接插件（`GakumasPilotBridge.dll`）并运行 `gkpilot master-sync` 刷新规则包。培育中的选卡决策由内置 `engine-deck` v2 求解器统一驱动：支持技能卡奖励的拿取 / 跳过（Skip）/ 动态重抽（Reroll 期权价值），以及强化、删卡、换卡、改造与商店多轮购买（含商店强化与删卡，依赖新版游戏桥）；同时提供离线的回忆卡编成评估接口（`pilot.solver.evaluate_memory_loadouts` / `scripts/produce/formation.lua`），决策记录随 `produce_deck_decision` 写入 `steps.jsonl`，不需要外部选卡程序或排行榜文件。
 
 ```powershell
 # 构建 React + Tailwind + CodeMirror 6 UI
