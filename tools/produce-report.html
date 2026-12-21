@@ -1,256 +1,3782 @@
 <!doctype html>
 <html lang="zh-CN">
+<head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
-<title>培育复盘 · Gakumas Pilot</title>
+<title>培育轨迹查看器 · Gakumas Pilot</title>
 <style>
-*{box-sizing:border-box}
-body{margin:auto;padding:36px 4vw 60px;max-width:1420px;background:#f4f6fa;color:#19233a;font:14px/1.6 "Microsoft YaHei",sans-serif}
-header,.keys,.row{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
-header{justify-content:space-between}h1,h2,p{margin:0}h1{font-size:30px}h2{font-size:17px;margin:24px 0 10px}
-small,p{color:#586685}small{letter-spacing:2px;font-weight:bold}
-button,label{font:inherit;cursor:pointer;border:1px solid #d4dbe8;border-radius:8px;background:white;padding:8px 16px}
-button:hover,label:hover,button.active,label.primary{background:#233966;color:white}
-label:focus-within,button:focus{outline:2px solid #4086c4}
-input{position:absolute;width:1px;height:1px;opacity:0}
-.panel,details{background:white;border:1px solid #dde3ee;border-radius:12px;padding:16px;overflow:auto}
-.panel{margin-top:16px}details{margin-top:8px;padding:10px 15px}
-summary{cursor:pointer;font-weight:600;overflow-wrap:anywhere}
-pre{font:13px/1.5 Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere;max-height:460px;overflow:auto}
-table{width:100%;border-collapse:collapse;text-align:left;white-space:nowrap;font-variant-numeric:tabular-nums}
-td,th{padding:9px 14px;border-bottom:1px solid #edf0f6}th{background:#f5f7fb;color:#55668b}
-td button{padding:4px 9px}td b{display:inline-block;min-width:36px}
-i{display:inline-block;height:7px;border-radius:4px;vertical-align:middle;margin-left:4px}
-.warn{color:#ad4d0f}.good{color:#087361}.mono{font:13px/1.6 Consolas,monospace;overflow-wrap:anywhere}
-#status{margin-top:14px}#hint{margin-top:4rem;padding:48px 8%;text-align:center}
-#hint h2{margin-top:0}#hint p{margin-top:8px}
+:root {
+  --bg: #f3f5fa;
+  --bg-elev: #ffffff;
+  --bg-soft: #f8f9fd;
+  --bg-hover: #eef2fa;
+  --border: #dde3ef;
+  --border-strong: #c5d0e4;
+  --text: #172033;
+  --text-sub: #54627e;
+  --text-muted: #7c8aa6;
+  --accent: #36529c;
+  --accent-bg: #ebf0fc;
+  --accent-strong: #223873;
+  --vo: #e14b6a;
+  --vo-bg: rgba(225, 75, 106, 0.12);
+  --da: #3578e5;
+  --da-bg: rgba(53, 120, 229, 0.12);
+  --vi: #d99116;
+  --vi-bg: rgba(217, 145, 22, 0.13);
+  --sta: #0e9f6e;
+  --sta-bg: rgba(14, 159, 110, 0.12);
+  --pp: #7c4dff;
+  --pp-bg: rgba(124, 77, 255, 0.12);
+  --good: #0a7f5a;
+  --good-bg: #e7f7f0;
+  --warn: #b85609;
+  --warn-bg: #fef3e4;
+  --bad: #c92a42;
+  --bad-bg: #fdecef;
+  --shadow: 0 2px 10px rgba(20, 32, 60, 0.05);
+  --radius: 12px;
+  --mono: "JetBrains Mono", "Cascadia Code", Consolas, ui-monospace, monospace;
+  --sans: "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+}
+html[data-theme="dark"] {
+  --bg: #0f1420;
+  --bg-elev: #171e2e;
+  --bg-soft: #1d263a;
+  --bg-hover: #24304a;
+  --border: #28344e;
+  --border-strong: #39486b;
+  --text: #e7edf8;
+  --text-sub: #a5b4cf;
+  --text-muted: #7688a8;
+  --accent: #6c94ff;
+  --accent-bg: rgba(108, 148, 255, 0.15);
+  --accent-strong: #92b2ff;
+  --vo: #f36b88;
+  --vo-bg: rgba(243, 107, 136, 0.16);
+  --da: #5c9cff;
+  --da-bg: rgba(92, 156, 255, 0.16);
+  --vi: #f1b43b;
+  --vi-bg: rgba(241, 180, 59, 0.16);
+  --sta: #34d399;
+  --sta-bg: rgba(52, 211, 153, 0.15);
+  --pp: #a78bfa;
+  --pp-bg: rgba(167, 139, 250, 0.16);
+  --good: #34d399;
+  --good-bg: rgba(16, 185, 129, 0.15);
+  --warn: #fbbf24;
+  --warn-bg: rgba(245, 158, 11, 0.15);
+  --bad: #fb7185;
+  --bad-bg: rgba(244, 63, 94, 0.16);
+  --shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; }
+body {
+  background: var(--bg);
+  color: var(--text);
+  font: 13.5px/1.55 var(--sans);
+  min-height: 100vh;
+}
+.shell {
+  max-width: 1480px;
+  margin: 0 auto;
+  padding: 20px 24px 64px;
+}
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+.brand { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.brand-kicker {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 1.8px;
+  color: var(--accent);
+  text-transform: uppercase;
+}
+.brand h1 { margin: 0; font-size: 22px; font-weight: 700; letter-spacing: -0.2px; }
+.controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.btn, .file-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font: 500 13px/1 var(--sans);
+  cursor: pointer;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-elev);
+  color: var(--text);
+  padding: 8px 13px;
+  transition: background 0.15s, border-color 0.15s, color 0.15s;
+  user-select: none;
+}
+.btn:hover, .file-btn:hover { background: var(--bg-hover); border-color: var(--border-strong); }
+.btn.primary, .file-btn.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+}
+.btn.primary:hover, .file-btn.primary:hover { filter: brightness(1.08); }
+.btn.sm { padding: 5px 10px; font-size: 12px; border-radius: 6px; }
+.btn.active { background: var(--accent); border-color: var(--accent); color: #ffffff; }
+.file-btn input[type="file"] { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+.status-bar {
+  font: 12px/1.4 var(--mono);
+  color: var(--text-sub);
+  margin: 0 0 14px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.panel {
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 16px 18px;
+  box-shadow: var(--shadow);
+}
+.panel + .panel { margin-top: 14px; }
+.section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+.section-head h2, .section-head h3 { margin: 0; font-size: 15px; font-weight: 700; }
+.muted { color: var(--text-muted); }
+.sub { color: var(--text-sub); }
+.mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+.num { font-variant-numeric: tabular-nums; }
+
+/* Dropzone landing */
+.dropzone {
+  margin-top: 32px;
+  padding: 56px 24px;
+  text-align: center;
+  border: 2px dashed var(--border-strong);
+  border-radius: 16px;
+  background: var(--bg-elev);
+  transition: border-color 0.15s, background 0.15s;
+}
+.dropzone.dragover {
+  border-color: var(--accent);
+  background: var(--accent-bg);
+}
+.dropzone h2 { margin: 0 0 8px; font-size: 20px; }
+.dropzone p { margin: 6px auto; max-width: 620px; color: var(--text-sub); }
+.drop-actions { margin-top: 20px; display: flex; justify-content: center; gap: 10px; flex-wrap: wrap; }
+.drop-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(34, 56, 115, 0.24);
+  backdrop-filter: blur(2px);
+  display: none;
+  align-items: center;
+  justify-content: center;
+  z-index: 900;
+  pointer-events: none;
+}
+.drop-overlay.show { display: flex; }
+.drop-overlay-box {
+  background: var(--bg-elev);
+  border: 2px dashed var(--accent);
+  border-radius: 16px;
+  padding: 28px 44px;
+  font-size: 18px;
+  font-weight: 700;
+  color: var(--accent);
+  box-shadow: var(--shadow);
+}
+
+/* Badges & Pills */
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.45;
+  white-space: nowrap;
+  background: var(--bg-soft);
+  border: 1px solid var(--border);
+  color: var(--text-sub);
+}
+.pill.good { background: var(--good-bg); border-color: transparent; color: var(--good); }
+.pill.warn { background: var(--warn-bg); border-color: transparent; color: var(--warn); }
+.pill.bad { background: var(--bad-bg); border-color: transparent; color: var(--bad); }
+.pill.accent { background: var(--accent-bg); border-color: transparent; color: var(--accent); }
+.pill.vo { background: var(--vo-bg); border-color: transparent; color: var(--vo); }
+.pill.da { background: var(--da-bg); border-color: transparent; color: var(--da); }
+.pill.vi { background: var(--vi-bg); border-color: transparent; color: var(--vi); }
+.pill.sta { background: var(--sta-bg); border-color: transparent; color: var(--sta); }
+.pill.pp { background: var(--pp-bg); border-color: transparent; color: var(--pp); }
+
+/* Rarity badges */
+.rarity {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 5px;
+  font: 700 10.5px/1.45 var(--mono);
+  letter-spacing: 0.3px;
+  vertical-align: middle;
+}
+.rarity-Legend { background: linear-gradient(135deg, #f59e0b, #ec4899); color: #fff; }
+.rarity-Ssr { background: rgba(245, 158, 11, 0.18); color: #c26a00; border: 1px solid rgba(245, 158, 11, 0.45); }
+html[data-theme="dark"] .rarity-Ssr { color: #fbbf24; }
+.rarity-Sr { background: rgba(139, 92, 246, 0.16); color: #6d28d9; border: 1px solid rgba(139, 92, 246, 0.4); }
+html[data-theme="dark"] .rarity-Sr { color: #c4b5fd; }
+.rarity-R { background: rgba(59, 130, 246, 0.14); color: #1d4ed8; border: 1px solid rgba(59, 130, 246, 0.38); }
+html[data-theme="dark"] .rarity-R { color: #93c5fd; }
+.rarity-N { background: rgba(100, 116, 139, 0.14); color: var(--text-sub); border: 1px solid var(--border); }
+
+.card-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  vertical-align: middle;
+}
+.card-name { font-weight: 600; color: var(--text); }
+.tag-exh { font-size: 10.5px; padding: 0 5px; border-radius: 4px; background: var(--warn-bg); color: var(--warn); font-weight: 600; }
+.tag-loop { font-size: 10.5px; padding: 0 5px; border-radius: 4px; background: var(--sta-bg); color: var(--sta); font-weight: 600; }
+.tag-cust { font-size: 10.5px; padding: 0 5px; border-radius: 4px; background: var(--pp-bg); color: var(--pp); font-weight: 600; }
+.tag-upg { font-size: 10.5px; padding: 0 5px; border-radius: 4px; background: var(--da-bg); color: var(--da); font-weight: 700; }
+
+/* Overview Hero */
+.hero-grid {
+  display: grid;
+  grid-template-columns: minmax(280px, 1.35fr) minmax(260px, 1.15fr) minmax(220px, 0.85fr);
+  gap: 16px;
+  align-items: stretch;
+}
+@media (max-width: 1020px) { .hero-grid { grid-template-columns: 1fr; } }
+.hero-title-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; }
+.hero-idol { font-size: 19px; font-weight: 700; }
+.hero-meta { display: flex; gap: 8px; flex-wrap: wrap; font-size: 12px; color: var(--text-sub); margin-top: 6px; }
+.rank-box {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  padding: 12px 16px;
+  border-radius: 12px;
+  background: var(--bg-soft);
+  border: 1px solid var(--border);
+}
+.rank-badge {
+  min-width: 68px;
+  height: 54px;
+  padding: 0 12px;
+  border-radius: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font: 800 24px/1 var(--mono);
+  color: #fff;
+  background: linear-gradient(135deg, #36529c, #6366f1);
+  box-shadow: 0 3px 10px rgba(54, 82, 156, 0.25);
+}
+.rank-badge.rank-sss { background: linear-gradient(135deg, #f59e0b, #ec4899, #8b5cf6); }
+.rank-badge.rank-ss { background: linear-gradient(135deg, #f59e0b, #ef4444); }
+.rank-badge.rank-s { background: linear-gradient(135deg, #d97706, #f59e0b); }
+.rank-badge.rank-a { background: linear-gradient(135deg, #2563eb, #06b6d4); }
+.rank-score { font: 800 26px/1.1 var(--mono); }
+.rank-label { font-size: 11.5px; color: var(--text-muted); }
+
+/* Param bars */
+.param-bars { display: flex; flex-direction: column; gap: 8px; justify-content: center; }
+.param-row { display: grid; grid-template-columns: 30px 1fr 124px; align-items: center; gap: 8px; }
+.param-track { height: 10px; border-radius: 999px; background: var(--bg-soft); overflow: hidden; border: 1px solid var(--border); }
+.param-fill { height: 100%; border-radius: 999px; transition: width 0.25s; }
+.param-val { font: 600 12.5px/1 var(--mono); text-align: right; white-space: nowrap; }
+
+/* KPI Strip */
+.kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(165px, 1fr));
+  gap: 10px;
+  margin-top: 14px;
+}
+.kpi-card {
+  background: var(--bg-soft);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 12px;
+}
+.kpi-card.clickable { cursor: pointer; }
+.kpi-card.clickable:hover { border-color: var(--accent); background: var(--bg-hover); }
+.kpi-label { font-size: 11.5px; color: var(--text-muted); margin-bottom: 3px; }
+.kpi-value { font: 700 17px/1.2 var(--mono); }
+.kpi-sub { font-size: 11.5px; color: var(--text-sub); margin-top: 3px; }
+
+/* Charts */
+.chart-wrap { position: relative; width: 100%; overflow: hidden; }
+.chart-svg { width: 100%; height: auto; display: block; user-select: none; }
+.chart-legend { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 12px; }
+.legend-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-soft);
+  color: var(--text);
+  font-size: 12px;
+}
+.legend-toggle.off { opacity: 0.42; }
+.legend-dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
+.chart-tooltip {
+  position: absolute;
+  pointer-events: none;
+  background: var(--bg-elev);
+  border: 1px solid var(--border-strong);
+  border-radius: 9px;
+  padding: 8px 11px;
+  box-shadow: var(--shadow);
+  font-size: 12px;
+  line-height: 1.5;
+  z-index: 20;
+  min-width: 190px;
+  max-width: 280px;
+  display: none;
+}
+
+/* Main Tabs */
+.tabs-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 16px;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 10px;
+}
+.tab-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 15px;
+  border-radius: 9px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-sub);
+  font: 600 13.5px/1 var(--sans);
+  cursor: pointer;
+}
+.tab-btn:hover { background: var(--bg-hover); color: var(--text); }
+.tab-btn.active {
+  background: var(--accent);
+  color: #fff;
+}
+.tab-count {
+  font: 700 11px/1 var(--mono);
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: rgba(128, 128, 128, 0.16);
+}
+.tab-btn.active .tab-count { background: rgba(255, 255, 255, 0.24); color: #fff; }
+
+/* Filter toolbar */
+.filter-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin: 14px 0;
+}
+.chip-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+  color: var(--text-sub);
+  font: 600 12px/1.2 var(--sans);
+  cursor: pointer;
+}
+.chip:hover { background: var(--bg-hover); color: var(--text); }
+.chip.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+.search-input {
+  min-width: 240px;
+  flex: 0 1 320px;
+  padding: 7px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+  color: var(--text);
+  font: 13px/1.4 var(--sans);
+}
+.search-input:focus { outline: 2px solid var(--accent); border-color: var(--accent); }
+
+/* Timeline Master-Detail layout */
+.timeline-grid {
+  display: grid;
+  grid-template-columns: minmax(340px, 430px) minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+@media (max-width: 1080px) { .timeline-grid { grid-template-columns: 1fr; } }
+.day-rail {
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow: hidden;
+  box-shadow: var(--shadow);
+  position: sticky;
+  top: 12px;
+  max-height: calc(100vh - 28px);
+  overflow-y: auto;
+}
+@media (max-width: 1080px) { .day-rail { position: static; max-height: 380px; } }
+.day-item {
+  display: grid;
+  grid-template-columns: 52px minmax(0, 1fr);
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border);
+  cursor: pointer;
+  transition: background 0.12s;
+}
+.day-item:last-child { border-bottom: none; }
+.day-item:hover { background: var(--bg-hover); }
+.day-item.active {
+  background: var(--accent-bg);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+.day-num-col { display: flex; flex-direction: column; align-items: center; justify-content: center; }
+.day-step-num { font: 800 14px/1.1 var(--mono); color: var(--accent); }
+.day-wd { font-size: 10.5px; color: var(--text-muted); margin-top: 2px; }
+.day-main-col { min-width: 0; }
+.day-act-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.day-act-name { font-weight: 700; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.day-mini-stats {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  font: 11.5px/1.4 var(--mono);
+  color: var(--text-sub);
+  margin-top: 3px;
+}
+.day-tags { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 4px; }
+.mini-tag {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--bg-soft);
+  border: 1px solid var(--border);
+  color: var(--text-sub);
+}
+
+/* Decision Cards */
+.cards-stack { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.dcard {
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 15px 17px;
+  box-shadow: var(--shadow);
+}
+.dcard.highlight { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-bg); }
+.dcard-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border);
+}
+.dcard-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-weight: 700; font-size: 14.5px; }
+.dcard-meta { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12px; }
+
+/* Horizontal comparison bars (DP & engine-deck v2) */
+.arm-list { display: flex; flex-direction: column; gap: 7px; margin-top: 8px; }
+.arm-row {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-soft);
+}
+.arm-row.chosen {
+  background: var(--accent-bg);
+  border-color: var(--accent);
+}
+.arm-row.eliminated { opacity: 0.72; }
+.arm-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.arm-label { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+.arm-metrics { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font: 12px/1.3 var(--mono); }
+.arm-bar-track {
+  margin-top: 6px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--border);
+  overflow: hidden;
+}
+.arm-bar-fill { height: 100%; border-radius: 999px; background: #64748b; }
+.arm-row.chosen .arm-bar-fill { background: var(--accent); }
+.arm-row.skip-arm .arm-bar-fill { background: var(--vi); }
+.arm-sub { margin-top: 4px; font-size: 11.5px; color: var(--text-sub); display: flex; gap: 10px; flex-wrap: wrap; }
+
+/* Callout box (Reroll EV, Projected vs Actual, Mismatch alert) */
+.callout {
+  margin-top: 10px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  background: var(--bg-soft);
+  border: 1px solid var(--border);
+  font-size: 12.5px;
+}
+.callout.warn { background: var(--warn-bg); border-color: rgba(217, 119, 6, 0.35); }
+.callout.bad { background: var(--bad-bg); border-color: rgba(201, 42, 66, 0.35); }
+.callout.good { background: var(--good-bg); border-color: rgba(14, 159, 110, 0.35); }
+.callout-title { font-weight: 700; margin-bottom: 4px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+
+/* Tables */
+.table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 9px; margin-top: 8px; }
+table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: left;
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+}
+th, td { padding: 8px 11px; border-bottom: 1px solid var(--border); vertical-align: top; }
+tr:last-child td { border-bottom: none; }
+th { background: var(--bg-soft); color: var(--text-sub); font-weight: 600; white-space: nowrap; }
+tr.row-hl td { background: var(--accent-bg); }
+tr.row-warn td { background: var(--warn-bg); }
+tr.row-bad td { background: var(--bad-bg); }
+
+/* Diff pills */
+.diff-list { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.diff-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border-radius: 7px;
+  font-size: 12px;
+  font-weight: 600;
+  border: 1px solid transparent;
+}
+.diff-acquire { background: var(--good-bg); color: var(--good); }
+.diff-delete { background: var(--bad-bg); color: var(--bad); }
+.diff-upgrade { background: var(--da-bg); color: var(--da); }
+.diff-customize { background: var(--pp-bg); color: var(--pp); }
+.diff-other { background: var(--bg-soft); color: var(--text-sub); border-color: var(--border); }
+
+/* Deck Snapshot Grid */
+.deck-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(235px, 1fr));
+  gap: 10px;
+  margin-top: 12px;
+}
+.deck-card-box {
+  background: var(--bg-soft);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.deck-card-box.is-deleted { opacity: 0.5; text-decoration: line-through; }
+.deck-card-box.diff-new { border-color: var(--good); box-shadow: inset 3px 0 0 var(--good); }
+.deck-card-box.diff-upg { border-color: var(--da); box-shadow: inset 3px 0 0 var(--da); }
+.deck-card-box.diff-cust { border-color: var(--pp); box-shadow: inset 3px 0 0 var(--pp); }
+
+/* Raw JSON collapsible */
+details.raw-json {
+  margin-top: 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-soft);
+  padding: 6px 10px;
+}
+details.raw-json > summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-sub);
+  user-select: none;
+}
+details.raw-json > pre {
+  margin: 8px 0 2px;
+  font: 12px/1.45 var(--mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 400px;
+  overflow: auto;
+  color: var(--text);
+}
+
+/* Slider */
+.snap-controls {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+.snap-slider { flex: 1 1 240px; accent-color: var(--accent); }
+
+/* Misc utilities */
+.delta-pos { color: var(--good); font-weight: 600; }
+.delta-neg { color: var(--bad); font-weight: 600; }
+.two-col { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 12px; }
+.empty-box { padding: 28px; text-align: center; color: var(--text-muted); }
 </style>
-<header>
-<div><small>GAKUMAS PILOT</small><h1>培育复盘</h1></div>
-<div class="row">
-<label>导入排障包<input id="bundle" type="file" accept=".json"></label>
-<label class="primary">选择运行目录<input id="folder" type="file" webkitdirectory multiple></label>
+</head>
+<body>
+<div class="drop-overlay" id="dropOverlay"><div class="drop-overlay-box">松开以加载运行目录或排障包 JSON</div></div>
+<div class="shell">
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-kicker">GAKUMAS PILOT</span>
+      <h1>培育轨迹查看器</h1>
+    </div>
+    <div class="controls">
+      <label class="file-btn">导入排障包<input id="bundle" type="file" accept=".json"></label>
+      <label class="file-btn primary">选择运行目录<input id="folder" type="file" webkitdirectory multiple></label>
+      <button class="btn" id="themeToggle" type="button" title="切换浅色/深色主题">浅色模式</button>
+    </div>
+  </header>
+  <div id="status" class="status-bar" role="status">等待加载本地培育日志（纯本地离线解析，不上传任何数据）</div>
+  <main id="app">
+    <section id="landing" class="dropzone">
+      <h2>查看一次培育的完整决策、属性曲线与考试轨迹</h2>
+      <p>点击上方按钮选择 <code>runs/&lt;runId&gt;</code> 目录、导入排障包 JSON，或直接把整个运行文件夹拖到本页面。</p>
+      <p>也支持命令行合并多段续跑并注入 Master 名称：<code>python tools/produce_report.py runs/&lt;首段&gt; [runs/&lt;续跑段&gt; ...]</code></p>
+      <div class="drop-actions">
+        <label class="file-btn primary">选择运行目录<input id="folder2" type="file" webkitdirectory multiple></label>
+        <label class="file-btn">导入 JSON 排障包<input id="bundle2" type="file" accept=".json"></label>
+      </div>
+    </section>
+  </main>
 </div>
-</header>
-<p id="status" class="mono" role="status"></p>
-<main><section id="hint" class="panel"><h2>查看一次培育的选择和结果</h2>
-<p>选择 runs 下的单次运行目录，或者导入「运行记录」导出的 JSON 排障包。</p>
-<p>可以展开每日牌组、选卡评分和考试偏差。文件只在当前浏览器中读取。</p>
-</section></main>
 <script>
 "use strict";
-const main = document.querySelector("main");
-const statusLine = document.querySelector("#status");
-function node(parent,tag,text,cls){
-  const el=document.createElement(tag);
-  if(text!=null) el.textContent=text;
-  if(cls) el.className=cls;
-  parent.append(el);
-  return el;
+
+/* ==================== Theme & Utilities ==================== */
+const appRoot = document.getElementById("app");
+const statusLine = document.getElementById("status");
+const themeBtn = document.getElementById("themeToggle");
+const dropOverlay = document.getElementById("dropOverlay");
+
+function initTheme() {
+  let saved = "";
+  try { saved = localStorage.getItem("gkpilot_viewer_theme") || ""; } catch (_) {}
+  const prefersDark = typeof window !== "undefined" && window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+  const theme = saved || (prefersDark ? "dark" : "light");
+  applyTheme(theme);
 }
-function inspect(parent,title,value){
-  const box=node(parent,"details");
-  node(box,"summary",title);
-  box.ontoggle=()=>{
-    if(box.open && box.childElementCount===1)
-      node(box,"pre",JSON.stringify(value,null,2));
+function applyTheme(theme) {
+  document.documentElement.setAttribute("data-theme", theme);
+  if (themeBtn) themeBtn.textContent = theme === "dark" ? "切换浅色" : "切换深色";
+  try { localStorage.setItem("gkpilot_viewer_theme", theme); } catch (_) {}
+}
+if (themeBtn) {
+  themeBtn.onclick = () => {
+    const cur = document.documentElement.getAttribute("data-theme") || "light";
+    applyTheme(cur === "dark" ? "light" : "dark");
   };
 }
-const parseLines=s=>s.split(/\r?\n/).filter(s=>s.trim()).map(s=>JSON.parse(s));
-const labels={produce_deck_change:"牌组变化",drink_discard:"饮料取舍",produce_exam_result:"考试结果",
-  event_choice:"事件选项",checkpoint:"操作记录",take:"领取",buy:"购买",skip:"跳过",reroll:"重抽",
-  select:"选择",leave:"离开",shop:"商店",reward:"卡牌奖励",item:"道具奖励",customize:"改造",
-  card_selector:"选卡",reward_offer:"奖励候选",event:"事件",outing:"外出",bulk_reward:"批量奖励",
-  settlement_action:"结算操作",memory_observed:"回忆生成记录",select_photo:"选择照片",save_photo:"保存照片",
-  create:"生成回忆",detail:"关闭回忆详情",achievement:"成就",ranking:"排名更新",complete:"完成培育"};
-const display=k=>labels[k]||k||"";
-function showDecision(parent,p,observed){
-  const a=p.decision||{};
-  const offers=p.offer?.rewards||p.offer?.items;
-  const candidate=Array.isArray(offers)?offers.find(o=>o.index===a.index):null;
-  const name=candidate?.name||candidate?.cardId||a.resourceId||"";
-  const evidence=observed?(observed.upgradeMismatch?"同卡入组，强化级别不同":observed.ambiguous?"同时发生多项变化":"已观察到同卡入组"):
-    a.requested?"已请求":"";
-  inspect(parent,[display(p.source),display(a.action),name,evidence].filter(Boolean).join(" · "),{...p,observed});
+initTheme();
+
+function el(parent, tag, text, cls) {
+  const node = document.createElement(tag);
+  if (text != null && text !== "") node.textContent = String(text);
+  if (cls) node.className = cls;
+  if (parent) parent.appendChild(node);
+  return node;
 }
-// Early v1 traces keep the last ready schedule under lastObserved when the
-// audition starts automatically. Compute this display row without editing the log.
-function withAfter(d,after,afterSource){
-  const delta={};
-  for(const k of ["vocal","dance","visual","stamina","maxStamina","producePoint","voteCount","star"]){
-    if(typeof after[k]==="number" && typeof d.before?.[k]==="number") delta[k]=after[k]-d.before[k];
+function svgEl(parent, tag, attrs) {
+  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  if (attrs) {
+    for (const [k, v] of Object.entries(attrs)) {
+      if (v != null) node.setAttribute(k, String(v));
+    }
   }
-  return {...d,after,afterSource,delta};
+  if (parent) parent.appendChild(node);
+  return node;
 }
-function dayForDisplay(d){
-  const last=d.lastObserved, next=d.nextObservation;
-  if(d.after || d.boundary!=="step_advanced" || !last?.deckContext || !next ||
-      last.stepNumber!==d.stepNumber || next.stepNumber!==d.stepNumber+1 ||
-      last.status!=="SelectNextStep" || last.offeredStepNumber!==next.stepNumber ||
-      last.produceId!==next.produceId || last.idolCardId!==next.idolCardId) return d;
-  return withAfter(d,last,"before_auto_step");
+function rawJsonDetails(parent, label, value) {
+  const det = el(parent, "details", null, "raw-json");
+  el(det, "summary", label || "原始 JSON");
+  det.ontoggle = () => {
+    if (det.open && det.childElementCount === 1) {
+      el(det, "pre", JSON.stringify(value, null, 2));
+    }
+  };
+  return det;
 }
-function timeline(log){
-  const days=[];
-  const closed=new Set(log.filter(r=>r.kind==="produce_day").map(r=>r.decisionId));
-  for(const r of log){
-    if(r.kind!=="produce_day" && !(r.kind==="day_start" && !closed.has(r.decisionId))) continue;
-    const d=dayForDisplay(r), prev=days.at(-1);
-    if(prev && prev.after && prev.runId!==d.runId && prev.stepNumber===d.stepNumber &&
-       d.origin==="first_observation" && d.boundary==="settlement" &&
-       prev.choice?.step===d.choice?.step && prev.produceRunId===d.produceRunId) continue;
-    if(prev && prev.runId!==d.runId && prev.stepNumber===d.stepNumber &&
-        prev.choice?.step===d.choice?.step && prev.produceRunId===d.produceRunId &&
-        d.origin==="first_observation" && !prev.after && d.after){
-      days[days.length-1]={...withAfter(prev,d.after,"resumed"),confirmed:d.confirmed,
-        boundary:d.boundary,resumedRunId:d.runId};
-    }else days.push(d);
+function cleanText(s) {
+  if (s == null) return "";
+  if (typeof s === "object") return JSON.stringify(s);
+  return String(s).replace(/<[^>]+>/g, "").replace(/\r\n/g, "\n").trim();
+}
+function isNum(v) { return typeof v === "number" && Number.isFinite(v); }
+function fmtInt(v) { return isNum(v) ? Math.round(v).toLocaleString("en-US") : "—"; }
+function fmtNum(v, d = 1) {
+  if (!isNum(v)) return "—";
+  if (Math.abs(v) >= 10000 && d > 0) return Math.round(v).toLocaleString("en-US");
+  return Number(v.toFixed(d)).toLocaleString("en-US", { maximumFractionDigits: d });
+}
+function fmtSigned(v, d = 0) {
+  if (!isNum(v)) return "—";
+  const prefix = v > 0 ? "+" : "";
+  return prefix + (d === 0 ? Math.round(v).toLocaleString("en-US") : Number(v.toFixed(d)).toLocaleString("en-US", { maximumFractionDigits: d }));
+}
+function fmtPct(part, total) {
+  if (!isNum(part) || !isNum(total) || total <= 0) return "0%";
+  return (part / total * 100).toFixed(1) + "%";
+}
+function fmtDuration(startIso, endIso) {
+  if (!startIso || !endIso) return "";
+  const ms = Date.parse(endIso) - Date.parse(startIso);
+  if (!Number.isFinite(ms) || ms < 0) return "";
+  const sec = Math.round(ms / 1000);
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return m > 0 ? `${m}分${s}秒` : `${s}秒`;
+}
+function shortId(id) {
+  if (!id) return "—";
+  const s = String(id);
+  return s.length > 16 ? s.slice(0, 8) + "…" : s;
+}
+function parseLines(text) {
+  return String(text || "").split(/\r?\n/).filter(l => l.trim()).map(l => JSON.parse(l));
+}
+
+/* ==================== Static Dictionaries ==================== */
+const SCENARIO_NAMES = {
+  "produce-001": "初 Regular",
+  "produce-002": "初 Pro",
+  "produce-003": "初 Master",
+  "produce-004": "NIA Pro",
+  "produce-005": "NIA Master",
+  "produce-006": "初 Legend",
+  "produce-007": "HIF 选拔试验",
+  "produce-008": "HIF 本战",
+};
+const PLAN_NAMES = {
+  Plan1: "感性 (Sense)",
+  Plan2: "理性 (Logic)",
+  Plan3: "非凡 (Anomaly)",
+  Common: "通用",
+};
+const RANK_LABELS = {
+  SssPlus: "SSS+", Sss: "SSS", SsPlus: "SS+", Ss: "SS",
+  SPlus: "S+", S: "S", APlus: "A+", A: "A",
+  BPlus: "B+", B: "B", CPlus: "C+", C: "C", D: "D",
+};
+const STEP_LABELS = {
+  LessonVocalNormal: "声乐课程", LessonDanceNormal: "舞蹈课程", LessonVisualNormal: "视觉课程",
+  LessonVocalSp: "SP 声乐课程", LessonDanceSp: "SP 舞蹈课程", LessonVisualSp: "SP 视觉课程",
+  LessonVocalHard: "高难声乐", LessonDanceHard: "高难舞蹈", LessonVisualHard: "高难视觉",
+  LegendLessonVocalNormal: "传奇声乐", LegendLessonDanceNormal: "传奇舞蹈", LegendLessonVisualNormal: "传奇视觉",
+  LegendLessonVocalSp: "传奇 SP 声乐", LegendLessonDanceSp: "传奇 SP 舞蹈", LegendLessonVisualSp: "传奇 SP 视觉",
+  SelfLessonVocalNormal: "自主声乐", SelfLessonDanceNormal: "自主舞蹈", SelfLessonVisualNormal: "自主视觉",
+  SelfLessonVocalSp: "SP 自主声乐", SelfLessonDanceSp: "SP 自主舞蹈", SelfLessonVisualSp: "SP 自主视觉",
+  OpenLessonVocal: "公开声乐", OpenLessonDance: "公开舞蹈", OpenLessonVisual: "公开视觉",
+  OpenLessonVocalSp: "公开 SP 声乐", OpenLessonDanceSp: "公开 SP 舞蹈", OpenLessonVisualSp: "公开 SP 视觉",
+  OpenLessonVocalSpStar: "公开 SP★ 声乐", OpenLessonDanceSpStar: "公开 SP★ 舞蹈", OpenLessonVisualSpStar: "公开 SP★ 视觉",
+  EventSchool: "校内活动", EventSchoolVocal: "声乐活动", EventSchoolDance: "舞蹈活动", EventSchoolVisual: "视觉活动",
+  EventBusiness: "营业活动", Business: "营业",
+  Shop: "商店", IntervalShop: "休息间商店", Interval: "休息间 (商店/改造)", Customize: "技能卡改造",
+  Outing: "外出", FanPresent: "粉丝赠礼", Present: "赠礼",
+  Refresh: "休息", Rest: "休息",
+  AuditionMid1: "期中考试 / Round 1", AuditionMid2: "第二次试镜", AuditionFinal: "期末考试 / Round 2",
+  Audition: "试镜", Exam: "考试",
+};
+const SOURCE_LABELS = {
+  reward: "卡牌奖励", shop: "商店", customize: "改造", card_selector: "选卡",
+  item: "道具奖励", event: "事件", outing: "外出", bulk_reward: "批量奖励",
+  hif_round: "HIF 回合结果", start: "开局", before_selector: "选卡前",
+};
+const ACTION_LABELS = {
+  take: "拿取", buy: "购买", skip: "跳过", reroll: "重抽", select: "选择",
+  leave: "离开", change: "换卡", delete: "删卡", upgrade: "强化", customize: "改造",
+  refresh: "刷新", drink: "饮料", play: "出牌", end_turn: "结束回合",
+};
+const CATEGORY_LABELS = { ActiveSkill: "Active", MentalSkill: "Mental", Trouble: "Trouble" };
+const SHOP_SERVICE_LABELS = {
+  CardUpgrade: "技能卡强化服务",
+  CardDelete: "技能卡删除服务",
+  CardCustomize: "技能卡改造服务",
+  Stamina: "体力恢复服务",
+};
+const GROW_EFFECT_LABELS = {
+  ProduceCardGrowEffectType_AggressiveAdd: "干劲",
+  ProduceCardGrowEffectType_BlockAdd: "元气",
+  ProduceCardGrowEffectType_BlockReduce: "元气-",
+  ProduceCardGrowEffectType_CardStatusEnchantChange: "卡牌附魔变更",
+  ProduceCardGrowEffectType_CostAdd: "体力消耗",
+  ProduceCardGrowEffectType_CostAggressiveAdd: "干劲消耗",
+  ProduceCardGrowEffectType_CostAggressiveReduce: "干劲消耗-",
+  ProduceCardGrowEffectType_CostFullPowerPointAdd: "全力点消耗",
+  ProduceCardGrowEffectType_CostFullPowerPointReduce: "全力点消耗-",
+  ProduceCardGrowEffectType_CostLessonBuffAdd: "集中消耗",
+  ProduceCardGrowEffectType_CostLessonBuffReduce: "集中消耗-",
+  ProduceCardGrowEffectType_CostParameterBuffAdd: "好调消耗",
+  ProduceCardGrowEffectType_CostParameterBuffMultiplePerTurnReduce: "绝好调消耗-",
+  ProduceCardGrowEffectType_CostParameterBuffReduce: "好调消耗-",
+  ProduceCardGrowEffectType_CostPenetrateAdd: "穿透耗体",
+  ProduceCardGrowEffectType_CostPenetrateReduce: "穿透耗体-",
+  ProduceCardGrowEffectType_CostReduce: "体力消耗-",
+  ProduceCardGrowEffectType_CostReviewAdd: "好印象消耗",
+  ProduceCardGrowEffectType_CostReviewReduce: "好印象消耗-",
+  ProduceCardGrowEffectType_EffectAdd: "附加效果",
+  ProduceCardGrowEffectType_EffectChange: "效果变更",
+  ProduceCardGrowEffectType_FullPowerPointAdd: "全力点",
+  ProduceCardGrowEffectType_FullPowerPointReduce: "全力点-",
+  ProduceCardGrowEffectType_InitialAdd: "开局手牌",
+  ProduceCardGrowEffectType_LessonAdd: "分值",
+  ProduceCardGrowEffectType_LessonBuffAdd: "集中",
+  ProduceCardGrowEffectType_LessonCountAdd: "攻击次数",
+  ProduceCardGrowEffectType_LessonCountReduce: "攻击次数-",
+  ProduceCardGrowEffectType_LessonDependBlockAdd: "元气倍率分值",
+  ProduceCardGrowEffectType_LessonDependExamCardPlayAggressiveAdd: "干劲倍率分值",
+  ProduceCardGrowEffectType_LessonDependExamReviewAdd: "好印象倍率分值",
+  ProduceCardGrowEffectType_LessonReduce: "分值-",
+  ProduceCardGrowEffectType_ParameterBuffMultiplePerTurnAdd: "绝好调",
+  ProduceCardGrowEffectType_ParameterBuffTurnAdd: "好调回合",
+  ProduceCardGrowEffectType_PlayEffectTriggerChange: "效果触发变更",
+  ProduceCardGrowEffectType_PlayMovePositionTypeChange: "消耗变更",
+  ProduceCardGrowEffectType_PlayTriggerChange: "发动条件变更",
+  ProduceCardGrowEffectType_ReviewAdd: "好印象",
+  ProduceCardGrowEffectType_StaminaConsumptionDownTurnAdd: "耗体减少回合",
+};
+const STATUS_LABELS = {
+  completed: ["已完成", "good"],
+  failed: ["失败", "bad"],
+  cancelled: ["已取消", "warn"],
+  stopped: ["已中止", "warn"],
+  running: ["运行中", "accent"],
+};
+
+function labelStep(step) {
+  if (!step) return "未知行动";
+  if (STEP_LABELS[step]) return STEP_LABELS[step];
+  // Handle label forms like "customize(pp=260)" or "shop(pp=300)"
+  if (/^customize/i.test(step)) return "技能卡改造 " + step.replace(/^customize/i, "");
+  if (/^shop/i.test(step)) return "商店 " + step.replace(/^shop/i, "");
+  return step;
+}
+function formatRank(r) { return RANK_LABELS[r] || r || "—"; }
+function rankClass(r) {
+  const s = formatRank(r);
+  if (s.startsWith("SSS")) return "rank-sss";
+  if (s.startsWith("SS")) return "rank-ss";
+  if (s.startsWith("S")) return "rank-s";
+  if (s.startsWith("A")) return "rank-a";
+  return "";
+}
+
+/* ==================== Name & Master Index ==================== */
+function splitCardId(rawId, explicitUpgrade) {
+  const s = String(rawId || "");
+  const m = s.match(/^(.+?)\+(\d+)$/);
+  if (m) return { baseId: m[1], upgrade: explicitUpgrade != null ? explicitUpgrade : Number(m[2]) };
+  return { baseId: s, upgrade: explicitUpgrade != null ? explicitUpgrade : 0 };
+}
+
+function buildNameIndex(files, steps, embeddedMaster) {
+  const idx = {
+    cards: Object.create(null),
+    drinks: Object.create(null),
+    items: Object.create(null),
+    idols: Object.create(null),
+    produces: Object.create(null),
+    customizes: Object.create(null),
+    growEffects: Object.create(null),
+    supports: Object.create(null),
+  };
+
+  const mergeEntry = (bucket, id, data) => {
+    if (!id || !data) return;
+    const prev = bucket[id] || {};
+    const next = { ...prev };
+    for (const [k, v] of Object.entries(data)) {
+      if (v != null && v !== "" && (next[k] == null || next[k] === "")) {
+        next[k] = v;
+      }
+    }
+    bucket[id] = next;
+  };
+
+  // 1. Seed from embedded master (master.gkmp)
+  const m = embeddedMaster || files.__master__ || null;
+  if (m && typeof m === "object") {
+    for (const group of Object.keys(idx)) {
+      if (m[group] && typeof m[group] === "object") {
+        for (const [k, v] of Object.entries(m[group])) {
+          idx[group][k] = { ...v };
+        }
+      }
+    }
+  }
+
+  // 2. Harvest live names & metadata from loaded logs (works offline without Python!)
+  const harvestCard = (obj) => {
+    if (!obj || typeof obj !== "object") return;
+    const rawId = obj.cardId || (obj.resourceType === "ProduceCard" ? obj.resourceId : null) ||
+      (typeof obj.id === "string" && obj.id.startsWith("p_card-") ? obj.id : null);
+    if (!rawId) return;
+    const { baseId, upgrade } = splitCardId(rawId, obj.cardUpgradeCount ?? obj.upgradeCount);
+    let name = cleanText(obj.name || "");
+    if (name && upgrade > 0 && name.endsWith("+")) name = name.slice(0, -1);
+    const desc = cleanText(obj.description || "");
+    const exhaust = obj.playMovePositionType === "Lost" ? true :
+      (desc.includes("レッスン中1回") || desc.includes("重複不可")) ? true : undefined;
+    mergeEntry(idx.cards, baseId, {
+      name: name || undefined,
+      rarity: obj.cardRarity || obj.rarity || undefined,
+      category: obj.cardCategory || obj.category || undefined,
+      planType: obj.planType || undefined,
+      exhaust,
+    });
+  };
+  const harvestDrink = (obj) => {
+    if (!obj || typeof obj !== "object") return;
+    const id = obj.drinkId || (obj.resourceType === "ProduceDrink" ? obj.resourceId : null) ||
+      (typeof obj.id === "string" && obj.id.startsWith("pdrink_") ? obj.id : null);
+    if (!id) return;
+    mergeEntry(idx.drinks, id, {
+      name: cleanText(obj.name || "") || undefined,
+      rarity: obj.drinkRarity || obj.rarity || undefined,
+      planType: obj.drinkPlanType || obj.planType || undefined,
+      description: cleanText(obj.description || "") || undefined,
+    });
+  };
+  const harvestItem = (obj) => {
+    if (!obj || typeof obj !== "object") return;
+    const id = obj.itemId || (obj.resourceType === "ProduceItem" ? obj.resourceId : null) ||
+      (typeof obj.id === "string" && obj.id.startsWith("pitem_") ? obj.id : null);
+    if (!id) return;
+    mergeEntry(idx.items, id, {
+      name: cleanText(obj.name || "") || undefined,
+      rarity: obj.rarity || undefined,
+      planType: obj.planType || undefined,
+      description: cleanText(obj.description || "") || undefined,
+    });
+  };
+  const harvestState = (st) => {
+    if (!st || typeof st !== "object") return;
+    if (st.idolCardId) {
+      mergeEntry(idx.idols, st.idolCardId, {
+        name: st.idolCardName || undefined,
+        characterName: st.characterName || undefined,
+        characterId: st.characterId || undefined,
+        planType: st.planType || undefined,
+      });
+    }
+    if (Array.isArray(st.drinks)) st.drinks.forEach(harvestDrink);
+    if (Array.isArray(st.items)) st.items.forEach(harvestItem);
+    if (Array.isArray(st.deckContext?.cards)) st.deckContext.cards.forEach(harvestCard);
+  };
+  const harvestOffer = (offer) => {
+    if (!offer || typeof offer !== "object") return;
+    for (const list of [offer.rewards, offer.items, offer.cards]) {
+      if (!Array.isArray(list)) continue;
+      for (const it of list) {
+        harvestCard(it);
+        harvestDrink(it);
+        harvestItem(it);
+      }
+    }
+  };
+
+  const log = files["produce.jsonl"] || [];
+  for (const r of log) {
+    harvestState(r.state);
+    harvestState(r.before);
+    harvestState(r.after);
+    harvestState(r.lastObserved);
+    harvestState(r.nextObservation);
+    harvestOffer(r.offer);
+    if (r.data) {
+      harvestState(r.data.state);
+      harvestOffer(r.data.offer);
+      if (r.data.exam) {
+        const ex = r.data.exam;
+        for (const z of [ex.deck, ex.hand, ex.grave, ex.lost, ex.hold]) {
+          if (Array.isArray(z)) z.forEach(harvestCard);
+        }
+        if (Array.isArray(ex.drinks)) ex.drinks.forEach(harvestDrink);
+        if (Array.isArray(ex.items)) ex.items.forEach(harvestItem);
+      }
+      if (r.data.relatedAction?.overlay) harvestOffer(r.data.relatedAction.overlay);
+    }
+    if (r.action?.overlay) harvestOffer(r.action.overlay);
+    if (r.kind === "drink_discard") {
+      for (const x of [...(r.kept || []), ...(r.discarded || [])]) harvestDrink(x.item || x);
+    }
+  }
+  for (const [k, rows] of Object.entries(files)) {
+    if (!k.startsWith("exams/") || !Array.isArray(rows)) continue;
+    for (const r of rows) {
+      const ex = r.liveState || r.data?.exam;
+      if (!ex) continue;
+      for (const z of [ex.hand, ex.deck, ex.grave, ex.lost, ex.hold]) {
+        if (Array.isArray(z)) z.forEach(harvestCard);
+      }
+      if (Array.isArray(ex.drinks)) ex.drinks.forEach(harvestDrink);
+      if (Array.isArray(ex.items)) ex.items.forEach(harvestItem);
+    }
+  }
+  if (Array.isArray(steps)) {
+    for (const s of steps) {
+      if (s.params?.offer) harvestOffer(s.params.offer);
+      if (s.params?.state) harvestState(s.params.state);
+    }
+  }
+
+  return {
+    raw: idx,
+    card(rawId, explicitUpg, fallbackName) {
+      const { baseId, upgrade } = splitCardId(rawId, explicitUpg);
+      const info = idx.cards[baseId] || {};
+      let baseName = info.name || cleanText(fallbackName || "") || baseId || "未知卡牌";
+      if (upgrade > 0 && baseName.endsWith("+")) baseName = baseName.slice(0, -1);
+      const displayName = upgrade > 0 ? baseName + (upgrade === 1 ? "+" : "+" + upgrade) : baseName;
+      return {
+        id: baseId,
+        name: baseName,
+        displayName,
+        upgradeCount: upgrade,
+        rarity: info.rarity || "",
+        category: info.category || "",
+        exhaust: info.exhaust,
+        planType: info.planType || "",
+      };
+    },
+    drink(id, fallbackName) {
+      const info = idx.drinks[id] || {};
+      return {
+        id: id || "",
+        name: info.name || cleanText(fallbackName || "") || id || "未知饮料",
+        rarity: info.rarity || "",
+        planType: info.planType || "",
+        description: info.description || "",
+      };
+    },
+    item(id, fallbackName) {
+      const info = idx.items[id] || {};
+      return {
+        id: id || "",
+        name: info.name || cleanText(fallbackName || "") || id || "未知道具",
+        rarity: info.rarity || "",
+        description: info.description || "",
+      };
+    },
+    resource(type, id, upgradeCount, fallbackName) {
+      if (type === "ProduceDrink" || (typeof id === "string" && id.startsWith("pdrink_"))) {
+        return { kind: "drink", ...this.drink(id, fallbackName), displayName: this.drink(id, fallbackName).name };
+      }
+      if (type === "ProduceItem" || (typeof id === "string" && id.startsWith("pitem_"))) {
+        return { kind: "item", ...this.item(id, fallbackName), displayName: this.item(id, fallbackName).name };
+      }
+      if (type === "ProduceCard" || (typeof id === "string" && id.startsWith("p_card-"))) {
+        return { kind: "card", ...this.card(id, upgradeCount, fallbackName) };
+      }
+      return { kind: type || "other", id: id || "", name: fallbackName || id || "—", displayName: fallbackName || id || "—", rarity: "" };
+    },
+    scenario(produceId) {
+      if (!produceId) return "未知剧本";
+      const mapped = SCENARIO_NAMES[produceId];
+      const masterName = idx.produces[produceId]?.name;
+      if (mapped) return mapped;
+      return masterName ? `${masterName} (${produceId})` : produceId;
+    },
+    idol(idolCardId, fallbackState) {
+      const info = idx.idols[idolCardId] || {};
+      return {
+        id: idolCardId || "",
+        characterName: info.characterName || fallbackState?.characterName || "",
+        cardName: info.name || fallbackState?.idolCardName || idolCardId || "",
+        planType: info.planType || fallbackState?.planType || "",
+        rarity: info.rarity || "",
+      };
+    },
+    growEffect(gid) {
+      if (!gid) return "";
+      const info = idx.growEffects[gid];
+      if (info && info.type) {
+        const base = GROW_EFFECT_LABELS[info.type] || info.type.replace(/^ProduceCardGrowEffectType_/, "");
+        if (info.examEffect) {
+          const ex = String(info.examEffect);
+          if (ex.includes("card_upgrade")) return "附加: 手牌强化";
+          if (ex.includes("card_draw")) return "附加: 抽牌";
+          if (ex.includes("exam_lesson-")) {
+            const m = ex.match(/exam_lesson-0*(\d+)/);
+            return m ? `附加: 分值+${m[1]}` : "附加: 分值";
+          }
+          if (ex.includes("exam_block-")) {
+            const m = ex.match(/exam_block-0*(\d+)/);
+            return m ? `附加: 元气+${m[1]}` : "附加: 元气";
+          }
+        }
+        return isNum(info.value) && info.value !== 0 ? `${base}${base.endsWith("-") ? info.value : "+" + info.value}` : base;
+      }
+      // Clean regex fallback for raw g_effect-* IDs
+      const s = String(gid).replace(/^g_effect-/, "");
+      if (s.startsWith("block_add-")) return "元气+" + s.slice(10);
+      if (s.startsWith("lesson_add-")) return "分值+" + s.slice(11);
+      if (s.startsWith("lesson_buff_add-")) return "集中+" + s.slice(16);
+      if (s.startsWith("parameter_buff_turn_add-")) return "好调回合+" + s.slice(24);
+      if (s.startsWith("parameter_buff_multiple_per_turn_add-")) return "绝好调+" + s.slice(37);
+      if (s.startsWith("review_add-")) return "好印象+" + s.slice(11);
+      if (s.startsWith("stamina_consumption_down_turn_add-")) return "耗体减少回合+" + s.slice(34);
+      if (s.startsWith("cost_reduce-")) return "耗体-" + s.slice(12);
+      if (s.startsWith("cost_penetrate_reduce-")) return "穿透耗体-" + s.slice(22);
+      if (s.startsWith("aggressive_add-")) return "干劲+" + s.slice(15);
+      if (s.startsWith("play_trigger_change")) return "发动条件变更";
+      if (s.startsWith("play_move_position")) return "消耗变更";
+      if (s.includes("exam_card_upgrade")) return "附加: 手牌强化";
+      if (s.includes("exam_lesson-")) {
+        const m = s.match(/exam_lesson-0*(\d+)/);
+        return m ? `附加: 分值+${m[1]}` : s;
+      }
+      return s;
+    },
+    customizeRecipe(cid) {
+      if (!cid) return "";
+      const info = idx.customizes[cid];
+      if (info) {
+        const effStr = (info.effects || []).map(g => this.growEffect(g)).filter(Boolean).join(" / ");
+        const costStr = isNum(info.cost) ? `${info.cost} PP` : "";
+        return [effStr, costStr].filter(Boolean).join(" · ") || cid;
+      }
+      // Fallback parse from recipe id
+      const parts = String(cid).match(/g_effect-[a-z0-9_]+(?:-\d+)?/g);
+      if (parts && parts.length) return parts.map(p => this.growEffect(p)).join(" / ");
+      return cid;
+    },
+  };
+}
+
+function renderCardChip(parent, index, rawId, upgradeCount, extra) {
+  const c = index.card(rawId, upgradeCount, extra?.name);
+  const wrap = el(parent, "span", null, "card-chip");
+  if (c.rarity) el(wrap, "span", c.rarity.toUpperCase(), "rarity rarity-" + c.rarity);
+  const nameEl = el(wrap, "span", c.displayName, "card-name");
+  nameEl.title = c.id + (c.upgradeCount ? ` (+${c.upgradeCount})` : "");
+  if (extra?.showExhaust !== false && c.exhaust != null) {
+    el(wrap, "span", c.exhaust ? "消耗" : "循环", c.exhaust ? "tag-exh" : "tag-loop");
+  }
+  if (extra?.customizeCount > 0) {
+    el(wrap, "span", `★${extra.customizeCount}`, "tag-cust");
+  }
+  return wrap;
+}
+
+function renderResourceChip(parent, index, type, id, upgradeCount, fallbackName, extra) {
+  if (type === "ProduceCard" || (typeof id === "string" && id.startsWith("p_card-"))) {
+    return renderCardChip(parent, index, id, upgradeCount, { ...extra, name: fallbackName });
+  }
+  const r = index.resource(type, id, upgradeCount, fallbackName);
+  const wrap = el(parent, "span", null, "card-chip");
+  if (r.rarity) el(wrap, "span", r.rarity.toUpperCase(), "rarity rarity-" + r.rarity);
+  const nameEl = el(wrap, "span", r.displayName, "card-name");
+  if (r.id) nameEl.title = r.id;
+  return wrap;
+}
+
+/* ==================== Timeline & Data Analysis ==================== */
+function withAfter(d, after, afterSource) {
+  const delta = {};
+  for (const k of ["vocal", "dance", "visual", "stamina", "maxStamina", "producePoint", "voteCount", "star"]) {
+    if (isNum(after?.[k]) && isNum(d.before?.[k])) delta[k] = after[k] - d.before[k];
+  }
+  return { ...d, after, afterSource, delta };
+}
+function dayForDisplay(d) {
+  const last = d.lastObserved, next = d.nextObservation;
+  if (d.after || d.boundary !== "step_advanced" || !last?.deckContext || !next ||
+      last.stepNumber !== d.stepNumber || next.stepNumber !== d.stepNumber + 1 ||
+      last.status !== "SelectNextStep" || last.offeredStepNumber !== next.stepNumber ||
+      last.produceId !== next.produceId || last.idolCardId !== next.idolCardId) return d;
+  return withAfter(d, last, "before_auto_step");
+}
+function buildTimelineDays(log) {
+  const days = [];
+  const closed = new Set(log.filter(r => r.kind === "produce_day").map(r => r.decisionId));
+  for (const r of log) {
+    if (r.kind !== "produce_day" && !(r.kind === "day_start" && !closed.has(r.decisionId))) continue;
+    const d = dayForDisplay(r);
+    const prev = days.at(-1);
+    if (prev && prev.after && prev.runId !== d.runId && prev.stepNumber === d.stepNumber &&
+        d.origin === "first_observation" && d.boundary === "settlement" &&
+        prev.choice?.step === d.choice?.step && prev.produceRunId === d.produceRunId) continue;
+    if (prev && prev.runId !== d.runId && prev.stepNumber === d.stepNumber &&
+        prev.choice?.step === d.choice?.step && prev.produceRunId === d.produceRunId &&
+        d.origin === "first_observation" && !prev.after && d.after) {
+      days[days.length - 1] = {
+        ...withAfter(prev, d.after, "resumed"),
+        confirmed: d.confirmed,
+        boundary: d.boundary,
+        resumedRunId: d.runId,
+      };
+    } else {
+      days.push(d);
+    }
   }
   return days;
 }
-function show(files,steps){
-  main.replaceChildren();
-  const meta=files["manifest.json"];
-  const log=files["produce.jsonl"]||[];
-  const legacy=!meta;
-  const days=legacy ? steps.filter(s=>s.method==="produce_step_choose").map(s=>({
-    choice:s.params,before:s.params.planning?.current,seq:s.seq
-  })) : timeline(log);
-  const slices=legacy ? steps.filter(s=>s.method==="solver_step" && s.summary?.includes(" drift="))
-    .map(s=>["步骤 "+s.seq,s]) : Object.entries(files).filter(([k])=>k.startsWith("mismatches/"))
-    .sort(([,a],[,b])=>a.tsMs-b.tsMs);
-  const exams=Object.entries(files).filter(([k])=>k.startsWith("exams/")).sort(([a],[b])=>a.localeCompare(b));
-  if(!days.length && !slices.length && !log.length && !exams.length)
-    throw Error("没有找到培育记录，请选择单次运行的目录或排障包。");
-  statusLine.textContent=(meta?.runId||steps[0]?.runId||"")+"   /   "+(meta?.status||"历史记录");
-  const results=legacy ? steps.filter(s=>s.method==="produce_evaluation").map(s=>s.params) :
-    log.filter(r=>r.kind==="produce_evaluation").map(r=>r.data);
-  const last=results.reduce((v,r)=>({score:r.score??v.score,rank:r.rank||v.rank}),{});
-  const top=node(main,"section",null,"panel");
-  node(top,"strong","日程 "+days.length+" 条　 ·　偏差切片或线索 "+slices.length+" 条　 ·　评价 "+
-    (last?.score??"—")+"　"+(last?.rank??""));
-  if(legacy) node(top,"p","旧版日志只展示可查到的选择顺序和偏差摘要，序号不代表游戏日期。","warn");
-  else {
-    if(meta.segments?.length>1) node(top,"p","已关联 "+meta.segments.length+" 段运行记录，保留各段的配置、接管和退出信息。");
-    inspect(top,"配置与版本",meta);
+
+function summarizeDeck(cards, index) {
+  if (!Array.isArray(cards)) return null;
+  const active = cards.filter(c => !c.deleted);
+  let exhaust = 0, nonExhaust = 0, upgraded = 0, customizedCards = 0, totalCustomizes = 0;
+  for (const c of active) {
+    const info = index.card(c.id, c.upgradeCount);
+    if (info.exhaust === true) exhaust++;
+    else nonExhaust++;
+    if ((c.upgradeCount || 0) > 0) upgraded++;
+    const cc = c.customizeCount || (Array.isArray(c.customizes) ? c.customizes.length : 0) || 0;
+    if (cc > 0) {
+      customizedCards++;
+      totalCustomizes += cc;
+    }
   }
-  if(days.length){
-    node(main,"h2","每日行动与属性");
-    node(main,"p","色条表示行动前观测值，括号为同一步已观测到的变化。缺失值显示为 —。");
-    const table=node(node(main,"section",null,"panel"),"table");
-    const head=node(table,"tr");
-    for(const key of [legacy?"顺序":"步","行动","Vo","Da","Vi","体力","P 点","在组牌数","确认"])
-      node(head,"th",key);
-    const attrs=["vocal","dance","visual","stamina","producePoint"];
-    const peak=Math.max(1,...days.flatMap(d=>attrs.slice(0,3).map(k=>d.before?.[k]||0)));
-    const detail=document.createElement("section");
-    const buttons=[];
-    days.forEach((d,i)=>{
-      const tr=node(table,"tr");
-      node(tr,"td",legacy?i+1:d.stepNumber+(d.week&&d.day?"　"+d.week+" 周 "+d.day+" 日":""));
-      const btn=node(node(tr,"td"),"button",d.choice?.step||"未知");
-      buttons.push(btn);
-      attrs.forEach((k,j)=>{
-        const td=node(tr,"td"), v=d.before?.[k], delta=d.delta?.[k];
-        node(td,"b",v??"—");
-        if(j<3 && v!=null){
-          const bar=node(td,"i");
-          bar.style.width=Math.round(v/peak*66)+"px";
-          bar.style.background=["#de546f","#397ed1","#d6a22f"][j];
-        }
-        if(delta!=null) node(td,"span"," ("+(delta>0?"+":"")+delta+")",delta<0?"warn":"good");
-      });
-      const cards=d.before?.deckContext?.cards;
-      node(tr,"td",Array.isArray(cards)?cards.filter(c=>!c.deleted).length:"—");
-      node(tr,"td",d.confirmed==null?"—":d.confirmed?"一致":"不同",d.confirmed===false?"warn":"");
-      btn.onclick=()=>{
-        buttons.forEach(b=>b.classList.toggle("active",b===btn));
-        detail.replaceChildren();
-        node(detail,"h2",(legacy?"选择 #"+(i+1):"第 "+d.stepNumber+" 步")+" · "+btn.textContent);
-        node(detail,"p",d.choice?.reason||"");
-        if(d.origin==="first_observation") node(detail,"p","从该步首次可见的状态开始记录。","warn");
-        if(d.resumedRunId) node(detail,"p","这一步中途接管过，结束状态来自续跑记录。","warn");
-        if(!legacy&&!d.after){
-          node(detail,"p","缺少该步结束时的完整观测。","warn");
-          if(d.lastObserved){
-            const b=d.lastObserved;
-            node(detail,"p","本步最后一次观测　Vo "+(b.vocal??"—")+"　Da "+(b.dance??"—")+"　Vi "+(b.visual??"—")+
-              "　体力 "+(b.stamina??"—")+"　P 点 "+(b.producePoint??"—"));
-          }
-        }
-        inspect(detail,"行动选项、规划与前后状态",d);
-        if(Array.isArray(cards)) inspect(detail,"牌组与强化详情",cards);
-        const events=legacy?steps.filter(s=>s.seq>d.seq&&s.seq<(days[i+1]?.seq??Infinity))
-          .map(s=>({kind:s.method,data:s.params})):log.filter(r=>r.stepNumber===d.stepNumber);
-        for(const r of events){
-          if(r.kind==="produce_deck_decision"){
-            let observed=r.decisionId&&log.find(x=>x.kind==="card_observed"&&x.decisionId===r.decisionId);
-            if(!observed && r.decisionId){
-              const added=events.filter(x=>x.kind==="produce_deck_change"&&x.decisionId===r.decisionId)
-                .flatMap(x=>x.data.changes||[]).filter(c=>c.kind==="acquire"&&c.after.id===r.data.decision?.resourceId);
-              if(added.length) observed={ambiguous:true,observed:added.map(c=>c.after),
-                upgradeMismatch:added.some(c=>c.after.upgradeCount!==r.data.decision.upgradeCount)};
-            }
-            showDecision(detail,r.data,observed);
-          }else if(["event_choice","produce_deck_change","drink_discard","produce_exam_result","checkpoint","reward_offer","memory_observed","settlement_action"].includes(r.kind)){
-            const source=r.kind==="settlement_action"?r.action:r.source||r.data?.source;
-            inspect(detail,[display(r.kind),display(source),r.data?.score??""].join("  "),r);
-          }
-        }
+  return {
+    total: active.length,
+    exhaust,
+    nonExhaust,
+    exhaustPct: active.length ? exhaust / active.length * 100 : 0,
+    nonExhaustPct: active.length ? nonExhaust / active.length * 100 : 0,
+    upgraded,
+    upgradedPct: active.length ? upgraded / active.length * 100 : 0,
+    customizedCards,
+    totalCustomizes,
+  };
+}
+
+function analyzeRun(files, steps, embeddedMaster) {
+  const meta = files["manifest.json"] || null;
+  const log = Array.isArray(files["produce.jsonl"]) ? files["produce.jsonl"] : [];
+  const legacy = !meta;
+  const index = buildNameIndex(files, steps, embeddedMaster);
+
+  const rawDays = legacy
+    ? (steps || []).filter(s => s.method === "produce_step_choose").map((s, idx) => ({
+        stepNumber: idx + 1,
+        choice: s.params || {},
+        before: s.params?.planning?.current || {},
+        seq: s.seq,
+        tsMs: s.tsMs,
+      }))
+    : buildTimelineDays(log);
+
+  // Build mismatches
+  const mismatches = legacy
+    ? (steps || []).filter(s => s.method === "solver_step" && String(s.summary || "").includes(" drift="))
+        .map(s => ({ file: "步骤 " + s.seq, legacy: true, raw: s, turn: s.params?.turn, examNumber: s.params?.examNumber, differences: [], summary: s.summary }))
+    : Object.entries(files)
+        .filter(([k]) => k.startsWith("mismatches/"))
+        .map(([k, v]) => ({ file: k.replace(/^mismatches\//, ""), ...v, raw: v }))
+        .sort((a, b) => (a.tsMs || 0) - (b.tsMs || 0));
+
+  // HIF round confirmed scores
+  const hifRounds = log.filter(r => r.kind === "checkpoint" && r.source === "hif_round" && r.action);
+  const hifByStep = new Map();
+  for (const h of hifRounds) hifByStep.set(h.stepNumber, h.action);
+
+  // Build exams
+  const examFiles = Object.entries(files)
+    .filter(([k]) => k.startsWith("exams/") && Array.isArray(files[k]))
+    .sort(([a], [b]) => a.localeCompare(b));
+  const examResultsLog = log.filter(r => r.kind === "produce_exam_result");
+
+  const exams = examFiles.map(([key, rows], idx) => {
+    const startRow = rows.find(r => r.kind === "produce_exam_start");
+    const resultRow = rows.find(r => r.kind === "produce_exam_result");
+    const solverRows = rows.filter(r => r.kind === "solver_step");
+    const actionRows = rows.filter(r => r.kind === "exam_action");
+    const actionsByNum = new Map();
+    for (const a of actionRows) {
+      const k = a.actionNumber ?? -1;
+      if (!actionsByNum.has(k)) actionsByNum.set(k, []);
+      actionsByNum.get(k).push(a);
+    }
+    const examNum = startRow?.examNumber ?? solverRows[0]?.examNumber ?? (idx + 1);
+    const stepNum = startRow?.stepNumber ?? solverRows[0]?.stepNumber ?? resultRow?.stepNumber ?? null;
+    const phase = startRow?.phase || solverRows[0]?.phase || resultRow?.phase || key;
+    const startExam = startRow?.data?.exam || solverRows[0]?.liveState || {};
+    const predictions = solverRows.filter(r => isNum(r.decision?.expectedScore));
+    const expectedInit = predictions[0]?.decision?.expectedScore ?? null;
+    const expectedLast = predictions.at(-1)?.decision?.expectedScore ?? null;
+    const resData = resultRow?.data || examResultsLog.find(r => r.examNumber === examNum && r.stepNumber === stepNum)?.data || {};
+    const hifMatch = stepNum != null ? hifByStep.get(stepNum) : null;
+
+    let actualScore = null;
+    let scoreSource = "missing";
+    if (isNum(resData.score)) {
+      actualScore = resData.score;
+      scoreSource = "confirmed";
+    } else if (isNum(hifMatch?.score)) {
+      actualScore = hifMatch.score;
+      scoreSource = "hif_round";
+    } else if (isNum(resData.lastObservedScore)) {
+      actualScore = resData.lastObservedScore;
+      scoreSource = "lastObserved";
+    } else if (solverRows.length && isNum(solverRows.at(-1)?.liveState?.score)) {
+      actualScore = solverRows.at(-1).liveState.score;
+      scoreSource = "lastSolver";
+    }
+
+    const initScoreDiff = isNum(actualScore) && isNum(expectedInit) ? actualScore - expectedInit : null;
+    const lastScoreDiff = isNum(actualScore) && isNum(expectedLast) ? actualScore - expectedLast : null;
+    const scoreDiff = initScoreDiff ?? lastScoreDiff;
+    const totalRollouts = solverRows.reduce((acc, r) => acc + (isNum(r.decision?.rollouts) ? r.decision.rollouts : 0), 0);
+    const solveTimes = solverRows.map(r => r.decision?.elapsedMs).filter(isNum);
+    const avgElapsedMs = solveTimes.length ? solveTimes.reduce((a, b) => a + b, 0) / solveTimes.length : null;
+    const hpStart = isNum(startExam.stamina) ? startExam.stamina : (solverRows[0]?.liveState?.stamina ?? null);
+    const hpMax = isNum(startExam.maxStamina) ? startExam.maxStamina : (solverRows[0]?.liveState?.maxStamina ?? null);
+    const hpEnd = solverRows.length && isNum(solverRows.at(-1)?.liveState?.stamina) ? solverRows.at(-1).liveState.stamina : null;
+
+    const drinkActions = actionRows.filter(a => a.method === "exam_drink");
+    const linkedMismatches = mismatches.filter(m =>
+      (m.examNumber === examNum && (stepNum == null || m.stepNumber == null || m.stepNumber === stepNum)) ||
+      (m.phase === phase && m.stepNumber === stepNum)
+    );
+
+    const turns = solverRows.map(s => {
+      const replies = actionsByNum.get(s.actionNumber) || [];
+      const mm = linkedMismatches.find(m => m.actionNumber === s.actionNumber) || null;
+      return {
+        actionNumber: s.actionNumber,
+        turn: s.turn ?? s.liveState?.currentTurn,
+        remainTurn: s.liveState?.remainTurn,
+        score: s.liveState?.score ?? 0,
+        plannedScore: s.decision?.raw?.plannedScore,
+        scoreDiff: s.decision?.raw?.scoreDiff,
+        expectedScore: s.decision?.expectedScore,
+        stamina: s.liveState?.stamina,
+        maxStamina: s.liveState?.maxStamina,
+        staminaDiff: s.decision?.raw?.staminaDiff,
+        block: s.liveState?.block ?? 0,
+        action: s.decision?.action,
+        actionCardId: s.decision?.raw?.actionCardId,
+        mode: s.decision?.mode,
+        source: s.decision?.source,
+        rollouts: s.decision?.rollouts,
+        elapsedMs: s.decision?.elapsedMs,
+        seedLocked: s.decision?.seedLocked,
+        hand: s.liveState?.hand || [],
+        drinks: s.liveState?.drinks || [],
+        statusValues: s.liveState?.statusValues || {},
+        differences: s.differences || [],
+        replies,
+        mismatch: mm,
+        raw: s,
       };
     });
-    main.append(detail);
-    buttons[0].click();
+
+    return {
+      key,
+      fileName: key.replace(/^exams\//, ""),
+      examNumber: examNum,
+      stepNumber: stepNum,
+      phase,
+      stepType: resData.stepType || startExam.stepType || "",
+      hifTitle: hifMatch?.title || "",
+      hifPoints: hifMatch?.points ?? null,
+      expectedInit,
+      expectedLast,
+      actualScore,
+      scoreSource,
+      scoreDiff,
+      initScoreDiff,
+      lastScoreDiff,
+      missingReason: resData.missingReason || null,
+      totalRollouts,
+      avgElapsedMs,
+      hpStart,
+      hpMax,
+      hpEnd,
+      drinksStart: startExam.drinks || [],
+      drinksUsedCount: drinkActions.length,
+      drinkActions,
+      opponents: startExam.opponents || null,
+      clearBorder: startExam.clearBorder ?? null,
+      limitTurn: startExam.limitTurn ?? null,
+      mismatchCount: linkedMismatches.length,
+      mismatches: linkedMismatches,
+      turns,
+      rows,
+    };
+  });
+
+  // Opening memory_solver
+  const memorySolver = log.find(r => r.kind === "memory_solver") || null;
+
+  // Evaluation & final stats
+  const evalEvents = legacy
+    ? (steps || []).filter(s => s.method === "produce_evaluation").map(s => s.params || {})
+    : log.filter(r => r.kind === "produce_evaluation").map(r => r.data || {});
+  const endEvent = log.find(r => r.kind === "produce_end");
+  const evalSummary = evalEvents.reduce((acc, r) => ({
+    score: r.score ?? r.produceScore ?? r.evaluation?.score ?? acc.score,
+    rank: r.rank || r.evaluation?.rank || acc.rank,
+    vocal: r.vocal ?? acc.vocal,
+    dance: r.dance ?? acc.dance,
+    visual: r.visual ?? acc.visual,
+    produceId: r.produceId || acc.produceId,
+    idolCardId: r.idolCardId || acc.idolCardId,
+    source: r.scoreSource || r.source || acc.source,
+  }), { score: endEvent?.score ?? null, rank: endEvent?.rank || null });
+
+  const initialState = log.find(r => r.kind === "produce_initial")?.state
+    || log.find(r => r.kind === "produce_start")?.state
+    || rawDays[0]?.before || {};
+  const lastDay = rawDays.at(-1);
+  const settlementState = [...log].reverse().find(r => r.kind === "settlement" && r.state)?.state;
+  const lastState = settlementState || lastDay?.after || lastDay?.lastObserved || lastDay?.before || initialState;
+
+  const produceId = evalSummary.produceId || lastState?.produceId || initialState?.produceId || meta?.config?.produceId || "";
+  const idolCardId = evalSummary.idolCardId || lastState?.idolCardId || initialState?.idolCardId || meta?.config?.targetIdolCardId || "";
+  const idolInfo = index.idol(idolCardId, initialState);
+  const planType = idolInfo.planType || initialState?.planType || lastState?.planType || "";
+
+  const finalVo = evalSummary.vocal ?? lastState?.vocal ?? null;
+  const finalDa = evalSummary.dance ?? lastState?.dance ?? null;
+  const finalVi = evalSummary.visual ?? lastState?.visual ?? null;
+  const finalTotal = (isNum(finalVo) ? finalVo : 0) + (isNum(finalDa) ? finalDa : 0) + (isNum(finalVi) ? finalVi : 0);
+
+  // Deck snapshots timeline
+  const deckSnapshots = [];
+  const pushSnap = (label, stepNumber, state, deckCards, drinks) => {
+    if (!Array.isArray(deckCards) || !deckCards.length) return;
+    deckSnapshots.push({
+      label,
+      stepNumber,
+      stats: {
+        vocal: state?.vocal, dance: state?.dance, visual: state?.visual,
+        stamina: state?.stamina, maxStamina: state?.maxStamina, producePoint: state?.producePoint,
+      },
+      cards: deckCards,
+      drinks: Array.isArray(drinks) ? drinks : (state?.drinks || []),
+      summary: summarizeDeck(deckCards, index),
+    });
+  };
+  const startDeckBaseline = log.find(r => r.kind === "produce_deck_change" && r.data?.source === "start")?.data?.cards;
+  if (Array.isArray(initialState?.deckContext?.cards)) {
+    pushSnap("开局", 0, initialState, initialState.deckContext.cards, initialState.drinks);
+  } else if (Array.isArray(startDeckBaseline)) {
+    pushSnap("开局", 0, initialState, startDeckBaseline, initialState?.drinks);
   }
-  node(main,"h2","求解偏差 · "+slices.length);
-  if(!slices.length) node(main,"p","本次记录中没有偏差切片。");
-  for(const [name,s] of slices){
-    const diff=(s.differences||[]).filter(x=>x.actual!=null).map(x=>(x.field||"得分")+" "+x.expected+" → "+x.actual);
-    inspect(main,name+"  "+(s.summary||diff.join("  ")),s);
-  }
-  if(exams.length){
-    node(main,"h2","考试行动与回执");
-    const scores=node(node(main,"section",null,"panel"),"table");
-    const head=node(scores,"tr");
-    for(const key of ["步","阶段","初始预测","最后有效预测","实机得分","实机 − 最后预测"]) node(head,"th",key);
-    for(const [,rows] of exams){
-      const predictions=rows.filter(r=>Number.isFinite(r.decision?.expectedScore));
-      const last=predictions.at(-1)?.decision.expectedScore;
-      const actual=rows.find(r=>r.kind==="produce_exam_result")?.data.score;
-      const delta=Number.isFinite(last)&&Number.isFinite(actual)?actual-last:null;
-      const tr=node(scores,"tr");
-      for(const v of [rows[0]?.stepNumber,rows[0]?.phase,predictions[0]?.decision.expectedScore,last,actual,delta])
-        node(tr,"td",v??"—");
+  for (const d of rawDays) {
+    const cards = d.before?.deckContext?.cards;
+    if (Array.isArray(cards)) {
+      pushSnap(`第 ${d.stepNumber} 步 (${labelStep(d.choice?.step)})`, d.stepNumber, d.before, cards, d.before?.drinks);
     }
   }
-  for(const [name,rows] of exams)
-    inspect(main,name+"　"+rows.filter(r=>r.kind==="solver_step").length+" 次求解",rows);
-  if(log.length) inspect(main,"完整培育事件流",log);
-}
-async function load(input){
-  try{
-    statusLine.textContent="正在读取本地文件…";
-    let files={};
-    let steps=[];
-    if(input.id==="bundle"){
-      const bundle=JSON.parse(await input.files[0].text());
-      files=bundle.capture||{};
-      steps=bundle.steps||[];
-    }else{
-      const items=Array.from(input.files);
-      for(const item of items){
-        const key=item.webkitRelativePath.split("/").slice(1).join("/");
-        if(!/^(manifest\.json|produce\.jsonl|exams\/[^/]+\.jsonl|mismatches\/[^/]+\.json)$/.test(key)) continue;
-        files[key]=key.endsWith(".jsonl")?parseLines(await item.text()):JSON.parse(await item.text());
+  const finalDeckCards = lastState?.deckContext?.cards || lastDay?.after?.deckContext?.cards || lastDay?.lastObserved?.deckContext?.cards || rawDays.at(-1)?.before?.deckContext?.cards || null;
+  if (Array.isArray(finalDeckCards) && (!deckSnapshots.length || deckSnapshots.at(-1).cards !== finalDeckCards)) {
+    pushSnap("终局", (lastDay?.stepNumber || rawDays.length) + 1, lastState, finalDeckCards, lastState?.drinks);
+  }
+
+  // Group events per day and build flat searchable cards
+  const allCards = [];
+  const cardObservedByDecision = new Map();
+  for (const r of log) {
+    if (r.kind === "card_observed" && r.decisionId) {
+      cardObservedByDecision.set(r.decisionId, r);
+    }
+  }
+
+  // PP spent accounting & counts
+  let ppSpent = 0;
+  let restCount = 0;
+  let shopCount = 0;
+  let customizeCount = 0;
+  let eventCount = 0;
+  const issues = [];
+
+  for (const m of mismatches) {
+    issues.push({
+      severity: "bad",
+      kind: "mismatch",
+      stepNumber: m.stepNumber ?? null,
+      title: `考试偏差 · ${m.file}`,
+      summary: m.summary || (m.differences || []).map(x => `${x.field || x.kind}: ${x.expected ?? "?"} → ${x.actual ?? "?"}`).join(" · ") || "检测到状态偏差",
+      data: m,
+    });
+  }
+  for (const r of log) {
+    if (r.kind === "produce_action" && r.ok === false) {
+      issues.push({
+        severity: "warn",
+        kind: "action_error",
+        stepNumber: r.stepNumber ?? null,
+        title: `操作失败 · ${r.method || "unknown"}`,
+        summary: [r.errorCode, r.summary, r.reply?.message].filter(Boolean).join(" — "),
+        data: r,
+      });
+    }
+    if (r.kind === "card_observed" && (r.upgradeMismatch || r.ambiguous)) {
+      issues.push({
+        severity: "warn",
+        kind: "card_observed_warn",
+        stepNumber: r.stepNumber ?? null,
+        title: `入组核对提示 · ${index.card(r.resourceId).displayName}`,
+        summary: r.upgradeMismatch ? "同卡入组但强化等级与候选不同" : "同一步同时发生多项入组变化 (ambiguous)",
+        data: r,
+      });
+    }
+  }
+  for (const ex of exams) {
+    if (ex.scoreSource !== "confirmed" && ex.missingReason) {
+      issues.push({
+        severity: "warn",
+        kind: "exam_unconfirmed",
+        stepNumber: ex.stepNumber,
+        title: `考试结算未捕获 · ${ex.fileName}`,
+        summary: `${ex.missingReason}${ex.scoreSource === "hif_round" ? `（已由 HIF 回合结果补全: ${fmtInt(ex.actualScore)}）` : ex.actualScore != null ? `（最后观测分: ${fmtInt(ex.actualScore)}）` : ""}`,
+        data: ex,
+      });
+    }
+  }
+
+  // Opening memory_solver card
+  if (memorySolver) {
+    allCards.push({
+      id: "mem-solver",
+      stepNumber: 0,
+      category: "deck",
+      type: "memory_solver",
+      title: "开局 4 回忆编成求解 (memory_solver)",
+      searchText: `memory_solver 回忆 编成 ${memorySolver.idolCardId || ""} ${(memorySolver.bestMemoryIds || []).join(" ")}`,
+      data: memorySolver,
+    });
+  }
+
+  const days = rawDays.map((d, i) => {
+    const stepNum = d.stepNumber ?? (i + 1);
+    const stepName = d.choice?.step || "";
+    if (/^(Refresh|Rest)$/i.test(stepName)) restCount++;
+    if (/Shop|Interval/i.test(stepName)) shopCount++;
+    if (/Customize/i.test(stepName)) customizeCount++;
+    if (/Event/i.test(stepName)) eventCount++;
+    if (d.confirmed === false) {
+      issues.push({
+        severity: "warn",
+        kind: "day_unconfirmed",
+        stepNumber: stepNum,
+        title: `第 ${stepNum} 步日程执行未确认一致`,
+        summary: `计划: ${stepName}，实际进入: ${d.entered || "未知"}`,
+        data: d,
+      });
+    }
+
+    const stepEvents = legacy
+      ? (steps || []).filter(s => s.seq > d.seq && s.seq < (rawDays[i + 1]?.seq ?? Infinity))
+          .map(s => ({ kind: s.method, data: s.params, seq: s.seq, stepNumber: stepNum }))
+      : log.filter(r => r.stepNumber === stepNum);
+
+    const dayCards = [];
+
+    // 1. DP Planner card
+    const dpCard = {
+      id: `day-${stepNum}-dp`,
+      stepNumber: stepNum,
+      week: d.week,
+      day: d.day,
+      category: "dp",
+      type: "dp_day",
+      title: `第 ${stepNum} 步 · ${labelStep(stepName)}`,
+      searchText: `step ${stepNum} ${stepName} ${labelStep(stepName)} ${d.choice?.reason || ""} ${(d.choice?.planning?.candidates || []).map(c => c.label + " " + c.stepType).join(" ")}`,
+      data: d,
+    };
+    dayCards.push(dpCard);
+    allCards.push(dpCard);
+
+    // Track consumed deck changes & customize checkpoints
+    const customizeCheckpoints = [];
+    const deckChangeByDecision = new Map();
+    const looseDeckChanges = [];
+    for (const r of stepEvents) {
+      if (r.kind === "produce_deck_change") {
+        if (r.decisionId) {
+          if (!deckChangeByDecision.has(r.decisionId)) deckChangeByDecision.set(r.decisionId, []);
+          deckChangeByDecision.get(r.decisionId).push(r);
+        } else {
+          looseDeckChanges.push(r);
+        }
       }
-      const old=items.find(f=>f.name==="steps.jsonl" && f.webkitRelativePath.split("/").length===2);
-      if(!files["manifest.json"] && old) steps=parseLines(await old.text());
     }
-    show(files,steps);
-  }catch(e){statusLine.textContent="读取失败　"+e.message;main.replaceChildren()}
-  finally{input.value=""}
+    const consumedDecisionIds = new Set();
+
+    // 2. Process step events in chronological order
+    let seqIdx = 0;
+    for (const r of stepEvents) {
+      seqIdx++;
+      if (r.kind === "produce_deck_decision") {
+        const p = r.data || {};
+        const decId = r.decisionId || p.decisionId;
+        const observed = decId ? cardObservedByDecision.get(decId) : null;
+        const linkedChanges = decId ? (deckChangeByDecision.get(decId) || []) : [];
+        if (decId) consumedDecisionIds.add(decId);
+
+        if (p.source === "shop") {
+          // Calculate actual PP spent from ppBefore -> final observedPP (covers CardCustomize inner costs)
+          const attempts = Array.isArray(p.attempts) ? p.attempts : (p.decision?.action === "buy" ? [p.decision] : []);
+          const bought = attempts.filter(a => a.buyClicked !== false && a.action === "buy");
+          const ppStart = p.offer?.producePoint ?? p.state?.producePoint;
+          const ppEnd = bought.length && isNum(bought.at(-1)?.observedPP) ? bought.at(-1).observedPP : null;
+          if (isNum(ppStart) && isNum(ppEnd) && ppStart >= ppEnd) {
+            ppSpent += (ppStart - ppEnd);
+          } else {
+            for (const a of bought) {
+              if (isNum(a.price)) ppSpent += a.price;
+            }
+          }
+          if (bought.some(a => a.resourceType === "CardCustomize" || String(a.message || "").includes("CardCustomize"))) {
+            customizeCount++;
+          }
+          const card = {
+            id: `day-${stepNum}-shop-${seqIdx}`,
+            stepNumber: stepNum, week: d.week, day: d.day,
+            category: "shop",
+            type: "shop_decision",
+            title: `商店多轮决策 · ${p.offer?.shopKind === "interval" ? "休息间商店" : "常规商店"}`,
+            searchText: `shop 商店 ${attempts.map(a => `${a.resourceId || ""} ${index.resource(a.resourceType, a.resourceId).name} ${a.message || ""}`).join(" ")} ${(p.offer?.items || []).map(it => `${it.resourceId || ""} ${it.name || ""}`).join(" ")}`,
+            data: { payload: p, observed, changes: linkedChanges, raw: r },
+          };
+          dayCards.push(card);
+          allCards.push(card);
+        } else {
+          const offerItems = p.offer?.rewards || p.offer?.items || [];
+          const namesText = offerItems.map(o => `${o.cardId || o.drinkId || o.resourceId || ""} ${o.name || ""} ${index.resource(o.resourceType, o.cardId || o.drinkId || o.resourceId).name}`).join(" ");
+          const card = {
+            id: `day-${stepNum}-deck-${seqIdx}`,
+            stepNumber: stepNum, week: d.week, day: d.day,
+            category: "deck",
+            type: "deck_decision",
+            title: `${SOURCE_LABELS[p.source] || p.source || "牌组决策"} · ${ACTION_LABELS[p.decision?.action] || p.decision?.action || ""}`,
+            searchText: `deck reward 选卡 奖励 ${p.source || ""} ${p.decision?.action || ""} ${p.decision?.resourceId || ""} ${namesText}`,
+            data: { payload: p, observed, changes: linkedChanges, raw: r },
+          };
+          dayCards.push(card);
+          allCards.push(card);
+        }
+      } else if (r.kind === "checkpoint" && r.source === "card_selector" && r.action) {
+        const decId = r.decisionId || r.action.decisionId;
+        const linkedChanges = decId ? (deckChangeByDecision.get(decId) || []) : [];
+        if (decId) consumedDecisionIds.add(decId);
+        const slv = r.action.solver || null;
+        const kindLabel = ACTION_LABELS[slv?.kind] || slv?.kind || "选卡";
+        const overlayNames = (r.action.overlay?.cards || []).map(c => `${c.id} ${c.name || ""}`).join(" ");
+        const card = {
+          id: `day-${stepNum}-sel-${seqIdx}`,
+          stepNumber: stepNum, week: d.week, day: d.day,
+          category: (slv?.kind === "customize") ? "shop" : "deck",
+          type: "selector_decision",
+          title: `选卡求解 (${kindLabel})`,
+          searchText: `selector 选卡 ${kindLabel} ${slv?.cardId || ""} ${overlayNames}`,
+          data: { action: r.action, solver: slv, changes: linkedChanges, raw: r },
+        };
+        dayCards.push(card);
+        allCards.push(card);
+      } else if (r.kind === "checkpoint" && r.source === "customize" && r.action) {
+        customizeCheckpoints.push(r);
+      } else if (r.kind === "event_choice") {
+        const act = r.action || {};
+        const choiceTexts = (act.offer?.choices || []).map(c => `${c.text || ""} ${cleanText(c.description || "")}`).join(" ");
+        const card = {
+          id: `day-${stepNum}-ev-${seqIdx}`,
+          stepNumber: stepNum, week: d.week, day: d.day,
+          category: "event",
+          type: "event_choice",
+          title: `事件抉择 · 选项 #${act.index ?? "?"}`,
+          searchText: `event 事件 ${act.eventId || ""} ${choiceTexts}`,
+          data: r,
+        };
+        dayCards.push(card);
+        allCards.push(card);
+      } else if (r.kind === "drink_discard") {
+        const names = [...(r.kept || []), ...(r.discarded || [])].map(x => `${x.item?.id || ""} ${x.item?.name || ""}`).join(" ");
+        const card = {
+          id: `day-${stepNum}-drink-${seqIdx}`,
+          stepNumber: stepNum, week: d.week, day: d.day,
+          category: "event",
+          type: "drink_discard",
+          title: `饮料取舍 (保留 ${(r.kept || []).length} / 丢弃 ${(r.discarded || []).length})`,
+          searchText: `drink 饮料 舍弃 保留 ${names}`,
+          data: r,
+        };
+        dayCards.push(card);
+        allCards.push(card);
+      } else if (r.kind === "checkpoint" && r.source === "hif_round" && r.action) {
+        const card = {
+          id: `day-${stepNum}-hif-${seqIdx}`,
+          stepNumber: stepNum, week: d.week, day: d.day,
+          category: "exam",
+          type: "hif_round",
+          title: `HIF 结算 · ${r.action.title || "回合结果"}`,
+          searchText: `hif exam 考试 ${r.action.title || ""} ${r.action.score || ""}`,
+          data: r,
+        };
+        dayCards.push(card);
+        allCards.push(card);
+      }
+    }
+
+    // Group customize checkpoints for this day into one clean receipt card
+    if (customizeCheckpoints.length) {
+      const custDeckChanges = stepEvents.filter(r => r.kind === "produce_deck_change" && r.data?.source === "customize");
+      for (const ch of custDeckChanges) {
+        if (ch.decisionId) consumedDecisionIds.add(ch.decisionId);
+      }
+      // Sum PP spent from recipes or day PP delta
+      let custPP = 0;
+      for (const cp of customizeCheckpoints) {
+        if (String(cp.action?.message || "").includes("execute clicked") && cp.action?.recipe) {
+          const recCost = index.raw.customizes[cp.action.recipe]?.cost;
+          if (isNum(recCost)) custPP += recCost;
+        }
+      }
+      if (custPP === 0 && isNum(d.delta?.producePoint) && d.delta.producePoint < 0 && /Customize/i.test(stepName)) {
+        custPP = -d.delta.producePoint;
+      }
+      ppSpent += custPP;
+      const card = {
+        id: `day-${stepNum}-customize`,
+        stepNumber: stepNum, week: d.week, day: d.day,
+        category: "shop",
+        type: "customize_session",
+        title: `技能卡改造回执 (${custDeckChanges.length || customizeCheckpoints.filter(c => String(c.action?.message || "").includes("execute")).length} 次改造)`,
+        searchText: `customize 改造 ${customizeCheckpoints.map(c => c.action?.recipe || "").join(" ")}`,
+        data: { checkpoints: customizeCheckpoints, changes: custDeckChanges, ppSpent: custPP, day: d },
+      };
+      dayCards.push(card);
+      allCards.push(card);
+    }
+
+    // Remaining unconsumed deck changes (e.g. automatic event rewards or baseline)
+    const remainingChanges = [
+      ...looseDeckChanges,
+      ...Array.from(deckChangeByDecision.entries()).filter(([id]) => !consumedDecisionIds.has(id)).flatMap(([, arr]) => arr),
+    ].filter(r => r.data?.source !== "start" && Array.isArray(r.data?.changes) && r.data.changes.length);
+
+    for (let ci = 0; ci < remainingChanges.length; ci++) {
+      const ch = remainingChanges[ci];
+      const names = (ch.data.changes || []).map(x => `${x.after?.id || x.before?.id || ""} ${index.card(x.after?.id || x.before?.id).name}`).join(" ");
+      const card = {
+        id: `day-${stepNum}-chg-${ci}`,
+        stepNumber: stepNum, week: d.week, day: d.day,
+        category: ch.data.source === "shop" || ch.data.source === "customize" ? "shop" : "deck",
+        type: "deck_change",
+        title: `牌组变动 · ${SOURCE_LABELS[ch.data.source] || ch.data.source || ""}`,
+        searchText: `deck change 牌组 变动 ${ch.data.source || ""} ${names}`,
+        data: ch,
+      };
+      dayCards.push(card);
+      allCards.push(card);
+    }
+
+    // Link any exam on this step
+    const stepExams = exams.filter(ex => ex.stepNumber === stepNum);
+    for (const ex of stepExams) {
+      const card = {
+        id: `day-${stepNum}-exam-${ex.examNumber}`,
+        stepNumber: stepNum, week: d.week, day: d.day,
+        category: "exam",
+        type: "exam_summary",
+        title: `考试 · ${ex.hifTitle || ex.phase || ex.fileName}`,
+        searchText: `exam 考试 ${ex.phase} ${ex.stepType} ${ex.fileName} ${ex.hifTitle}`,
+        data: ex,
+      };
+      dayCards.push(card);
+      allCards.push(card);
+    }
+
+    // Link step-level issues
+    const stepIssues = issues.filter(is => is.stepNumber === stepNum);
+    for (let ii = 0; ii < stepIssues.length; ii++) {
+      const is = stepIssues[ii];
+      const card = {
+        id: `day-${stepNum}-issue-${ii}`,
+        stepNumber: stepNum, week: d.week, day: d.day,
+        category: "issues",
+        type: "issue_card",
+        title: is.title,
+        searchText: `error issue mismatch 偏差 异常 ${is.title} ${is.summary}`,
+        data: is,
+      };
+      dayCards.push(card);
+      allCards.push(card);
+    }
+
+    return {
+      ...d,
+      stepNumber: stepNum,
+      actionLabel: labelStep(stepName),
+      deckSummary: summarizeDeck(d.before?.deckContext?.cards, index),
+      cards: dayCards,
+      hasDecision: dayCards.some(c => c.type === "deck_decision" || c.type === "selector_decision"),
+      hasShop: dayCards.some(c => c.type === "shop_decision" || c.type === "customize_session"),
+      hasEvent: dayCards.some(c => c.type === "event_choice" || c.type === "drink_discard"),
+      hasExam: stepExams.length > 0 || /Audition|Exam/i.test(stepName),
+      hasIssue: stepIssues.length > 0 || d.confirmed === false,
+    };
+  });
+
+  // Also add any issues without stepNumber to allCards
+  issues.filter(is => is.stepNumber == null).forEach((is, idx) => {
+    allCards.push({
+      id: `global-issue-${idx}`,
+      stepNumber: null,
+      category: "issues",
+      type: "issue_card",
+      title: is.title,
+      searchText: `error issue mismatch 偏差 异常 ${is.title} ${is.summary}`,
+      data: is,
+    });
+  });
+
+  const finalDeckSummary = summarizeDeck(finalDeckCards, index);
+
+  return {
+    files,
+    steps: steps || [],
+    log,
+    meta,
+    legacy,
+    index,
+    memorySolver,
+    days,
+    exams,
+    mismatches,
+    issues,
+    deckSnapshots,
+    allCards,
+    overview: {
+      runId: meta?.runId || meta?.produceRunId || steps?.[0]?.runId || "",
+      status: meta?.status || (legacy ? "legacy" : "unknown"),
+      reason: meta?.reason || endEvent?.reason || "",
+      startedAt: meta?.startedAt || "",
+      endedAt: meta?.endedAt || "",
+      duration: fmtDuration(meta?.startedAt, meta?.endedAt),
+      segmentsCount: meta?.segments?.length || 1,
+      produceId,
+      scenarioName: index.scenario(produceId),
+      idol: idolInfo,
+      planType,
+      planLabel: PLAN_NAMES[planType] || planType || "—",
+      evalScore: evalSummary.score,
+      evalRank: evalSummary.rank,
+      evalSource: evalSummary.source || "",
+      finalStats: {
+        vocal: finalVo, dance: finalDa, visual: finalVi, total: finalTotal,
+        vocalLimit: lastState?.vocalLimit ?? initialState?.vocalLimit ?? null,
+        danceLimit: lastState?.danceLimit ?? initialState?.danceLimit ?? null,
+        visualLimit: lastState?.visualLimit ?? initialState?.visualLimit ?? null,
+        stamina: lastState?.stamina ?? null,
+        maxStamina: lastState?.maxStamina ?? null,
+        producePoint: lastState?.producePoint ?? null,
+      },
+      ppSpent,
+      ppLeftover: lastState?.producePoint ?? null,
+      restCount,
+      shopCount,
+      customizeCount,
+      eventCount,
+      finalDeck: finalDeckSummary,
+      issueCount: issues.length,
+      mismatchCount: mismatches.length,
+    },
+  };
 }
-for(const input of document.querySelectorAll("input")) input.onchange=()=>load(input);
+
+/* ==================== SVG Charts ==================== */
+function renderTrajectoryChart(parent, model, onSelectStep) {
+  const days = model.days;
+  if (!days.length) return;
+  const points = days.map((d, idx) => ({
+    idx,
+    stepNumber: d.stepNumber,
+    label: `S${d.stepNumber}`,
+    wd: d.week && d.day ? `${d.week}W${d.day}D` : "",
+    action: d.actionLabel,
+    vo: d.before?.vocal ?? null,
+    da: d.before?.dance ?? null,
+    vi: d.before?.visual ?? null,
+    sta: d.before?.stamina ?? null,
+    maxSta: d.before?.maxStamina ?? null,
+    pp: d.before?.producePoint ?? null,
+    delta: d.delta || {},
+    deckSize: d.deckSummary?.total ?? null,
+    isExam: d.hasExam,
+    isShop: d.hasShop,
+  }));
+  // Append final point if final stats differ from last day before
+  const fs = model.overview.finalStats;
+  const lastP = points.at(-1);
+  if (lastP && (fs.vocal !== lastP.vo || fs.dance !== lastP.da || fs.visual !== lastP.vi)) {
+    points.push({
+      idx: points.length,
+      stepNumber: lastP.stepNumber,
+      label: "终局",
+      wd: "",
+      action: "培育结算",
+      vo: fs.vocal, da: fs.dance, vi: fs.visual,
+      sta: fs.stamina, maxSta: fs.maxStamina, pp: fs.producePoint,
+      delta: {},
+      deckSize: model.overview.finalDeck?.total ?? null,
+      isExam: false, isShop: false, isFinal: true,
+    });
+  }
+
+  const seriesCfg = [
+    { key: "vo", name: "Vo", color: "var(--vo)", axis: "left", dash: "" },
+    { key: "da", name: "Da", color: "var(--da)", axis: "left", dash: "" },
+    { key: "vi", name: "Vi", color: "var(--vi)", axis: "left", dash: "" },
+    { key: "sta", name: "体力", color: "var(--sta)", axis: "right", dash: "5,3" },
+    { key: "pp", name: "P点", color: "var(--pp)", axis: "right", dash: "2,3" },
+  ];
+  const visible = { vo: true, da: true, vi: true, sta: true, pp: true };
+
+  const panel = el(parent, "section", null, "panel");
+  const head = el(panel, "div", null, "section-head");
+  el(head, "h2", "属性 / 体力 / P点 轨迹（点击任意节点跳转至对应日程）");
+  const legend = el(head, "div", null, "chart-legend");
+  const wrap = el(panel, "div", null, "chart-wrap");
+  const tooltip = el(wrap, "div", null, "chart-tooltip");
+  const svgHolder = el(wrap, "div");
+
+  function draw() {
+    svgHolder.replaceChildren();
+    const W = 960, H = 265;
+    const padL = 56, padR = 56, padT = 22, padB = 34;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+    const svg = svgEl(svgHolder, "svg", { viewBox: `0 0 ${W} ${H}`, class: "chart-svg" });
+
+    const leftVals = points.flatMap(p => [visible.vo ? p.vo : null, visible.da ? p.da : null, visible.vi ? p.vi : null]).filter(isNum);
+    const maxLeft = Math.max(100, ...leftVals) * 1.08;
+    const rightVals = points.flatMap(p => [visible.sta ? p.sta : null, visible.pp ? p.pp : null]).filter(isNum);
+    const maxRight = Math.max(40, ...rightVals) * 1.12;
+
+    const xOf = (i) => points.length <= 1 ? padL + plotW / 2 : padL + (i / (points.length - 1)) * plotW;
+    const yLeft = (v) => padT + plotH - (v / maxLeft) * plotH;
+    const yRight = (v) => padT + plotH - (v / maxRight) * plotH;
+
+    // Gridlines + axis labels
+    for (let g = 0; g <= 4; g++) {
+      const y = padT + (plotH * g) / 4;
+      svgEl(svg, "line", { x1: padL, y1: y, x2: W - padR, y2: y, stroke: "var(--border)", "stroke-width": 1 });
+      const lv = Math.round(maxLeft * (1 - g / 4));
+      const tL = svgEl(svg, "text", { x: padL - 8, y: y + 4, "text-anchor": "end", fill: "var(--text-muted)", "font-size": 10.5, "font-family": "var(--mono)" });
+      tL.textContent = lv;
+      const rv = Math.round(maxRight * (1 - g / 4));
+      const tR = svgEl(svg, "text", { x: W - padR + 8, y: y + 4, "text-anchor": "start", fill: "var(--text-muted)", "font-size": 10.5, "font-family": "var(--mono)" });
+      tR.textContent = rv;
+    }
+
+    // Exam / Shop vertical bands
+    for (let i = 0; i < points.length; i++) {
+      const p = points[i];
+      const x = xOf(i);
+      if (p.isExam) {
+        svgEl(svg, "line", { x1: x, y1: padT, x2: x, y2: H - padB, stroke: "var(--bad)", "stroke-width": 1.5, "stroke-dasharray": "4,3", opacity: 0.55 });
+        const lb = svgEl(svg, "text", { x, y: padT - 6, "text-anchor": "middle", fill: "var(--bad)", "font-size": 10, "font-weight": 700 });
+        lb.textContent = "考试";
+      } else if (p.isShop) {
+        svgEl(svg, "line", { x1: x, y1: padT, x2: x, y2: H - padB, stroke: "var(--pp)", "stroke-width": 1, "stroke-dasharray": "2,3", opacity: 0.45 });
+      }
+      // X tick
+      const stepStride = points.length > 22 ? 2 : 1;
+      if (i % stepStride === 0 || i === points.length - 1) {
+        const tx = svgEl(svg, "text", { x, y: H - 10, "text-anchor": "middle", fill: "var(--text-muted)", "font-size": 10.5, "font-family": "var(--mono)" });
+        tx.textContent = p.label;
+      }
+    }
+
+    // Series polylines & dots
+    for (const s of seriesCfg) {
+      if (!visible[s.key]) continue;
+      const pts = [];
+      for (let i = 0; i < points.length; i++) {
+        const v = points[i][s.key];
+        if (!isNum(v)) continue;
+        const x = xOf(i);
+        const y = s.axis === "left" ? yLeft(v) : yRight(v);
+        pts.push({ x, y, i });
+      }
+      if (pts.length > 1) {
+        svgEl(svg, "polyline", {
+          points: pts.map(p => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" "),
+          fill: "none",
+          stroke: s.color,
+          "stroke-width": s.axis === "left" ? 2.4 : 1.9,
+          "stroke-dasharray": s.dash || null,
+          "stroke-linejoin": "round",
+          "stroke-linecap": "round",
+        });
+      }
+      for (const pt of pts) {
+        svgEl(svg, "circle", { cx: pt.x, cy: pt.y, r: s.axis === "left" ? 3.5 : 2.8, fill: s.color, stroke: "var(--bg-elev)", "stroke-width": 1.2 });
+      }
+    }
+
+    // Hover crosshair & hit areas
+    const crosshair = svgEl(svg, "line", { x1: 0, y1: padT, x2: 0, y2: H - padB, stroke: "var(--accent)", "stroke-width": 1.2, opacity: 0 });
+    const colW = points.length > 1 ? plotW / (points.length - 1) : plotW;
+    for (let i = 0; i < points.length; i++) {
+      const p = points[i];
+      const x = xOf(i);
+      const hit = svgEl(svg, "rect", {
+        x: Math.max(padL, x - colW / 2),
+        y: padT,
+        width: colW,
+        height: plotH,
+        fill: "transparent",
+        style: "cursor:pointer",
+      });
+      hit.onmouseenter = (ev) => {
+        crosshair.setAttribute("x1", String(x));
+        crosshair.setAttribute("x2", String(x));
+        crosshair.setAttribute("opacity", "0.75");
+        tooltip.replaceChildren();
+        el(tooltip, "div", `${p.isFinal ? "终局结算" : "第 " + p.stepNumber + " 步"}${p.wd ? " (" + p.wd + ")" : ""} · ${p.action}`, "card-name");
+        const addLine = (lbl, val, delta, cls) => {
+          const row = el(tooltip, "div", null, "mono");
+          el(row, "span", lbl + " ", cls);
+          el(row, "strong", fmtInt(val));
+          if (isNum(delta) && delta !== 0) el(row, "span", ` (${fmtSigned(delta)})`, delta > 0 ? "delta-pos" : "delta-neg");
+        };
+        addLine("Vo", p.vo, p.delta.vocal, "pill vo");
+        addLine("Da", p.da, p.delta.dance, "pill da");
+        addLine("Vi", p.vi, p.delta.visual, "pill vi");
+        addLine("体力", p.sta, p.delta.stamina, "pill sta");
+        addLine("P点", p.pp, p.delta.producePoint, "pill pp");
+        if (p.deckSize != null) el(tooltip, "div", `牌组张数: ${p.deckSize}`, "muted");
+        tooltip.style.display = "block";
+        positionTooltip(wrap, tooltip, ev);
+      };
+      hit.onmousemove = (ev) => positionTooltip(wrap, tooltip, ev);
+      hit.onmouseleave = () => {
+        crosshair.setAttribute("opacity", "0");
+        tooltip.style.display = "none";
+      };
+      hit.onclick = () => {
+        if (onSelectStep) onSelectStep(p.stepNumber);
+      };
+    }
+  }
+
+  for (const s of seriesCfg) {
+    const btn = el(legend, "button", null, "legend-toggle");
+    btn.type = "button";
+    const dot = el(btn, "span", null, "legend-dot");
+    dot.style.background = s.color;
+    el(btn, "span", s.name);
+    btn.onclick = () => {
+      visible[s.key] = !visible[s.key];
+      btn.classList.toggle("off", !visible[s.key]);
+      draw();
+    };
+  }
+  draw();
+}
+
+function renderDeckEvolutionStrip(parent, model, onOpenSnapshot) {
+  const snaps = model.deckSnapshots;
+  if (snaps.length < 2) return;
+  const panel = el(parent, "section", null, "panel");
+  const head = el(panel, "div", null, "section-head");
+  el(head, "h3", "牌组演进趋势（总牌数 / 非消耗 / 已强化+1 / 已改造）");
+  const leg = el(head, "div", null, "chart-legend");
+  const defs = [
+    { key: "total", name: "总牌数", color: "#64748b" },
+    { key: "nonExhaust", name: "非消耗", color: "var(--sta)" },
+    { key: "upgraded", name: "已强化(+1)", color: "var(--da)" },
+    { key: "totalCustomizes", name: "改造次数", color: "var(--pp)" },
+  ];
+  for (const d of defs) {
+    const sp = el(leg, "span", null, "pill");
+    const dot = el(sp, "span", null, "legend-dot");
+    dot.style.background = d.color;
+    el(sp, "span", d.name);
+  }
+
+  const wrap = el(panel, "div", null, "chart-wrap");
+  const tooltip = el(wrap, "div", null, "chart-tooltip");
+  const W = 960, H = 108, padL = 42, padR = 24, padT = 14, padB = 24;
+  const plotW = W - padL - padR, plotH = H - padT - padB;
+  const svg = svgEl(wrap, "svg", { viewBox: `0 0 ${W} ${H}`, class: "chart-svg" });
+  const maxV = Math.max(10, ...snaps.map(s => Math.max(s.summary?.total || 0, s.summary?.totalCustomizes || 0))) + 2;
+  const xOf = (i) => padL + (i / (snaps.length - 1)) * plotW;
+  const yOf = (v) => padT + plotH - (v / maxV) * plotH;
+
+  for (const g of [0, 0.5, 1]) {
+    const y = padT + plotH * g;
+    svgEl(svg, "line", { x1: padL, y1: y, x2: W - padR, y2: y, stroke: "var(--border)", "stroke-width": 1 });
+    const t = svgEl(svg, "text", { x: padL - 6, y: y + 4, "text-anchor": "end", fill: "var(--text-muted)", "font-size": 10, "font-family": "var(--mono)" });
+    t.textContent = Math.round(maxV * (1 - g));
+  }
+  for (const d of defs) {
+    const pts = snaps.map((s, i) => `${xOf(i).toFixed(1)},${yOf(s.summary?.[d.key] || 0).toFixed(1)}`).join(" ");
+    svgEl(svg, "polyline", { points: pts, fill: "none", stroke: d.color, "stroke-width": 2, "stroke-linejoin": "round" });
+    snaps.forEach((s, i) => {
+      svgEl(svg, "circle", { cx: xOf(i), cy: yOf(s.summary?.[d.key] || 0), r: 2.8, fill: d.color });
+    });
+  }
+  const colW = plotW / Math.max(1, snaps.length - 1);
+  snaps.forEach((s, i) => {
+    const x = xOf(i);
+    if (i === 0 || i === snaps.length - 1 || i % Math.max(1, Math.ceil(snaps.length / 12)) === 0) {
+      const tx = svgEl(svg, "text", { x, y: H - 6, "text-anchor": "middle", fill: "var(--text-muted)", "font-size": 10, "font-family": "var(--mono)" });
+      tx.textContent = s.stepNumber === 0 ? "开局" : (s.label === "终局" ? "终局" : `S${s.stepNumber}`);
+    }
+    const hit = svgEl(svg, "rect", { x: Math.max(padL, x - colW / 2), y: padT, width: colW, height: plotH, fill: "transparent", style: "cursor:pointer" });
+    hit.onmouseenter = (ev) => {
+      const sm = s.summary || {};
+      tooltip.replaceChildren();
+      el(tooltip, "div", s.label, "card-name");
+      el(tooltip, "div", `总牌 ${sm.total} · 非消耗 ${sm.nonExhaust} (${fmtPct(sm.nonExhaust, sm.total)}) · 消耗 ${sm.exhaust}`, "mono");
+      el(tooltip, "div", `强化+1: ${sm.upgraded} (${fmtPct(sm.upgraded, sm.total)}) · 改造: ${sm.customizedCards}张/${sm.totalCustomizes}次`, "mono");
+      tooltip.style.display = "block";
+      positionTooltip(wrap, tooltip, ev);
+    };
+    hit.onmousemove = (ev) => positionTooltip(wrap, tooltip, ev);
+    hit.onmouseleave = () => { tooltip.style.display = "none"; };
+    hit.onclick = () => { if (onOpenSnapshot) onOpenSnapshot(i); };
+  });
+}
+
+function renderExamChart(parent, exam) {
+  const turns = exam.turns;
+  if (!turns.length) return;
+  const wrap = el(parent, "div", null, "chart-wrap");
+  const tooltip = el(wrap, "div", null, "chart-tooltip");
+  const W = 900, H = 205, padL = 62, padR = 46, padT = 18, padB = 28;
+  const plotW = W - padL - padR, plotH = H - padT - padB;
+  const svg = svgEl(wrap, "svg", { viewBox: `0 0 ${W} ${H}`, class: "chart-svg" });
+
+  const scores = turns.flatMap(t => [t.score, t.plannedScore]).filter(isNum);
+  if (isNum(exam.actualScore)) scores.push(exam.actualScore);
+  const maxScore = Math.max(100, ...scores) * 1.08;
+  const maxHp = Math.max(10, exam.hpMax || 0, ...turns.map(t => Math.max(t.stamina || 0, t.block || 0))) * 1.1;
+
+  const xOf = (i) => turns.length <= 1 ? padL + plotW / 2 : padL + (i / (turns.length - 1)) * plotW;
+  const yScore = (v) => padT + plotH - (v / maxScore) * plotH;
+  const yHp = (v) => padT + plotH - (v / maxHp) * plotH;
+
+  for (let g = 0; g <= 4; g++) {
+    const y = padT + (plotH * g) / 4;
+    svgEl(svg, "line", { x1: padL, y1: y, x2: W - padR, y2: y, stroke: "var(--border)", "stroke-width": 1 });
+    const tL = svgEl(svg, "text", { x: padL - 7, y: y + 4, "text-anchor": "end", fill: "var(--text-muted)", "font-size": 10, "font-family": "var(--mono)" });
+    tL.textContent = Math.round(maxScore * (1 - g / 4)).toLocaleString("en-US");
+    const tR = svgEl(svg, "text", { x: W - padR + 7, y: y + 4, "text-anchor": "start", fill: "var(--sta)", "font-size": 10, "font-family": "var(--mono)" });
+    tR.textContent = Math.round(maxHp * (1 - g / 4));
+  }
+
+  // Planned score (dashed)
+  const plannedPts = turns.map((t, i) => isNum(t.plannedScore) ? `${xOf(i).toFixed(1)},${yScore(t.plannedScore).toFixed(1)}` : null).filter(Boolean);
+  if (plannedPts.length > 1) {
+    svgEl(svg, "polyline", { points: plannedPts.join(" "), fill: "none", stroke: "var(--accent)", "stroke-width": 1.6, "stroke-dasharray": "4,3", opacity: 0.7 });
+  }
+  // Actual score (solid)
+  const actualPts = turns.map((t, i) => `${xOf(i).toFixed(1)},${yScore(t.score || 0).toFixed(1)}`);
+  if (actualPts.length > 1) {
+    svgEl(svg, "polyline", { points: actualPts.join(" "), fill: "none", stroke: "var(--accent)", "stroke-width": 2.5 });
+  }
+  // HP line
+  const hpPts = turns.map((t, i) => isNum(t.stamina) ? `${xOf(i).toFixed(1)},${yHp(t.stamina).toFixed(1)}` : null).filter(Boolean);
+  if (hpPts.length > 1) {
+    svgEl(svg, "polyline", { points: hpPts.join(" "), fill: "none", stroke: "var(--sta)", "stroke-width": 2 });
+  }
+
+  const colW = turns.length > 1 ? plotW / (turns.length - 1) : plotW;
+  turns.forEach((t, i) => {
+    const x = xOf(i);
+    const hasDrift = t.mismatch || (isNum(t.scoreDiff) && t.scoreDiff !== 0) || (t.differences && t.differences.length > 0);
+    svgEl(svg, "circle", { cx: x, cy: yScore(t.score || 0), r: hasDrift ? 4.5 : 2.8, fill: hasDrift ? "var(--bad)" : "var(--accent)", stroke: "var(--bg-elev)", "stroke-width": 1.2 });
+    if (i === 0 || i === turns.length - 1 || i % Math.max(1, Math.ceil(turns.length / 14)) === 0) {
+      const tx = svgEl(svg, "text", { x, y: H - 7, "text-anchor": "middle", fill: "var(--text-muted)", "font-size": 10, "font-family": "var(--mono)" });
+      tx.textContent = `T${t.turn ?? "?"}#${t.actionNumber}`;
+    }
+    const hit = svgEl(svg, "rect", { x: Math.max(padL, x - colW / 2), y: padT, width: colW, height: plotH, fill: "transparent", style: "cursor:pointer" });
+    hit.onmouseenter = (ev) => {
+      tooltip.replaceChildren();
+      el(tooltip, "div", `第 ${t.turn ?? "?"} 回合 · 动作 #${t.actionNumber}`, "card-name");
+      el(tooltip, "div", `实机分: ${fmtInt(t.score)}${isNum(t.plannedScore) ? " · 计划: " + fmtInt(t.plannedScore) : ""}`, "mono");
+      if (isNum(t.scoreDiff) && t.scoreDiff !== 0) el(tooltip, "div", `分差 scoreDiff: ${fmtSigned(t.scoreDiff)}`, t.scoreDiff > 0 ? "delta-pos mono" : "delta-neg mono");
+      el(tooltip, "div", `预期终分: ${fmtInt(t.expectedScore)} · 体力: ${fmtInt(t.stamina)} · 元气: ${fmtInt(t.block)}`, "mono");
+      if (t.mismatch) el(tooltip, "div", `偏差切片: ${t.mismatch.file}`, "pill bad");
+      tooltip.style.display = "block";
+      positionTooltip(wrap, tooltip, ev);
+    };
+    hit.onmousemove = (ev) => positionTooltip(wrap, tooltip, ev);
+    hit.onmouseleave = () => { tooltip.style.display = "none"; };
+  });
+}
+
+function positionTooltip(container, tooltip, ev) {
+  const rect = container.getBoundingClientRect();
+  const tw = tooltip.offsetWidth || 220;
+  const th = tooltip.offsetHeight || 110;
+  let left = ev.clientX - rect.left + 14;
+  let top = ev.clientY - rect.top - 12;
+  if (left + tw > rect.width - 8) left = Math.max(8, ev.clientX - rect.left - tw - 14);
+  if (top + th > rect.height - 4) top = Math.max(4, rect.height - th - 4);
+  if (top < 4) top = 4;
+  tooltip.style.left = left + "px";
+  tooltip.style.top = top + "px";
+}
+
+/* ==================== Rich Decision Card Renderers ==================== */
+function renderDeckDiffBadges(parent, changes, index) {
+  if (!Array.isArray(changes) || !changes.length) return;
+  const flat = changes.flatMap(ch => Array.isArray(ch.data?.changes) ? ch.data.changes : (ch.kind ? [ch] : []));
+  if (!flat.length) return;
+  const box = el(parent, "div", null, "diff-list");
+  for (const c of flat) {
+    const kind = c.kind || "other";
+    const cardObj = c.after || c.before || {};
+    const info = index.card(cardObj.id, cardObj.upgradeCount);
+    const badge = el(box, "span", null, `diff-badge diff-${["acquire", "delete", "upgrade", "customize"].includes(kind) ? kind : "other"}`);
+    if (kind === "acquire") {
+      el(badge, "span", "+新增");
+      el(badge, "span", info.displayName);
+    } else if (kind === "delete") {
+      el(badge, "span", "-删除");
+      el(badge, "span", info.displayName);
+    } else if (kind === "upgrade") {
+      el(badge, "span", "↑强化");
+      el(badge, "span", `${info.name} (+${c.before?.upgradeCount ?? 0}→+${c.after?.upgradeCount ?? 1})`);
+    } else if (kind === "customize") {
+      const beforeEffs = new Set(c.before?.customizeGrowEffectIds || []);
+      const addedEffs = (c.after?.customizeGrowEffectIds || []).filter(g => !beforeEffs.has(g)).map(g => index.growEffect(g));
+      el(badge, "span", "★改造");
+      el(badge, "span", `${info.displayName}${addedEffs.length ? " (" + addedEffs.join(", ") + ")" : ""}`);
+    } else {
+      el(badge, "span", kind);
+      el(badge, "span", info.displayName);
+    }
+  }
+}
+
+function renderMemorySolverCard(parent, data) {
+  const card = el(parent, "article", null, "dcard");
+  const head = el(card, "div", null, "dcard-head");
+  const title = el(head, "div", null, "dcard-title");
+  el(title, "span", "开局编成", "pill accent");
+  el(title, "span", "4 回忆卡编成求解 (memory_solver)");
+  const meta = el(head, "div", null, "dcard-meta");
+  if (isNum(data.baselineDelta)) {
+    el(meta, "span", `vs 默认基线 ${fmtSigned(data.baselineDelta, 1)}`, data.baselineDelta >= 0 ? "pill good" : "pill bad");
+  }
+  if (isNum(data.elapsedMs)) el(meta, "span", `${fmtInt(data.elapsedMs)} ms`, "pill");
+
+  const grid = el(card, "div", null, "kpi-grid");
+  const stats = [
+    ["候选回忆数", fmtInt(data.eligibleMemoryCount)],
+    ["初筛池", fmtInt(data.prescreenedCount)],
+    ["评估编成数", fmtInt(data.evaluatedLoadoutCount)],
+    ["每编成采样", fmtInt(data.samples)],
+    ["基线优势 Δ", fmtSigned(data.baselineDelta, 1)],
+  ];
+  for (const [k, v] of stats) {
+    const kpi = el(grid, "div", null, "kpi-card");
+    el(kpi, "div", k, "kpi-label");
+    el(kpi, "div", v, "kpi-value");
+  }
+
+  if (Array.isArray(data.bestMemoryIds) && data.bestMemoryIds.length) {
+    const row = el(card, "div", null, "callout");
+    el(row, "div", "选中 4 张回忆卡", "callout-title");
+    const chips = el(row, "div", null, "chip-row");
+    data.bestMemoryIds.forEach((mid, i) => {
+      const p = el(chips, "span", `#${i + 1} ${shortId(mid)}`, "pill accent mono");
+      p.title = mid;
+    });
+  }
+  rawJsonDetails(card, "查看 memory_solver 原始 JSON", data);
+}
+
+function renderDpDayCard(parent, d, model) {
+  const card = el(parent, "article", null, "dcard");
+  const head = el(card, "div", null, "dcard-head");
+  const title = el(head, "div", null, "dcard-title");
+  el(title, "span", `第 ${d.stepNumber} 步`, "pill accent");
+  if (d.week && d.day) el(title, "span", `${d.week}周 ${d.day}日`, "pill");
+  el(title, "span", d.actionLabel);
+  const meta = el(head, "div", null, "dcard-meta");
+  if (d.confirmed === true) el(meta, "span", "✓ 已确认", "pill good");
+  else if (d.confirmed === false) el(meta, "span", "⚠ 进入行动不一致", "pill warn");
+  if (d.origin === "first_observation") el(meta, "span", "首次观测", "pill warn");
+  if (d.resumedRunId) el(meta, "span", "续跑接管", "pill accent");
+  if (d.afterSource === "before_auto_step") el(meta, "span", "自动推进前观测", "pill");
+
+  // Before -> After stat strip
+  const statStrip = el(card, "div", null, "kpi-grid");
+  const statDefs = [
+    ["Vo", "vocal", "var(--vo)"], ["Da", "dance", "var(--da)"], ["Vi", "visual", "var(--vi)"],
+    ["体力", "stamina", "var(--sta)"], ["P点", "producePoint", "var(--pp)"],
+  ];
+  for (const [lbl, key, col] of statDefs) {
+    const bv = d.before?.[key];
+    const av = d.after?.[key];
+    const dv = d.delta?.[key];
+    const box = el(statStrip, "div", null, "kpi-card");
+    const l = el(box, "div", lbl, "kpi-label");
+    l.style.color = col;
+    const valRow = el(box, "div", null, "kpi-value");
+    el(valRow, "span", fmtInt(bv));
+    if (isNum(av) && av !== bv) el(valRow, "span", ` → ${fmtInt(av)}`, "sub");
+    if (isNum(dv) && dv !== 0) {
+      el(box, "div", fmtSigned(dv), dv > 0 ? "kpi-sub delta-pos mono" : "kpi-sub delta-neg mono");
+    } else if (key === "stamina" && isNum(d.before?.maxStamina)) {
+      el(box, "div", `上限 ${fmtInt(d.before.maxStamina)}`, "kpi-sub mono");
+    }
+  }
+
+  if (d.choice?.reason) {
+    el(card, "div", `决策依据：${d.choice.reason}`, "callout");
+  }
+  if (!model.legacy && !d.after && d.lastObserved) {
+    const b = d.lastObserved;
+    el(card, "div", `缺少该步完整结束快照 · 最后观测：Vo ${fmtInt(b.vocal)} / Da ${fmtInt(b.dance)} / Vi ${fmtInt(b.visual)} / 体力 ${fmtInt(b.stamina)} / P点 ${fmtInt(b.producePoint)}`, "callout warn");
+  }
+
+  // DP Planning candidates bar comparison
+  const pl = d.choice?.planning;
+  if (pl && Array.isArray(pl.candidates) && pl.candidates.length) {
+    const plHead = el(card, "div", null, "section-head");
+    plHead.style.marginTop = "12px";
+    el(plHead, "h3", "DP 日程规划候选对比");
+    const pills = el(plHead, "div", null, "dcard-meta");
+    if (isNum(pl.horizon)) el(pills, "span", `视野 ${pl.horizon} 天`, "pill");
+    if (pl.primary) el(pills, "span", `主轴 ${String(pl.primary).toUpperCase()}`, "pill accent");
+    if (pl.endsWithExam) el(pills, "span", "含终局考试", "pill warn");
+    if (isNum(pl.baseline)) el(pills, "span", `基线 ${fmtInt(pl.baseline)}`, "pill");
+
+    const cands = [...pl.candidates].sort((a, b) => (b.q ?? -Infinity) - (a.q ?? -Infinity));
+    const qVals = cands.map(c => c.q).filter(isNum);
+    const minQ = qVals.length ? Math.min(...qVals) : 0;
+    const maxQ = qVals.length ? Math.max(...qVals) : 1;
+    const spanQ = Math.max(1e-6, maxQ - minQ);
+
+    const list = el(card, "div", null, "arm-list");
+    for (const c of cands) {
+      const row = el(list, "div", null, "arm-row" + (c.chosen ? " chosen" : ""));
+      const top = el(row, "div", null, "arm-top");
+      const left = el(top, "div", null, "arm-label");
+      if (c.chosen) el(left, "span", "★ 已选", "pill accent");
+      el(left, "strong", labelStep(c.stepType || c.label));
+      if (c.label && c.label !== c.stepType) el(left, "span", c.label, "muted mono");
+      if (c.kind) el(left, "span", c.kind, "pill");
+
+      const right = el(top, "div", null, "arm-metrics");
+      el(right, "strong", `Q = ${fmtNum(c.q, 1)}`);
+      if (isNum(c.ratingDelta)) el(right, "span", `评分Δ ${fmtSigned(c.ratingDelta, 0)}`, c.ratingDelta >= 0 ? "delta-pos" : "delta-neg");
+      if (isNum(c.imm)) el(right, "span", `即时 ${fmtNum(c.imm, 1)}`, "sub");
+      if (isNum(c.pen) && c.pen !== 0) el(right, "span", `惩罚 ${fmtNum(c.pen, 1)}`, "delta-neg");
+
+      const barTrack = el(row, "div", null, "arm-bar-track");
+      const barFill = el(barTrack, "div", null, "arm-bar-fill");
+      const pct = isNum(c.q) ? (qVals.length === 1 ? 100 : 14 + ((c.q - minQ) / spanQ) * 86) : 10;
+      barFill.style.width = `${Math.max(4, Math.min(100, pct)).toFixed(1)}%`;
+
+      const sub = el(row, "div", null, "arm-sub mono");
+      if (c.gain) {
+        const gParts = [];
+        if (c.gain.vocal) gParts.push(`Vo+${c.gain.vocal}`);
+        if (c.gain.dance) gParts.push(`Da+${c.gain.dance}`);
+        if (c.gain.visual) gParts.push(`Vi+${c.gain.visual}`);
+        if (gParts.length) el(sub, "span", `单步收益: ${gParts.join(" ")}`);
+      }
+      if (isNum(c.nextStamina)) {
+        el(sub, "span", `体力 → ${c.nextStamina}${isNum(c.deltaStamina) && c.deltaStamina !== 0 ? ` (${fmtSigned(c.deltaStamina)})` : ""}`);
+      }
+      if (c.projected) {
+        el(sub, "span", `视野预测: Vo ${fmtInt(c.projected.vocal)} / Da ${fmtInt(c.projected.dance)} / Vi ${fmtInt(c.projected.visual)}`);
+      }
+    }
+  }
+
+  rawJsonDetails(card, "查看日程规划与前后状态 JSON", d);
+}
+
+function renderEngineDeckArms(parent, arms, opts) {
+  const { index, skipArm, rerollInfo, projectedStats, finalStats } = opts;
+  const allArms = [...arms];
+  if (skipArm && typeof skipArm === "object" && isNum(skipArm.utility ?? skipArm.mean)) {
+    allArms.push({
+      isSkip: true,
+      label: "跳过 (Skip)",
+      utility: skipArm.utility ?? skipArm.mean,
+      deltaVsBest: skipArm.deltaVsBest,
+      rawMean: skipArm.rawMean,
+      rawStd: skipArm.rawStd,
+      pairedSe: skipArm.pairedSe,
+      samples: skipArm.samples,
+      eliminatedAt: skipArm.eliminatedAt,
+      chosen: opts.chosenAction === "skip",
+    });
+  }
+
+  const utils = allArms.map(a => a.utility).filter(isNum);
+  const minU = utils.length ? Math.min(...utils) : 0;
+  const maxU = utils.length ? Math.max(...utils) : 1;
+  const spanU = Math.max(1e-6, maxU - minU);
+
+  const list = el(parent, "div", null, "arm-list");
+  for (const arm of allArms) {
+    const cls = "arm-row" + (arm.chosen ? " chosen" : "") + (arm.isSkip ? " skip-arm" : "") + (arm.eliminatedAt != null ? " eliminated" : "");
+    const row = el(list, "div", null, cls);
+    const top = el(row, "div", null, "arm-top");
+    const left = el(top, "div", null, "arm-label");
+    if (arm.chosen) el(left, "span", "★ 已选", "pill accent");
+    if (arm.isSkip) {
+      el(left, "strong", arm.label);
+    } else if (arm.resourceId || arm.cardId) {
+      renderResourceChip(left, index, arm.resourceType || "ProduceCard", arm.cardId || arm.resourceId, arm.upgradeCount, arm.fallbackName);
+    } else {
+      el(left, "strong", arm.label || `#${arm.index ?? "?"}`);
+    }
+    if (arm.price != null) el(left, "span", `${arm.price} PP`, "pill pp");
+    if (arm.eliminatedAt != null) el(left, "span", `淘汰 @${arm.eliminatedAt}`, "pill warn");
+    if (arm.recommended) el(left, "span", "游戏推荐", "pill");
+    if (arm.isNew) el(left, "span", "NEW", "pill good");
+
+    const right = el(top, "div", null, "arm-metrics");
+    if (isNum(arm.utility)) el(right, "strong", `U = ${fmtNum(arm.utility, 2)}`);
+    if (isNum(arm.deltaVsBest) && arm.deltaVsBest !== 0) {
+      el(right, "span", `Δ ${fmtSigned(arm.deltaVsBest, 2)}`, arm.deltaVsBest >= 0 ? "delta-pos" : "delta-neg");
+    }
+    if (isNum(arm.rawMean)) {
+      el(right, "span", `均值 ${fmtInt(arm.rawMean)}${isNum(arm.rawStd) ? " (±" + fmtInt(arm.rawStd) + ")" : ""}`, "sub");
+    }
+    if (isNum(arm.pairedSe) && arm.pairedSe > 0) el(right, "span", `SE ±${fmtNum(arm.pairedSe, 2)}`, "sub");
+    if (isNum(arm.samples)) el(right, "span", `n=${arm.samples}`, "muted");
+
+    const track = el(row, "div", null, "arm-bar-track");
+    const fill = el(track, "div", null, "arm-bar-fill");
+    const pct = isNum(arm.utility) ? (utils.length === 1 ? 100 : 14 + ((arm.utility - minU) / spanU) * 86) : 10;
+    fill.style.width = `${Math.max(4, Math.min(100, pct)).toFixed(1)}%`;
+
+    if (arm.description) {
+      el(row, "div", cleanText(arm.description), "arm-sub");
+    }
+  }
+
+  // Reroll EV Callout
+  if (rerollInfo && typeof rerollInfo === "object") {
+    const box = el(parent, "div", null, "callout" + (rerollInfo.recommend ? " good" : ""));
+    const t = el(box, "div", null, "callout-title");
+    el(t, "span", rerollInfo.recommend ? "↻ 建议重抽 (Reroll)" : "重抽期权评估 (Reroll EV)");
+    el(t, "span", rerollInfo.recommend ? "推荐重抽" : "维持当前", rerollInfo.recommend ? "pill good" : "pill");
+    const parts = [];
+    if (isNum(rerollInfo.utility)) parts.push(`EV Utility = ${fmtNum(rerollInfo.utility, 2)}`);
+    if (isNum(rerollInfo.rawMean)) parts.push(`Raw Mean = ${fmtInt(rerollInfo.rawMean)}`);
+    if (isNum(rerollInfo.advantage)) parts.push(`优势 = ${fmtSigned(rerollInfo.advantage, 2)}`);
+    if (isNum(rerollInfo.pairedSe)) parts.push(`± SE ${fmtNum(rerollInfo.pairedSe, 2)}`);
+    if (isNum(rerollInfo.requiredAdvantage)) parts.push(`门槛 = ${fmtNum(rerollInfo.requiredAdvantage, 2)}`);
+    if (isNum(rerollInfo.scarcity)) parts.push(`稀缺度 = ${fmtNum(rerollInfo.scarcity, 2)}`);
+    if (isNum(rerollInfo.samples)) parts.push(`n = ${rerollInfo.samples}`);
+    el(box, "div", parts.join("   ·   "), "mono sub");
+  }
+
+  // ProjectedStats vs Actual Final Stats
+  if (projectedStats && typeof projectedStats === "object") {
+    const box = el(parent, "div", null, "callout");
+    el(box, "div", "求解器预测终局属性 vs 实际终局", "callout-title");
+    const row = el(box, "div", null, "arm-sub mono");
+    for (const [lbl, k] of [["Vo", "vocal"], ["Da", "dance"], ["Vi", "visual"]]) {
+      const pv = projectedStats[k];
+      const av = finalStats?.[k];
+      const sp = el(row, "span");
+      el(sp, "strong", `${lbl} `);
+      el(sp, "span", `预测 ${fmtInt(pv)}`);
+      if (isNum(av)) {
+        const diff = isNum(pv) ? av - pv : null;
+        el(sp, "span", ` → 实测 ${fmtInt(av)}`);
+        if (isNum(diff)) el(sp, "span", ` (${fmtSigned(diff)})`, diff >= 0 ? "delta-pos" : "delta-neg");
+      }
+    }
+    if (isNum(projectedStats.stamina)) {
+      el(row, "span", `体力 ${fmtInt(projectedStats.stamina)}/${fmtInt(projectedStats.maxStamina)}`);
+    }
+  }
+}
+
+function renderDeckDecisionCard(parent, item, model) {
+  const { payload: p, observed, changes, raw } = item.data;
+  const mean = p.mean && typeof p.mean === "object" ? p.mean : null;
+  const dec = p.decision || {};
+  const offers = p.offer?.rewards || p.offer?.items || [];
+  const card = el(parent, "article", null, "dcard");
+  const head = el(card, "div", null, "dcard-head");
+  const title = el(head, "div", null, "dcard-title");
+  el(title, "span", `第 ${item.stepNumber} 步`, "pill");
+  el(title, "span", SOURCE_LABELS[p.source] || p.source || "奖励", "pill accent");
+  el(title, "span", ACTION_LABELS[dec.action] || dec.action || "决策");
+  if (dec.resourceId) {
+    renderResourceChip(title, model.index, dec.resourceType, dec.resourceId, dec.upgradeCount);
+  }
+
+  const meta = el(head, "div", null, "dcard-meta");
+  if (mean) {
+    el(meta, "span", "engine-deck v2", "pill accent");
+    if (isNum(mean.samples)) el(meta, "span", `${mean.samples} 样本`, "pill");
+    if (isNum(mean.elapsedMs)) el(meta, "span", `${fmtInt(mean.elapsedMs)} ms`, "pill");
+    if (isNum(mean.futureSlots)) el(meta, "span", `剩余槽位 ${mean.futureSlots}`, "pill");
+    if (mean.earlyStopped) el(meta, "span", "⚡ 提前终止", "pill good");
+    if (isNum(mean.eliminatedArms) && mean.eliminatedArms > 0) el(meta, "span", `淘汰 ${mean.eliminatedArms} 臂`, "pill warn");
+  } else {
+    el(meta, "span", "启发式评分", "pill");
+  }
+
+  // Build normalized arms
+  let arms = [];
+  if (mean && Array.isArray(mean.scores) && mean.scores.length) {
+    arms = mean.scores.map(sc => {
+      const off = offers.find(o => o.index === sc.index) || {};
+      const rid = off.cardId || off.drinkId || off.itemId || off.resourceId || "";
+      return {
+        index: sc.index,
+        resourceType: off.resourceType || p.offer?.rewardType || "ProduceCard",
+        resourceId: rid,
+        cardId: off.cardId || "",
+        upgradeCount: off.cardUpgradeCount ?? off.upgradeCount ?? 0,
+        fallbackName: off.name || `#${sc.index}`,
+        description: off.description || "",
+        recommended: off.recommended,
+        isNew: off.isNew,
+        utility: sc.utility ?? sc.mean,
+        deltaVsBest: sc.deltaVsBest,
+        rawMean: sc.rawMean,
+        rawStd: sc.rawStd,
+        pairedSe: sc.pairedSe,
+        samples: sc.samples,
+        eliminatedAt: sc.eliminatedAt,
+        chosen: dec.action !== "skip" && dec.action !== "reroll" && dec.index === sc.index,
+      };
+    });
+  } else if (Array.isArray(p.scores) && p.scores.length) {
+    arms = p.scores.map(sc => {
+      const off = offers.find(o => o.index === sc.index) || {};
+      const rid = off.cardId || off.drinkId || off.itemId || off.resourceId || "";
+      return {
+        index: sc.index,
+        resourceType: off.resourceType || p.offer?.rewardType || "ProduceCard",
+        resourceId: rid,
+        cardId: off.cardId || "",
+        upgradeCount: off.cardUpgradeCount ?? off.upgradeCount ?? 0,
+        fallbackName: off.name || `#${sc.index}`,
+        description: off.description || "",
+        recommended: off.recommended,
+        isNew: off.isNew,
+        utility: sc.score,
+        chosen: dec.action !== "skip" && dec.action !== "reroll" && dec.index === sc.index,
+      };
+    });
+  }
+
+  renderEngineDeckArms(card, arms, {
+    index: model.index,
+    chosenAction: dec.action,
+    skipArm: mean?.skip,
+    rerollInfo: mean?.reroll,
+    projectedStats: mean?.projectedStats,
+    finalStats: model.overview.finalStats,
+  });
+
+  if (observed) {
+    const obsCls = observed.upgradeMismatch || observed.ambiguous ? "callout warn" : "callout good";
+    const msg = observed.upgradeMismatch ? "⚠ 已观察到同卡入组，但强化级别与候选不同" :
+      observed.ambiguous ? "⚠ 已观察到同卡入组（同一步存在多项牌组变更）" : "✓ 已核实同卡入组";
+    el(card, "div", msg, obsCls);
+  }
+  renderDeckDiffBadges(card, changes, model.index);
+  rawJsonDetails(card, "查看决策原始 JSON", raw);
+}
+
+function renderSelectorDecisionCard(parent, item, model) {
+  const { action, solver, changes, raw } = item.data;
+  const card = el(parent, "article", null, "dcard");
+  const head = el(card, "div", null, "dcard-head");
+  const title = el(head, "div", null, "dcard-title");
+  el(title, "span", `第 ${item.stepNumber} 步`, "pill");
+  el(title, "span", `选卡 · ${ACTION_LABELS[solver?.kind] || solver?.kind || "选择"}`, "pill accent");
+  if (solver?.cardId) renderCardChip(title, model.index, solver.cardId, solver.upgradeCount);
+
+  const meta = el(head, "div", null, "dcard-meta");
+  if (solver) {
+    el(meta, "span", "engine-deck v2", "pill accent");
+    if (isNum(solver.samples)) el(meta, "span", `${solver.samples} 样本`, "pill");
+    if (isNum(solver.elapsedMs)) el(meta, "span", `${fmtInt(solver.elapsedMs)} ms`, "pill");
+    if (solver.earlyStopped) el(meta, "span", "⚡ 提前终止", "pill good");
+    if (isNum(solver.eliminatedArms) && solver.eliminatedArms > 0) el(meta, "span", `淘汰 ${solver.eliminatedArms} 臂`, "pill warn");
+  }
+
+  const overlayCards = action.overlay?.cards || [];
+  const chosenSet = new Set(action.indices || (solver?.index != null ? [solver.index] : []));
+  if (solver && Array.isArray(solver.rankings) && solver.rankings.length) {
+    const arms = solver.rankings.map(rk => {
+      const ov = overlayCards[rk.index] || {};
+      return {
+        index: rk.index,
+        cardId: rk.cardId || ov.id,
+        upgradeCount: rk.upgradeCount ?? ov.upgradeCount ?? 0,
+        fallbackName: ov.name || rk.cardId,
+        utility: rk.utility ?? rk.mean,
+        deltaVsBest: rk.deltaVsBest,
+        rawMean: rk.rawMean,
+        rawStd: rk.rawStd,
+        pairedSe: rk.pairedSe,
+        samples: rk.samples,
+        eliminatedAt: rk.eliminatedAt,
+        chosen: chosenSet.has(rk.index),
+      };
+    });
+    renderEngineDeckArms(card, arms, {
+      index: model.index,
+      chosenAction: solver.action,
+      skipArm: solver.skip,
+      finalStats: model.overview.finalStats,
+    });
+  } else if (overlayCards.length) {
+    const row = el(card, "div", null, "diff-list");
+    overlayCards.forEach((c, idx) => {
+      const box = el(row, "span", null, chosenSet.has(idx) ? "pill accent" : "pill");
+      if (chosenSet.has(idx)) el(box, "span", "★");
+      el(box, "span", model.index.card(c.id, c.upgradeCount, c.name).displayName);
+    });
+  }
+
+  renderDeckDiffBadges(card, changes, model.index);
+  rawJsonDetails(card, "查看选卡求解原始 JSON", raw);
+}
+
+function renderShopDecisionCard(parent, item, model) {
+  const { payload: p, changes, raw } = item.data;
+  const mean = p.mean && typeof p.mean === "object" ? p.mean : null;
+  const offer = p.offer || {};
+  const items = Array.isArray(offer.items) ? offer.items : [];
+  const attempts = Array.isArray(p.attempts) ? p.attempts : (p.decision?.action === "buy" ? [p.decision] : []);
+  const ppBefore = offer.producePoint ?? p.state?.producePoint ?? null;
+  const boughtAttempts = attempts.filter(a => a.buyClicked !== false && a.action === "buy");
+  const ppAfter = boughtAttempts.length && isNum(boughtAttempts.at(-1)?.observedPP)
+    ? boughtAttempts.at(-1).observedPP
+    : null;
+  const sumPrices = boughtAttempts.reduce((acc, a) => acc + (isNum(a.price) ? a.price : 0), 0);
+  const totalSpent = isNum(ppBefore) && isNum(ppAfter) && ppBefore >= ppAfter ? (ppBefore - ppAfter) : sumPrices;
+  const ppAfterDisp = ppAfter ?? (isNum(ppBefore) ? ppBefore - sumPrices : null);
+
+  const card = el(parent, "article", null, "dcard");
+  const head = el(card, "div", null, "dcard-head");
+  const title = el(head, "div", null, "dcard-title");
+  el(title, "span", `第 ${item.stepNumber} 步`, "pill");
+  el(title, "span", offer.shopKind === "interval" ? "休息间商店" : "常规商店", "pill pp");
+  el(title, "span", `购入 ${boughtAttempts.length} 项`);
+  const meta = el(head, "div", null, "dcard-meta");
+  el(meta, "span", `PP ${fmtInt(ppBefore)} → ${fmtInt(ppAfterDisp)} (花费 ${fmtInt(totalSpent)})`, "pill pp");
+  if (isNum(mean?.effectiveReservePP ?? p.reservePP)) {
+    el(meta, "span", `保留下限 ${fmtInt(mean?.effectiveReservePP ?? p.reservePP)} PP`, "pill");
+  }
+  if (mean?.drinksEvaluated) el(meta, "span", "含饮料评估", "pill sta");
+
+  // Multi-buy itemized receipt
+  if (attempts.length) {
+    const tblWrap = el(card, "div", null, "table-wrap");
+    const tbl = el(tblWrap, "table");
+    const hr = el(tbl, "tr");
+    for (const h of ["顺序", "商品 / 服务", "实扣单价", "购后 PP", "回执状态", "备注"]) el(hr, "th", h);
+    let runningPP = ppBefore;
+    attempts.forEach((a, idx) => {
+      const tr = el(tbl, "tr", null, a.buyClicked === false ? "row-warn" : "");
+      el(tr, "td", `#${idx + 1}`, "mono");
+      const tdItem = el(tr, "td");
+      const offItem = items.find(it => it.index === a.index) || {};
+      const serviceMatch = String(a.message || "").match(/service=([A-Za-z0-9_]+)/);
+      const svcKey = serviceMatch ? serviceMatch[1] : (SHOP_SERVICE_LABELS[a.resourceType] ? a.resourceType : null);
+      if (svcKey) {
+        el(tdItem, "span", SHOP_SERVICE_LABELS[svcKey] || svcKey, "pill accent");
+      } else {
+        renderResourceChip(tdItem, model.index, a.resourceType || offItem.resourceType, a.resourceId || offItem.resourceId, a.upgradeCount ?? offItem.upgradeCount, offItem.name);
+      }
+      if (offItem.discount) el(tdItem, "span", " 折扣", "pill good");
+      let effPrice = isNum(a.price) ? a.price : null;
+      if ((effPrice === 0 || effPrice == null) && a.buyClicked !== false && isNum(runningPP) && isNum(a.observedPP) && runningPP > a.observedPP) {
+        effPrice = runningPP - a.observedPP;
+      }
+      if (a.buyClicked !== false && isNum(a.observedPP)) runningPP = a.observedPP;
+      el(tr, "td", isNum(effPrice) ? `${effPrice} PP` : "—", "mono");
+      el(tr, "td", isNum(a.observedPP) ? `${a.observedPP} PP` : "—", "mono");
+      el(tr, "td", a.buyClicked === false ? "✕ 未买成" : (a.confirmRequested ? "✓ 已确认" : "已点击"), a.buyClicked === false ? "delta-neg" : "delta-pos");
+      const note = [a.selectorLayer ? `选卡弹窗(${a.selectorLayer})` : "", a.customizeMessage || "", a.buyClicked === false ? a.message : ""].filter(Boolean).join(" · ");
+      el(tr, "td", note || "—", "sub");
+    });
+  } else {
+    el(card, "div", "本次进店未购买任何商品（跳过离开）。", "callout");
+  }
+
+  // Shop Refresh info
+  if (mean?.shopRefresh) {
+    const sr = mean.shopRefresh;
+    const box = el(card, "div", null, "callout");
+    el(box, "div", `商店刷新评估：${sr.recommend ? "推荐刷新" : "不刷新"} (${sr.reason || "—"})`, "callout-title");
+    el(box, "div", `已刷新 ${sr.refreshCount ?? 0}/${sr.maxRefreshes ?? 0} · 刷新费 ${fmtInt(sr.refreshPrice)} PP · 刷后剩余 ${fmtInt(sr.ppAfterRefresh)} PP · 后续消费日 ${sr.futureSpendDays ?? "—"}`, "mono sub");
+  }
+
+  // Full shop shelf collapsible (with scores!)
+  if (items.length) {
+    const scoreMap = new Map();
+    for (const sc of (p.scores || [])) scoreMap.set(sc.index, sc.score);
+    for (const rk of (mean?.rankings || [])) scoreMap.set(rk.index, rk.utility ?? rk.mean);
+    const boughtIdx = new Set(boughtAttempts.map(a => a.index));
+    const shelf = el(card, "details", null, "raw-json");
+    el(shelf, "summary", `查看商店货架全部 ${items.length} 项与评分`);
+    const tblWrap = el(shelf, "div", null, "table-wrap");
+    const tbl = el(tblWrap, "table");
+    const hr = el(tbl, "tr");
+    for (const h of ["槽位", "商品", "价格", "评分", "状态"]) el(hr, "th", h);
+    for (const it of items) {
+      const tr = el(tbl, "tr", null, boughtIdx.has(it.index) ? "row-hl" : "");
+      el(tr, "td", `#${it.position ?? (it.index + 1)}`, "mono");
+      const tdN = el(tr, "td");
+      if (SHOP_SERVICE_LABELS[it.resourceType]) {
+        el(tdN, "span", SHOP_SERVICE_LABELS[it.resourceType], "pill accent");
+      } else {
+        renderResourceChip(tdN, model.index, it.resourceType, it.resourceId, it.upgradeCount, it.name);
+      }
+      if (it.discount) el(tdN, "span", " 折扣", "pill good");
+      el(tr, "td", isNum(it.price) ? `${it.price} PP` : "—", "mono");
+      const sc = scoreMap.get(it.index);
+      el(tr, "td", isNum(sc) ? fmtNum(sc, 2) : "—", "mono");
+      el(tr, "td", boughtIdx.has(it.index) ? "★ 已购" : (it.purchased ? "已售罄" : it.canBuy ? "可购" : "不可购"));
+    }
+  }
+
+  renderDeckDiffBadges(card, changes, model.index);
+  rawJsonDetails(card, "查看商店决策原始 JSON", raw);
+}
+
+function renderCustomizeSessionCard(parent, item, model) {
+  const { checkpoints, changes, ppSpent } = item.data;
+  const card = el(parent, "article", null, "dcard");
+  const head = el(card, "div", null, "dcard-head");
+  const title = el(head, "div", null, "dcard-title");
+  el(title, "span", `第 ${item.stepNumber} 步`, "pill");
+  el(title, "span", "技能卡改造", "pill pp");
+  el(title, "span", item.title);
+  const meta = el(head, "div", null, "dcard-meta");
+  if (ppSpent > 0) el(meta, "span", `消耗约 ${fmtInt(ppSpent)} PP`, "pill pp");
+
+  const execs = checkpoints.filter(c => String(c.action?.message || "").includes("execute clicked"));
+  if (execs.length) {
+    const tblWrap = el(card, "div", null, "table-wrap");
+    const tbl = el(tblWrap, "table");
+    const hr = el(tbl, "tr");
+    for (const h of ["次序", "卡牌编号", "配方 / 效果", "剩余次数"]) el(hr, "th", h);
+    execs.forEach((cp, idx) => {
+      const a = cp.action || {};
+      const tr = el(tbl, "tr");
+      el(tr, "td", `#${idx + 1}`, "mono");
+      el(tr, "td", a.cardNumber ? `卡 #${a.cardNumber}` : "—", "mono");
+      el(tr, "td", model.index.customizeRecipe(a.recipe));
+      el(tr, "td", a.remaining != null ? String(a.remaining) : "—", "mono");
+    });
+  }
+
+  renderDeckDiffBadges(card, changes, model.index);
+  rawJsonDetails(card, "查看改造检查点 JSON", checkpoints);
+}
+
+function renderEventChoiceCard(parent, item, model) {
+  const r = item.data;
+  const act = r.action || {};
+  const choices = act.offer?.choices || [];
+  const planCands = act.planning?.candidates || [];
+  const card = el(parent, "article", null, "dcard");
+  const head = el(card, "div", null, "dcard-head");
+  const title = el(head, "div", null, "dcard-title");
+  el(title, "span", `第 ${item.stepNumber} 步`, "pill");
+  el(title, "span", "事件抉择", "pill accent");
+  el(title, "span", act.eventId || "校内/外出事件", "mono");
+
+  const list = el(card, "div", null, "arm-list");
+  for (const ch of choices) {
+    const chosen = ch.index === act.index;
+    const pc = planCands.find(c => c.choiceIndex === ch.index || c.index === ch.index);
+    const row = el(list, "div", null, "arm-row" + (chosen ? " chosen" : ""));
+    const top = el(row, "div", null, "arm-top");
+    const left = el(top, "div", null, "arm-label");
+    if (chosen) el(left, "span", "★ 已选", "pill accent");
+    el(left, "strong", `#${ch.index} ${ch.text || "选项"}`);
+    if (ch.cost) el(left, "span", `消耗 ${ch.cost}`, "pill warn");
+    if (ch.produceCardId) renderCardChip(left, model.index, ch.produceCardId, ch.produceCardUpgradeCount);
+
+    const right = el(top, "div", null, "arm-metrics");
+    if (ch.vocal) el(right, "span", `Vo+${ch.vocal}`, "pill vo");
+    if (ch.dance) el(right, "span", `Da+${ch.dance}`, "pill da");
+    if (ch.visual) el(right, "span", `Vi+${ch.visual}`, "pill vi");
+    if (ch.staminaRecoverFlat) el(right, "span", `回体+${ch.staminaRecoverFlat}`, "pill sta");
+    if (ch.staminaRecoverPermil) el(right, "span", `回体+${(ch.staminaRecoverPermil / 10).toFixed(0)}%`, "pill sta");
+    if (ch.producePointGain) el(right, "span", `PP+${ch.producePointGain}`, "pill pp");
+    if (pc && isNum(pc.q)) el(right, "strong", `Q = ${fmtNum(pc.q, 1)}`);
+
+    if (ch.description) el(row, "div", cleanText(ch.description), "arm-sub");
+  }
+  rawJsonDetails(card, "查看事件原始 JSON", r);
+}
+
+function renderDrinkDiscardCard(parent, item, model) {
+  const r = item.data;
+  const card = el(parent, "article", null, "dcard");
+  const head = el(card, "div", null, "dcard-head");
+  const title = el(head, "div", null, "dcard-title");
+  el(title, "span", `第 ${item.stepNumber} 步`, "pill");
+  el(title, "span", "饮料取舍", "pill sta");
+  el(title, "span", `保留 ${(r.kept || []).length} · 丢弃 ${(r.discarded || []).length}`);
+
+  const all = [...(r.kept || []).map(x => ({ ...x, keep: true })), ...(r.discarded || []).map(x => ({ ...x, keep: false }))];
+  const maxS = Math.max(1, ...all.map(x => x.score || 0));
+  const cols = el(card, "div", null, "two-col");
+
+  const buildGroup = (label, list, cls) => {
+    const box = el(cols, "div");
+    el(box, "div", label, "callout-title");
+    const al = el(box, "div", null, "arm-list");
+    for (const x of list) {
+      const it = x.item || {};
+      const row = el(al, "div", null, "arm-row" + (cls ? " " + cls : ""));
+      const top = el(row, "div", null, "arm-top");
+      const left = el(top, "div", null, "arm-label");
+      renderResourceChip(left, model.index, "ProduceDrink", it.id, 0, it.name);
+      if (it.isGetDrink) el(left, "span", "新获得", "pill good");
+      const right = el(top, "div", null, "arm-metrics");
+      el(right, "strong", `机械分 ${fmtNum(x.score, 1)}`);
+      const trk = el(row, "div", null, "arm-bar-track");
+      const fl = el(trk, "div", null, "arm-bar-fill");
+      fl.style.width = `${Math.max(8, Math.min(100, ((x.score || 0) / maxS) * 100)).toFixed(1)}%`;
+      if (it.description) el(row, "div", cleanText(it.description), "arm-sub");
+    }
+  };
+  buildGroup("✓ 保留饮料", r.kept || [], "chosen");
+  buildGroup("✕ 丢弃饮料", r.discarded || [], "eliminated");
+  rawJsonDetails(card, "查看饮料取舍 JSON", r);
+}
+
+function renderCardItem(parent, item, model, onJumpExam) {
+  if (item.type === "memory_solver") return renderMemorySolverCard(parent, item.data);
+  if (item.type === "dp_day") return renderDpDayCard(parent, item.data, model);
+  if (item.type === "deck_decision") return renderDeckDecisionCard(parent, item, model);
+  if (item.type === "selector_decision") return renderSelectorDecisionCard(parent, item, model);
+  if (item.type === "shop_decision") return renderShopDecisionCard(parent, item, model);
+  if (item.type === "customize_session") return renderCustomizeSessionCard(parent, item, model);
+  if (item.type === "event_choice") return renderEventChoiceCard(parent, item, model);
+  if (item.type === "drink_discard") return renderDrinkDiscardCard(parent, item, model);
+  if (item.type === "deck_change") {
+    const card = el(parent, "article", null, "dcard");
+    const head = el(card, "div", null, "dcard-head");
+    const t = el(head, "div", null, "dcard-title");
+    el(t, "span", `第 ${item.stepNumber} 步`, "pill");
+    el(t, "span", item.title);
+    renderDeckDiffBadges(card, [item.data], model.index);
+    rawJsonDetails(card, "查看牌组变动 JSON", item.data);
+    return;
+  }
+  if (item.type === "hif_round") {
+    const a = item.data.action || {};
+    const card = el(parent, "article", null, "dcard");
+    const head = el(card, "div", null, "dcard-head");
+    const t = el(head, "div", null, "dcard-title");
+    el(t, "span", `第 ${item.stepNumber} 步`, "pill");
+    el(t, "span", "HIF 回合结果", "pill good");
+    el(t, "span", a.title || "回合结算");
+    el(card, "div", `得分 ${fmtInt(a.score)}   ·   HIF 积分 ${fmtInt(a.points)}`, "kpi-value");
+    rawJsonDetails(card, "查看 HIF 回合 JSON", item.data);
+    return;
+  }
+  if (item.type === "exam_summary") {
+    const ex = item.data;
+    const card = el(parent, "article", null, "dcard");
+    const head = el(card, "div", null, "dcard-head");
+    const t = el(head, "div", null, "dcard-title");
+    el(t, "span", `第 ${item.stepNumber} 步`, "pill");
+    el(t, "span", "考试", "pill bad");
+    el(t, "span", ex.hifTitle || `${ex.phase} (${ex.fileName})`);
+    const actBtn = el(head, "button", "查看逐回合详情 →", "btn sm primary");
+    actBtn.type = "button";
+    actBtn.onclick = () => { if (onJumpExam) onJumpExam(ex.key); };
+    const kpis = el(card, "div", null, "kpi-grid");
+    const cells = [
+      ["实机 / 观测得分", fmtInt(ex.actualScore), ""],
+      ["初始预测得分", fmtInt(ex.expectedInit), ""],
+      ["实机 − 初始预测", fmtSigned(ex.initScoreDiff), isNum(ex.initScoreDiff) && ex.initScoreDiff !== 0 ? (ex.initScoreDiff > 0 ? "delta-pos" : "delta-neg") : ""],
+      ["最终预测得分", fmtInt(ex.expectedLast), isNum(ex.lastScoreDiff) && ex.lastScoreDiff !== 0 ? `末帧差 ${fmtSigned(ex.lastScoreDiff)}` : ""],
+      ["体力变化", `${fmtInt(ex.hpStart)} → ${fmtInt(ex.hpEnd)}`, ""],
+      ["饮料 / 偏差", `${ex.drinksUsedCount} 瓶 / ${ex.mismatchCount} 切片`, ""],
+    ];
+    for (const [k, v, extra] of cells) {
+      const box = el(kpis, "div", null, "kpi-card");
+      el(box, "div", k, "kpi-label");
+      const valEl = el(box, "div", v, "kpi-value" + (extra === "delta-pos" || extra === "delta-neg" ? " " + extra : ""));
+      if (extra && extra !== "delta-pos" && extra !== "delta-neg") el(box, "div", extra, "kpi-sub mono");
+    }
+    return;
+  }
+  if (item.type === "issue_card") {
+    const is = item.data;
+    const card = el(parent, "article", null, "dcard");
+    const box = el(card, "div", null, "callout " + (is.severity === "bad" ? "bad" : "warn"));
+    el(box, "div", is.title, "callout-title");
+    el(box, "div", is.summary || "—", "mono");
+    rawJsonDetails(card, "查看异常现场 JSON", is.data?.raw || is.data);
+  }
+}
+
+/* ==================== Tabs Renderers ==================== */
+function renderOverview(parent, model, onJumpTab) {
+  const ov = model.overview;
+  const panel = el(parent, "section", null, "panel");
+  const hero = el(panel, "div", null, "hero-grid");
+
+  // Col 1: Identity
+  const col1 = el(hero, "div");
+  const trow = el(col1, "div", null, "hero-title-row");
+  el(trow, "span", ov.scenarioName, "pill accent");
+  el(trow, "span", ov.planLabel, "pill");
+  const st = STATUS_LABELS[ov.status] || [ov.status || "历史记录", ""];
+  el(trow, "span", st[0], "pill " + st[1]);
+  if (ov.segmentsCount > 1) el(trow, "span", `${ov.segmentsCount} 段合并`, "pill pp");
+  el(col1, "div", [ov.idol.characterName, ov.idol.cardName].filter(Boolean).join(" · ") || "未知偶像", "hero-idol");
+  const mrow = el(col1, "div", null, "hero-meta mono");
+  if (ov.runId) el(mrow, "span", ov.runId);
+  if (ov.duration) el(mrow, "span", `耗时 ${ov.duration}`);
+  if (ov.reason) el(mrow, "span", `退出: ${ov.reason}`);
+  if (model.legacy) el(col1, "div", "旧版日志仅包含步骤顺序与可查偏差，缺失字段自动省略。", "callout warn");
+
+  // Col 2: Vo/Da/Vi bars
+  const col2 = el(hero, "div", null, "param-bars");
+  const fs = ov.finalStats;
+  const maxAttr = Math.max(100, fs.vocal || 0, fs.dance || 0, fs.visual || 0, fs.vocalLimit || 0, fs.danceLimit || 0, fs.visualLimit || 0);
+  for (const [lbl, val, lim, col] of [
+    ["Vo", fs.vocal, fs.vocalLimit, "var(--vo)"],
+    ["Da", fs.dance, fs.danceLimit, "var(--da)"],
+    ["Vi", fs.visual, fs.visualLimit, "var(--vi)"],
+  ]) {
+    const row = el(col2, "div", null, "param-row");
+    const l = el(row, "strong", lbl);
+    l.style.color = col;
+    const trk = el(row, "div", null, "param-track");
+    const fill = el(trk, "div", null, "param-fill");
+    fill.style.background = col;
+    const denom = isNum(lim) && lim > 0 ? lim : maxAttr;
+    fill.style.width = isNum(val) ? `${Math.min(100, (val / denom) * 100).toFixed(1)}%` : "0%";
+    el(row, "div", `${fmtInt(val)} (${fmtPct(val, fs.total)})`, "param-val");
+  }
+  el(col2, "div", `三围合计 ${fmtInt(fs.total)}   ·   终局体力 ${fmtInt(fs.stamina)}/${fmtInt(fs.maxStamina)}`, "muted mono");
+
+  // Col 3: Evaluation Score & Rank
+  const col3 = el(hero, "div", null, "rank-box");
+  el(col3, "div", formatRank(ov.evalRank), "rank-badge " + rankClass(ov.evalRank));
+  const rtxt = el(col3, "div");
+  el(rtxt, "div", "最终培育评价", "rank-label");
+  el(rtxt, "div", fmtInt(ov.evalScore), "rank-score");
+  if (model.memorySolver && isNum(model.memorySolver.baselineDelta)) {
+    el(rtxt, "div", `回忆求解 ${fmtSigned(model.memorySolver.baselineDelta, 0)}`, "pill good");
+  }
+
+  // KPI Strip
+  const kpis = el(panel, "div", null, "kpi-grid");
+  const midExam = model.exams.find(e => e.phase === "midterm") || model.exams[0];
+  const finExam = model.exams.find(e => e.phase === "final") || (model.exams.length > 1 ? model.exams.at(-1) : null);
+  const addKpi = (label, val, sub, onClick) => {
+    const box = el(kpis, "div", null, "kpi-card" + (onClick ? " clickable" : ""));
+    el(box, "div", label, "kpi-label");
+    el(box, "div", val, "kpi-value");
+    if (sub) el(box, "div", sub, "kpi-sub");
+    if (onClick) box.onclick = onClick;
+  };
+  if (midExam) {
+    addKpi(
+      midExam.hifTitle || "期中 / 首场考试",
+      fmtInt(midExam.actualScore),
+      `初始预测 ${fmtInt(midExam.expectedInit)} (${fmtSigned(midExam.initScoreDiff)})${isNum(midExam.expectedLast) && midExam.expectedLast !== midExam.expectedInit ? ` · 终帧 ${fmtInt(midExam.expectedLast)}` : ""}`,
+      () => onJumpTab("exams", midExam.key)
+    );
+  }
+  if (finExam && finExam !== midExam) {
+    addKpi(
+      finExam.hifTitle || "期末 / 终场考试",
+      fmtInt(finExam.actualScore),
+      `初始预测 ${fmtInt(finExam.expectedInit)} (${fmtSigned(finExam.initScoreDiff)})${isNum(finExam.expectedLast) && finExam.expectedLast !== finExam.expectedInit ? ` · 终帧 ${fmtInt(finExam.expectedLast)}` : ""}`,
+      () => onJumpTab("exams", finExam.key)
+    );
+  }
+  addKpi("P点消耗 / 结余", `${fmtInt(ov.ppSpent)} / ${fmtInt(ov.ppLeftover)}`, `商店 ${ov.shopCount} · 改造 ${ov.customizeCount}`);
+  addKpi("日程 / 休息", `${model.days.length} 步 / 休 ${ov.restCount}`, `事件 ${ov.eventCount} 次`);
+  if (ov.finalDeck) {
+    const fd = ov.finalDeck;
+    addKpi(
+      `终局牌组 ${fd.total} 张`,
+      `循环 ${fd.nonExhaust} (${fmtPct(fd.nonExhaust, fd.total)})`,
+      `+1: ${fd.upgraded} (${fmtPct(fd.upgraded, fd.total)}) · 改造 ${fd.customizedCards}张/${fd.totalCustomizes}次`,
+      () => onJumpTab("deck", model.deckSnapshots.length - 1)
+    );
+  }
+  addKpi(
+    "偏差与异常",
+    `${ov.mismatchCount} 切片 / ${ov.issueCount} 项`,
+    ov.issueCount === 0 ? "全程零偏差异常" : "点击查看详情",
+    () => onJumpTab("issues")
+  );
+
+  if (model.meta) rawJsonDetails(panel, "查看运行配置、版本与多段元信息 (manifest.json)", model.meta);
+}
+
+function renderExamsTab(parent, model, selectedExamKey) {
+  if (!model.exams.length) {
+    el(parent, "section", "本次运行没有考试轨迹文件 (exams/*.jsonl)。", "panel empty-box");
+    return;
+  }
+  const panel = el(parent, "section", null, "panel");
+  el(panel, "div", "考试总览（点击切换逐回合明细）", "callout-title");
+  const tblWrap = el(panel, "div", null, "table-wrap");
+  const tbl = el(tblWrap, "table");
+  const hr = el(tbl, "tr");
+  for (const h of ["场次", "步数", "阶段", "初始预测", "最终预测", "实机/观测得分", "实机−初始预测", "实机−最终预测", "总 Rollouts", "体力", "饮料", "偏差"]) {
+    el(hr, "th", h);
+  }
+
+  let activeKey = selectedExamKey && model.exams.some(e => e.key === selectedExamKey) ? selectedExamKey : model.exams[0].key;
+  const detailHost = el(parent, "div");
+  const rowEls = new Map();
+
+  function showExam(key) {
+    activeKey = key;
+    for (const [k, tr] of rowEls) tr.classList.toggle("row-hl", k === key);
+    detailHost.replaceChildren();
+    const ex = model.exams.find(e => e.key === key);
+    if (!ex) return;
+
+    const det = el(detailHost, "section", null, "panel");
+    det.style.marginTop = "14px";
+    const head = el(det, "div", null, "section-head");
+    el(head, "h2", `${ex.fileName} · ${ex.hifTitle || ex.phase} (第 ${ex.stepNumber ?? "?"} 步)`);
+    const pills = el(head, "div", null, "dcard-meta");
+    if (ex.scoreSource === "confirmed") el(pills, "span", "结算已确认", "pill good");
+    else if (ex.scoreSource === "hif_round") el(pills, "span", "HIF 回合分", "pill good");
+    else el(pills, "span", "末帧观测分", "pill warn");
+    if (isNum(ex.avgElapsedMs)) el(pills, "span", `平均求解 ${fmtInt(ex.avgElapsedMs)} ms`, "pill");
+    if (isNum(ex.limitTurn)) el(pills, "span", `总回合 ${ex.limitTurn}`, "pill");
+
+    // Opponents context
+    if (ex.opponents && Array.isArray(ex.opponents.npcs) && ex.opponents.npcs.length) {
+      const opp = el(det, "div", null, "callout");
+      el(opp, "div", `对手基准（晋级线：前 ${ex.clearBorder ?? "?"} 名）`, "callout-title");
+      const line = ex.opponents.npcs.map(n => `NPC #${n.number}: ${fmtInt(n.currentScore)} (${fmtInt(n.scoreMin)}~${fmtInt(n.scoreMax)})`).join("   ·   ");
+      el(opp, "div", line, "mono sub");
+    }
+
+    // Drinks entered
+    if (ex.drinksStart.length) {
+      const drRow = el(det, "div", null, "diff-list");
+      el(drRow, "span", "开考携带饮料：", "sub");
+      for (const dr of ex.drinksStart) {
+        const p = el(drRow, "span", null, "pill");
+        renderResourceChip(p, model.index, "ProduceDrink", dr.id, 0, dr.name);
+      }
+    }
+
+    // Turn-by-turn SVG chart
+    const chWrap = el(det, "div");
+    chWrap.style.marginTop = "12px";
+    renderExamChart(chWrap, ex);
+
+    // Turn-by-turn action log table
+    const tWrap = el(det, "div", null, "table-wrap");
+    const tTbl = el(tWrap, "table");
+    const thr = el(tTbl, "tr");
+    for (const h of ["回合", "#", "动作（卡牌 / 饮料）", "得分 (分差)", "预期终分", "体力 / 元气", "手牌", "求解", "回执"]) {
+      el(thr, "th", h);
+    }
+    for (const t of ex.turns) {
+      const hasDrift = Boolean(t.mismatch) || (isNum(t.scoreDiff) && t.scoreDiff !== 0) || (t.differences && t.differences.length > 0);
+      const tr = el(tTbl, "tr", null, t.mismatch ? "row-bad" : (hasDrift ? "row-warn" : ""));
+      el(tr, "td", `T${t.turn ?? "?"}${t.remainTurn != null ? ` (余${t.remainTurn})` : ""}`, "mono");
+      el(tr, "td", `#${t.actionNumber}`, "mono");
+
+      // Action
+      const tdAct = el(tr, "td");
+      const actType = Array.isArray(t.action) ? t.action[0] : "";
+      const actIdx = Array.isArray(t.action) ? t.action[1] : null;
+      if (actType === "drink") {
+        const drObj = t.drinks[actIdx] || {};
+        el(tdAct, "span", "饮料 ", "pill sta");
+        renderResourceChip(tdAct, model.index, "ProduceDrink", drObj.id, 0, drObj.name || `槽位#${actIdx}`);
+      } else if (actType === "end_turn") {
+        el(tdAct, "span", "结束回合", "pill");
+      } else if (t.actionCardId) {
+        renderCardChip(tdAct, model.index, t.actionCardId, undefined, { showExhaust: false });
+      } else if (actType === "play" && t.hand[actIdx]) {
+        const hc = t.hand[actIdx];
+        renderCardChip(tdAct, model.index, hc.id, hc.upgradeCount, { name: hc.name, showExhaust: false });
+      } else {
+        el(tdAct, "span", Array.isArray(t.action) ? t.action.join(" ") : "—", "mono");
+      }
+
+      // Score + diff
+      const tdSc = el(tr, "td", null, "mono");
+      el(tdSc, "strong", fmtInt(t.score));
+      if (isNum(t.scoreDiff) && t.scoreDiff !== 0) {
+        el(tdSc, "div", `diff ${fmtSigned(t.scoreDiff)}`, t.scoreDiff > 0 ? "delta-pos" : "delta-neg");
+      }
+      if (t.mismatch) {
+        const mb = el(tdSc, "div");
+        el(mb, "span", `⚠ ${t.mismatch.kind || "偏差"}`, "pill bad");
+      }
+
+      el(tr, "td", fmtInt(t.expectedScore), "mono");
+      el(tr, "td", `HP ${fmtInt(t.stamina)} / 盾 ${fmtInt(t.block)}`, "mono");
+
+      // Hand compact pills
+      const tdH = el(tr, "td");
+      const hRow = el(tdH, "div", null, "chip-row");
+      for (const hc of (t.hand || [])) {
+        const cinfo = model.index.card(hc.id, hc.upgradeCount, hc.name);
+        const sp = el(hRow, "span", cinfo.displayName, "mini-tag");
+        sp.title = cinfo.id;
+      }
+
+      el(tr, "td", `${t.source?.includes("cache") ? "缓存" : (t.mode || "solve")} · ${fmtInt(t.rollouts)} / ${fmtInt(t.elapsedMs)}ms`, "mono sub");
+      const okAll = t.replies.every(rp => rp.ok !== false);
+      el(tr, "td", t.replies.length ? (okAll ? "✓" : "✕ " + t.replies.find(rp => rp.ok === false)?.errorCode) : "—", okAll ? "delta-pos" : "delta-neg");
+    }
+
+    // Linked mismatches callout inside exam
+    if (ex.mismatches.length) {
+      const mmBox = el(det, "div", null, "callout bad");
+      el(mmBox, "div", `本场偏差切片 (${ex.mismatches.length} 条)`, "callout-title");
+      for (const m of ex.mismatches) {
+        const diffs = (m.differences || []).map(x => `${x.field || x.kind}: ${x.expected ?? "?"} → ${x.actual ?? "?"}`).join(" · ");
+        el(mmBox, "div", `T${m.turn ?? "?"} #${m.actionNumber ?? "?"} ${m.file}: ${diffs || "见原始切片"}`, "mono");
+      }
+    }
+    rawJsonDetails(det, `查看 ${ex.fileName} 原始事件流 (${ex.rows.length} 条)`, ex.rows);
+  }
+
+  for (const ex of model.exams) {
+    const tr = el(tbl, "tr");
+    tr.style.cursor = "pointer";
+    rowEls.set(ex.key, tr);
+    el(tr, "td", ex.fileName, "mono");
+    el(tr, "td", ex.stepNumber ?? "—", "mono");
+    el(tr, "td", ex.hifTitle || ex.phase);
+    el(tr, "td", fmtInt(ex.expectedInit), "mono");
+    el(tr, "td", fmtInt(ex.expectedLast), "mono");
+    el(tr, "td", fmtInt(ex.actualScore), "mono");
+    const tdInitD = el(tr, "td", fmtSigned(ex.initScoreDiff), "mono");
+    if (isNum(ex.initScoreDiff) && ex.initScoreDiff !== 0) tdInitD.classList.add(ex.initScoreDiff > 0 ? "delta-pos" : "delta-neg");
+    const tdLastD = el(tr, "td", fmtSigned(ex.lastScoreDiff), "mono");
+    if (isNum(ex.lastScoreDiff) && ex.lastScoreDiff !== 0) tdLastD.classList.add(ex.lastScoreDiff > 0 ? "delta-pos" : "delta-neg");
+    el(tr, "td", fmtInt(ex.totalRollouts), "mono");
+    el(tr, "td", `${fmtInt(ex.hpStart)} → ${fmtInt(ex.hpEnd)}`, "mono");
+    el(tr, "td", String(ex.drinksUsedCount), "mono");
+    el(tr, "td", ex.mismatchCount ? `${ex.mismatchCount} 条` : "0", ex.mismatchCount ? "delta-neg mono" : "mono");
+    tr.onclick = () => showExam(ex.key);
+  }
+  showExam(activeKey);
+}
+
+function renderDeckSnapshotTab(parent, model, initialSnapIdx) {
+  const snaps = model.deckSnapshots;
+  if (!snaps.length) {
+    el(parent, "section", "日志中未记录牌组快照 (deckContext.cards)。", "panel empty-box");
+    return;
+  }
+  let curIdx = isNum(initialSnapIdx) && initialSnapIdx >= 0 && initialSnapIdx < snaps.length ? initialSnapIdx : snaps.length - 1;
+  let filterMode = "all";
+  let showDeleted = false;
+
+  const panel = el(parent, "section", null, "panel");
+  const ctrl = el(panel, "div", null, "snap-controls");
+  const prevBtn = el(ctrl, "button", "← 上一步", "btn sm");
+  prevBtn.type = "button";
+  const slider = el(ctrl, "input", null, "snap-slider");
+  slider.type = "range";
+  slider.min = "0";
+  slider.max = String(snaps.length - 1);
+  slider.value = String(curIdx);
+  const nextBtn = el(ctrl, "button", "下一步 →", "btn sm");
+  nextBtn.type = "button";
+  const snapTitle = el(ctrl, "strong");
+
+  const filterRow = el(panel, "div", null, "chip-row");
+  const filters = [
+    ["all", "全部"], ["ActiveSkill", "Active"], ["MentalSkill", "Mental"], ["Trouble", "Trouble"],
+    ["nonExhaust", "非消耗"], ["exhaust", "消耗"], ["upgraded", "已强化(+1)"], ["customized", "已改造"],
+  ];
+  const filterBtns = [];
+  for (const [fk, fl] of filters) {
+    const b = el(filterRow, "button", fl, "chip" + (fk === filterMode ? " active" : ""));
+    b.type = "button";
+    b.onclick = () => {
+      filterMode = fk;
+      filterBtns.forEach(([k, btn]) => btn.classList.toggle("active", k === fk));
+      renderBody();
+    };
+    filterBtns.push([fk, b]);
+  }
+  const delBtn = el(filterRow, "button", "显示已删牌", "chip");
+  delBtn.type = "button";
+  delBtn.onclick = () => {
+    showDeleted = !showDeleted;
+    delBtn.classList.toggle("active", showDeleted);
+    renderBody();
+  };
+
+  const body = el(panel, "div");
+
+  function renderBody() {
+    body.replaceChildren();
+    slider.value = String(curIdx);
+    const snap = snaps[curIdx];
+    const prevSnap = curIdx > 0 ? snaps[curIdx - 1] : null;
+    snapTitle.textContent = `${snap.label} (${curIdx + 1}/${snaps.length})`;
+    prevBtn.disabled = curIdx <= 0;
+    nextBtn.disabled = curIdx >= snaps.length - 1;
+
+    // Index previous snapshot cards by number for diff highlighting
+    const prevByNum = new Map();
+    if (prevSnap) {
+      for (const c of prevSnap.cards) prevByNum.set(c.number, c);
+    }
+
+    const sm = snap.summary || {};
+    const kpis = el(body, "div", null, "kpi-grid");
+    for (const [k, v, sub] of [
+      ["在组牌数", fmtInt(sm.total), `已删 ${snap.cards.length - (sm.total || 0)} 张`],
+      ["非消耗 / 消耗", `${sm.nonExhaust} / ${sm.exhaust}`, `循环占比 ${fmtPct(sm.nonExhaust, sm.total)}`],
+      ["已强化 (+1)", fmtInt(sm.upgraded), `占比 ${fmtPct(sm.upgraded, sm.total)}`],
+      ["已改造", `${sm.customizedCards} 张`, `共 ${sm.totalCustomizes} 次改造`],
+      ["当时属性", `${fmtInt(snap.stats.vocal)} / ${fmtInt(snap.stats.dance)} / ${fmtInt(snap.stats.visual)}`, `体力 ${fmtInt(snap.stats.stamina)} · PP ${fmtInt(snap.stats.producePoint)}`],
+    ]) {
+      const box = el(kpis, "div", null, "kpi-card");
+      el(box, "div", k, "kpi-label");
+      el(box, "div", v, "kpi-value");
+      el(box, "div", sub, "kpi-sub");
+    }
+
+    // Drinks bar
+    if (snap.drinks && snap.drinks.length) {
+      const dBox = el(body, "div", null, "callout");
+      el(dBox, "div", `持有饮料 (${snap.drinks.length})`, "callout-title");
+      const dRow = el(dBox, "div", null, "diff-list");
+      for (const dr of snap.drinks) {
+        const pill = el(dRow, "span", null, "pill");
+        renderResourceChip(pill, model.index, "ProduceDrink", dr.id, 0, dr.name);
+      }
+    }
+
+    // Filtered card grid
+    const list = snap.cards.filter(c => {
+      if (!showDeleted && c.deleted) return false;
+      const info = model.index.card(c.id, c.upgradeCount);
+      if (filterMode === "ActiveSkill" || filterMode === "MentalSkill" || filterMode === "Trouble") return info.category === filterMode;
+      if (filterMode === "nonExhaust") return info.exhaust !== true;
+      if (filterMode === "exhaust") return info.exhaust === true;
+      if (filterMode === "upgraded") return (c.upgradeCount || 0) > 0;
+      if (filterMode === "customized") return (c.customizeCount || 0) > 0;
+      return true;
+    });
+
+    const grid = el(body, "div", null, "deck-grid");
+    for (const c of list) {
+      const prev = prevByNum.get(c.number);
+      let diffCls = "";
+      let diffTag = "";
+      if (c.deleted) { diffCls = " is-deleted"; diffTag = "已删除"; }
+      else if (prevSnap && !prev) { diffCls = " diff-new"; diffTag = "+新增"; }
+      else if (prev && (c.upgradeCount || 0) > (prev.upgradeCount || 0)) { diffCls = " diff-upg"; diffTag = "↑强化"; }
+      else if (prev && (c.customizeCount || 0) > (prev.customizeCount || 0)) { diffCls = " diff-cust"; diffTag = "★改造"; }
+
+      const box = el(grid, "div", null, "deck-card-box" + diffCls);
+      const top = el(box, "div", null, "arm-top");
+      renderCardChip(top, model.index, c.id, c.upgradeCount, { customizeCount: c.customizeCount });
+      if (diffTag) el(top, "span", diffTag, "pill accent");
+
+      const info = model.index.card(c.id, c.upgradeCount);
+      const meta = el(box, "div", null, "arm-sub mono");
+      if (c.number != null) el(meta, "span", `#${c.number}`);
+      if (info.category) el(meta, "span", CATEGORY_LABELS[info.category] || info.category);
+      if (c.originType) el(meta, "span", c.originType);
+
+      if (Array.isArray(c.customizeGrowEffectIds) && c.customizeGrowEffectIds.length) {
+        const effs = el(box, "div", null, "chip-row");
+        for (const gid of c.customizeGrowEffectIds) {
+          el(effs, "span", model.index.growEffect(gid), "tag-cust");
+        }
+      }
+    }
+    rawJsonDetails(body, `查看当前快照原始牌组 JSON (${snap.cards.length} 张)`, snap.cards);
+  }
+
+  slider.oninput = () => { curIdx = Number(slider.value); renderBody(); };
+  prevBtn.onclick = () => { if (curIdx > 0) { curIdx--; renderBody(); } };
+  nextBtn.onclick = () => { if (curIdx < snaps.length - 1) { curIdx++; renderBody(); } };
+  renderBody();
+}
+
+function renderIssuesTab(parent, model) {
+  if (!model.issues.length) {
+    el(parent, "section", "本次运行未发现求解偏差切片或操作异常。", "panel empty-box");
+    return;
+  }
+  const stack = el(parent, "div", null, "cards-stack");
+  for (const is of model.issues) {
+    const card = el(stack, "article", null, "dcard");
+    const head = el(card, "div", null, "dcard-head");
+    const t = el(head, "div", null, "dcard-title");
+    el(t, "span", is.severity === "bad" ? "偏差" : "提示", is.severity === "bad" ? "pill bad" : "pill warn");
+    if (is.stepNumber != null) el(t, "span", `第 ${is.stepNumber} 步`, "pill");
+    el(t, "span", is.title);
+
+    if (is.kind === "mismatch" && !is.data.legacy) {
+      const m = is.data;
+      const meta = el(head, "div", null, "dcard-meta");
+      if (m.phase) el(meta, "span", m.phase, "pill");
+      if (m.turn != null) el(meta, "span", `T${m.turn} #${m.actionNumber ?? "?"}`, "pill mono");
+
+      if (Array.isArray(m.differences) && m.differences.length) {
+        const tw = el(card, "div", null, "table-wrap");
+        const tbl = el(tw, "table");
+        const hr = el(tbl, "tr");
+        for (const h of ["类型", "字段", "预期 (Expected)", "实机 (Actual)", "差值"]) el(hr, "th", h);
+        for (const df of m.differences) {
+          const tr = el(tbl, "tr", null, "row-bad");
+          el(tr, "td", df.kind || "diff", "mono");
+          el(tr, "td", df.field || "—", "mono");
+          el(tr, "td", formatMismatchVal(df.expected, model.index), "mono");
+          el(tr, "td", formatMismatchVal(df.actual, model.index), "mono");
+          el(tr, "td", isNum(df.expected) && isNum(df.actual) ? fmtSigned(df.actual - df.expected) : "—", "mono");
+        }
+      }
+      // Compare expected hand vs actual hand if available
+      const expHand = m.expected?.hand;
+      const actHand = m.current?.liveState?.hand;
+      if (Array.isArray(expHand) || Array.isArray(actHand)) {
+        const cmp = el(card, "div", null, "two-col");
+        cmp.style.marginTop = "10px";
+        const renderHandBox = (lbl, list, isTuple) => {
+          const box = el(cmp, "div", null, "callout");
+          el(box, "div", lbl, "callout-title");
+          const row = el(box, "div", null, "diff-list");
+          for (const it of (list || [])) {
+            const cid = isTuple ? it[0] : it.id;
+            const upg = isTuple ? it[1] : it.upgradeCount;
+            const p = el(row, "span", null, "pill");
+            renderCardChip(p, model.index, cid, upg, { name: isTuple ? "" : it.name, showExhaust: false });
+          }
+        };
+        if (Array.isArray(expHand)) renderHandBox("计划预期手牌", expHand, true);
+        if (Array.isArray(actHand)) renderHandBox("实机当前手牌", actHand, false);
+      }
+      rawJsonDetails(card, `查看偏差切片原始 JSON (${m.file})`, m.raw || m);
+    } else {
+      el(card, "div", is.summary || "—", "mono sub");
+      rawJsonDetails(card, "查看原始 JSON", is.data?.raw || is.data);
+    }
+  }
+}
+
+function formatMismatchVal(v, index) {
+  if (v == null) return "—";
+  if (typeof v === "number") return fmtNum(v, 2);
+  if (Array.isArray(v)) {
+    return v.map(x => {
+      if (Array.isArray(x) && typeof x[0] === "string" && x[0].startsWith("p_card-")) {
+        return index.card(x[0], x[1]).displayName;
+      }
+      if (typeof x === "string" && x.startsWith("p_card-")) return index.card(x).displayName;
+      return typeof x === "object" ? JSON.stringify(x) : String(x);
+    }).join(", ");
+  }
+  if (typeof v === "object") return JSON.stringify(v);
+  return String(v);
+}
+
+/* ==================== Main App Controller ==================== */
+function show(files, steps, embeddedMaster) {
+  const model = analyzeRun(files || {}, steps || [], embeddedMaster || null);
+  if (!model.days.length && !model.exams.length && !model.mismatches.length && !model.log.length) {
+    throw new Error("没有找到培育记录，请选择单次运行的目录或排障包 JSON。");
+  }
+
+  statusLine.textContent = `${model.overview.runId || "未命名运行"}   ·   ${model.overview.scenarioName}   ·   ${model.days.length} 步日程 · ${model.exams.length} 场考试 · ${model.mismatches.length} 条偏差切片`;
+  appRoot.replaceChildren();
+
+  let activeTab = "timeline";
+  let selectedStep = model.days[0]?.stepNumber ?? null;
+  let activeFilter = "all";
+  let searchQuery = "";
+  let selectedExamKey = model.exams[0]?.key || null;
+  let selectedSnapIdx = model.deckSnapshots.length - 1;
+
+  const overviewHost = el(appRoot, "div");
+  const chartsHost = el(appRoot, "div");
+  chartsHost.style.marginTop = "14px";
+  const tabsBar = el(appRoot, "nav", null, "tabs-bar");
+  const tabContent = el(appRoot, "div");
+  tabContent.style.marginTop = "12px";
+
+  const jumpToTab = (tab, target) => {
+    activeTab = tab;
+    if (tab === "exams" && target) selectedExamKey = target;
+    if (tab === "deck" && isNum(target)) selectedSnapIdx = target;
+    renderTabs();
+    renderActiveTab();
+    tabsBar.scrollIntoView({ behavior: "smooth", block: "start" });
+  };
+
+  const jumpToStep = (stepNumber) => {
+    activeTab = "timeline";
+    activeFilter = "all";
+    searchQuery = "";
+    selectedStep = stepNumber;
+    renderTabs();
+    renderActiveTab();
+    tabsBar.scrollIntoView({ behavior: "smooth", block: "start" });
+  };
+
+  renderOverview(overviewHost, model, jumpToTab);
+  renderTrajectoryChart(chartsHost, model, jumpToStep);
+  renderDeckEvolutionStrip(chartsHost, model, (snapIdx) => jumpToTab("deck", snapIdx));
+
+  const tabDefs = [
+    ["timeline", "时间线与决策", model.days.length],
+    ["exams", "考试逐回合", model.exams.length],
+    ["deck", "牌组快照", model.deckSnapshots.length],
+    ["issues", "偏差与异常", model.issues.length],
+  ];
+
+  function renderTabs() {
+    tabsBar.replaceChildren();
+    for (const [id, label, count] of tabDefs) {
+      const btn = el(tabsBar, "button", null, "tab-btn" + (activeTab === id ? " active" : ""));
+      btn.type = "button";
+      el(btn, "span", label);
+      el(btn, "span", String(count), "tab-count");
+      btn.onclick = () => {
+        activeTab = id;
+        renderTabs();
+        renderActiveTab();
+      };
+    }
+  }
+
+  function renderTimelineTab(host) {
+    // Opening memory_solver banner right at top if present
+    if (model.memorySolver) {
+      const msWrap = el(host, "div");
+      msWrap.style.marginBottom = "12px";
+      renderMemorySolverCard(msWrap, model.memorySolver);
+    }
+
+    // Filter chips + Search bar
+    const fbar = el(host, "div", null, "filter-bar");
+    const chipsWrap = el(fbar, "div", null, "chip-row");
+    const filterDefs = [
+      ["all", "全部"],
+      ["dp", "日程DP"],
+      ["deck", "选卡奖励"],
+      ["shop", "商店&改造"],
+      ["event", "事件&饮料"],
+      ["exam", "考试"],
+      ["issues", "偏差&异常"],
+    ];
+    const searchInput = el(fbar, "input", null, "search-input");
+    searchInput.type = "search";
+    searchInput.placeholder = "搜索卡牌名 / ID / 行动 / 饮料 / 关键词…";
+    searchInput.value = searchQuery;
+
+    const bodyHost = el(host, "div");
+
+    function countFor(cat) {
+      if (cat === "all") return model.allCards.length;
+      return model.allCards.filter(c => c.category === cat).length;
+    }
+
+    const chipEls = [];
+    for (const [cat, label] of filterDefs) {
+      const btn = el(chipsWrap, "button", `${label} (${countFor(cat)})`, "chip" + (activeFilter === cat ? " active" : ""));
+      btn.type = "button";
+      btn.onclick = () => {
+        activeFilter = cat;
+        chipEls.forEach(([k, b]) => b.classList.toggle("active", k === cat));
+        renderTimelineBody();
+      };
+      chipEls.push([cat, btn]);
+    }
+    searchInput.oninput = () => {
+      searchQuery = searchInput.value.trim().toLowerCase();
+      renderTimelineBody();
+    };
+
+    function renderTimelineBody() {
+      bodyHost.replaceChildren();
+      const isGlobalFiltered = activeFilter !== "all" || searchQuery.length > 0;
+
+      if (isGlobalFiltered) {
+        const matched = model.allCards.filter(c => {
+          if (activeFilter !== "all" && c.category !== activeFilter) return false;
+          if (searchQuery && !c.searchText.toLowerCase().includes(searchQuery) && !c.title.toLowerCase().includes(searchQuery)) return false;
+          return true;
+        });
+        if (!matched.length) {
+          el(bodyHost, "div", "没有匹配当前筛选条件的决策记录。", "panel empty-box");
+          return;
+        }
+        const stack = el(bodyHost, "div", null, "cards-stack");
+        for (const item of matched) {
+          renderCardItem(stack, item, model, (exKey) => jumpToTab("exams", exKey));
+        }
+        return;
+      }
+
+      // Default Master-Detail split: Day Rail on left, Selected Day's Rich Cards on right
+      if (!model.days.length) {
+        el(bodyHost, "div", "未找到按天日程记录。", "panel empty-box");
+        return;
+      }
+      const grid = el(bodyHost, "div", null, "timeline-grid");
+      const rail = el(grid, "aside", null, "day-rail");
+      const detail = el(grid, "div", null, "cards-stack");
+      const railItems = new Map();
+
+      function selectDay(stepNum) {
+        selectedStep = stepNum;
+        for (const [sn, node] of railItems) node.classList.toggle("active", sn === stepNum);
+        detail.replaceChildren();
+        const d = model.days.find(x => x.stepNumber === stepNum) || model.days[0];
+        if (!d) return;
+
+        // Action bar to jump to Deck Snapshot for this day
+        const snapIdx = model.deckSnapshots.findIndex(s => s.stepNumber === d.stepNumber);
+        if (snapIdx >= 0) {
+          const bar = el(detail, "div", null, "section-head");
+          el(bar, "h2", `第 ${d.stepNumber} 步详情 · ${d.actionLabel}`);
+          const sb = el(bar, "button", `查看本步牌组快照 (${d.deckSummary?.total ?? "?"} 张) →`, "btn sm");
+          sb.type = "button";
+          sb.onclick = () => jumpToTab("deck", snapIdx);
+        }
+
+        for (const item of d.cards) {
+          renderCardItem(detail, item, model, (exKey) => jumpToTab("exams", exKey));
+        }
+      }
+
+      for (const d of model.days) {
+        const item = el(rail, "div", null, "day-item" + (d.stepNumber === selectedStep ? " active" : ""));
+        railItems.set(d.stepNumber, item);
+        const left = el(item, "div", null, "day-num-col");
+        el(left, "div", `S${d.stepNumber}`, "day-step-num");
+        if (d.week && d.day) el(left, "div", `${d.week}W${d.day}D`, "day-wd");
+
+        const right = el(item, "div", null, "day-main-col");
+        const actRow = el(right, "div", null, "day-act-row");
+        el(actRow, "div", d.actionLabel, "day-act-name");
+        if (d.hasIssue) el(actRow, "span", "!", "pill bad");
+
+        const st = el(right, "div", null, "day-mini-stats");
+        el(st, "span", `Vo ${fmtInt(d.before?.vocal)}`);
+        el(st, "span", `Da ${fmtInt(d.before?.dance)}`);
+        el(st, "span", `Vi ${fmtInt(d.before?.visual)}`);
+        el(st, "span", `体 ${fmtInt(d.before?.stamina)}`);
+        el(st, "span", `PP ${fmtInt(d.before?.producePoint)}`);
+
+        const tags = el(right, "div", null, "day-tags");
+        if (d.hasDecision) el(tags, "span", "选卡", "mini-tag");
+        if (d.hasShop) el(tags, "span", "商店/改造", "mini-tag");
+        if (d.hasEvent) el(tags, "span", "事件/饮料", "mini-tag");
+        if (d.hasExam) el(tags, "span", "考试", "mini-tag");
+        if (d.deckSummary) el(tags, "span", `牌 ${d.deckSummary.total}`, "mini-tag");
+
+        item.onclick = () => selectDay(d.stepNumber);
+      }
+
+      selectDay(selectedStep != null ? selectedStep : model.days[0].stepNumber);
+    }
+
+    renderTimelineBody();
+
+    // Collapsible full raw produce stream at bottom for deep debugging
+    if (model.log.length) {
+      const rawWrap = el(host, "div");
+      rawWrap.style.marginTop = "14px";
+      rawJsonDetails(rawWrap, `查看完整培育事件流 (${model.log.length} 条 produce.jsonl)`, model.log);
+    }
+  }
+
+  function renderActiveTab() {
+    tabContent.replaceChildren();
+    if (activeTab === "timeline") renderTimelineTab(tabContent);
+    else if (activeTab === "exams") renderExamsTab(tabContent, model, selectedExamKey);
+    else if (activeTab === "deck") renderDeckSnapshotTab(tabContent, model, selectedSnapIdx);
+    else if (activeTab === "issues") renderIssuesTab(tabContent, model);
+  }
+
+  renderTabs();
+  renderActiveTab();
+}
+
+/* ==================== Local File & Drag-Drop Loaders ==================== */
+const ACCEPTED_KEY_RE = /^(manifest\.json|produce\.jsonl|exams\/[^/]+\.jsonl|mismatches\/[^/]+\.json)$/;
+
+async function loadFromFileList(fileList, isBundle) {
+  try {
+    statusLine.textContent = "正在本地解析日志…";
+    let files = {};
+    let steps = [];
+    if (isBundle) {
+      const bundle = JSON.parse(await fileList[0].text());
+      files = bundle.capture || {};
+      steps = bundle.steps || [];
+    } else {
+      const items = Array.from(fileList);
+      for (const item of items) {
+        const rel = item.webkitRelativePath || item._relPath || item.name;
+        const parts = rel.replace(/^\/+/, "").split("/");
+        const key = parts.length > 1 ? parts.slice(1).join("/") : parts[0];
+        if (!ACCEPTED_KEY_RE.test(key)) continue;
+        files[key] = key.endsWith(".jsonl") ? parseLines(await item.text()) : JSON.parse(await item.text());
+      }
+      if (!files["manifest.json"]) {
+        const old = items.find(f => {
+          const rel = f.webkitRelativePath || f._relPath || f.name;
+          return f.name === "steps.jsonl" && rel.replace(/^\/+/, "").split("/").length <= 2;
+        });
+        if (old) steps = parseLines(await old.text());
+      }
+    }
+    show(files, steps, null);
+  } catch (err) {
+    statusLine.textContent = "读取失败：" + (err?.message || String(err));
+  }
+}
+
+for (const id of ["folder", "folder2"]) {
+  const inp = document.getElementById(id);
+  if (inp) inp.onchange = async () => { if (inp.files?.length) await loadFromFileList(inp.files, false); inp.value = ""; };
+}
+for (const id of ["bundle", "bundle2"]) {
+  const inp = document.getElementById(id);
+  if (inp) inp.onchange = async () => { if (inp.files?.length) await loadFromFileList(inp.files, true); inp.value = ""; };
+}
+
+async function readEntryFiles(entry, prefix = "") {
+  if (entry.isFile) {
+    return new Promise((resolve, reject) => {
+      entry.file(f => {
+        f._relPath = prefix ? `${prefix}/${f.name}` : f.name;
+        resolve([f]);
+      }, reject);
+    });
+  }
+  if (entry.isDirectory) {
+    const reader = entry.createReader();
+    const out = [];
+    const readBatch = () => new Promise((resolve, reject) => reader.readEntries(resolve, reject));
+    while (true) {
+      const batch = await readBatch();
+      if (!batch.length) break;
+      for (const child of batch) {
+        const sub = await readEntryFiles(child, prefix ? `${prefix}/${entry.name}` : entry.name);
+        out.push(...sub);
+      }
+    }
+    return out;
+  }
+  return [];
+}
+
+let dragDepth = 0;
+window.addEventListener("dragenter", (e) => {
+  e.preventDefault();
+  dragDepth++;
+  dropOverlay.classList.add("show");
+});
+window.addEventListener("dragover", (e) => e.preventDefault());
+window.addEventListener("dragleave", (e) => {
+  e.preventDefault();
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (dragDepth === 0) dropOverlay.classList.remove("show");
+});
+window.addEventListener("drop", async (e) => {
+  e.preventDefault();
+  dragDepth = 0;
+  dropOverlay.classList.remove("show");
+  const items = e.dataTransfer?.items;
+  if (items && items.length && typeof items[0].webkitGetAsEntry === "function") {
+    const entries = Array.from(items).map(it => it.webkitGetAsEntry()).filter(Boolean);
+    if (entries.length === 1 && entries[0].isFile && entries[0].name.endsWith(".json")) {
+      const fs = await readEntryFiles(entries[0]);
+      await loadFromFileList(fs, true);
+      return;
+    }
+    const collected = [];
+    for (const en of entries) collected.push(...(await readEntryFiles(en)));
+    if (collected.length) {
+      await loadFromFileList(collected, false);
+      return;
+    }
+  }
+  if (e.dataTransfer?.files?.length) {
+    const first = e.dataTransfer.files[0];
+    await loadFromFileList(e.dataTransfer.files, e.dataTransfer.files.length === 1 && first.name.endsWith(".json"));
+  }
+});
+
+function bootEmbedded(files, steps, embeddedMaster) {
+  try {
+    show(files, steps, embeddedMaster);
+  } catch (err) {
+    const msg = err?.message || String(err);
+    statusLine.textContent = "加载失败：" + msg;
+    appRoot.replaceChildren();
+    const box = el(appRoot, "section", null, "panel");
+    el(box, "div", "无法展示内嵌运行数据", "callout-title");
+    el(box, "p", msg, "sub");
+  }
+}
+
+/*__EMBEDDED_RUN__*/
 </script>
+</body>
 </html>
