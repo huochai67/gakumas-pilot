@@ -1017,7 +1017,7 @@ dependencies = [
 [[package]]
 name = "engine-deck"
 version = "0.2.0"
-source = "git+https://github.com/huochai67/gakumas-deck.git?branch=main#515a82e1f80165c0822b363399e0570d9c0a8134"
+source = "git+https://github.com/huochai67/gakumas-deck.git?branch=main#ba817e0de3c31734b3ea6a33528d663ffb9b3713"
 dependencies = [
  "engine-core",
  "rayon",
