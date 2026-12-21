@@ -44,6 +44,25 @@ function M.build_solve_opts(ex, cfg, args)
         if (tonumber(cfg.midtermTargetScore) or 0) > 0 then
             target_score = tonumber(cfg.midtermTargetScore)
         end
+        -- H.I.F Main (`produce-008`) Round 1 -> Round 2 drink conservation:
+        -- Round 1's steep 10-permil rating band ends at 700k while Round 2 has
+        -- an 8-permil band up to 1.5M. Even if midtermUseDrinks=true, conserve
+        -- at least 2 drinks for Round 2 once Round 1 score is safe or before final turns.
+        if use_drinks and ex.produceId == "produce-008"
+            and cfg.hifRound1ConserveDrinks ~= false and args.useDrinks == nil then
+            local usable = 0
+            for _, d in ipairs(ex.drinks or {}) do
+                if type(d) == "table" and tostring(d.id or "") ~= "" and d.canUse ~= false then
+                    usable = usable + 1
+                end
+            end
+            local score = tonumber(ex.score) or 0
+            local turn = tonumber(ex.currentTurn) or 1
+            local limit = tonumber(ex.limitTurn) or 12
+            if score >= 700000 or (usable <= 2 and (score >= 300000 or turn < limit - 1)) then
+                use_drinks = false
+            end
+        end
     end
 
     if args.targetScore ~= nil then

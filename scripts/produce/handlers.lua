@@ -102,11 +102,27 @@ function M.handle_custom_item(trace, layer)
 end
 
 local DEFAULT_DRINK_RARITY_SCORE = {
-    Ssr = 400,
-    Sr = 260,
-    R = 130,
-    N = 40,
+    Ssr = 135,
+    Sr = 115,
+    R = 75,
+    N = 35,
 }
+
+local DRINK_DUP_PENALTY = { 0, -35, -110, -180 }
+
+local function drink_duplicate_penalty(prevCount)
+    local n = math.max(0, math.floor(tonumber(prevCount) or 0))
+    if n == 0 then return 0 end
+    if n == 1 then return DRINK_DUP_PENALTY[2] end
+    if n == 2 then return DRINK_DUP_PENALTY[3] end
+    return DRINK_DUP_PENALTY[4]
+end
+
+local function mentions_trouble_penalty(text)
+    if type(text) ~= "string" or text == "" then return false end
+    local cleaned = text:gsub("トラブルカード以外", "")
+    return cleaned:find("トラブル", 1, true) ~= nil
+end
 
 local function normalize_rarity(raw)
     local s = string.lower(tostring(raw or ""))
@@ -118,85 +134,140 @@ local function normalize_rarity(raw)
     return ""
 end
 
---- Score a produce drink by rarity tier (Ssr > Sr > R > N) plus bounded effect tie-breakers [-10, +70].
+--- Score a produce drink by mechanical role (ScoreMult / ExtraTurn / ExtraPlay /
+--- CardCreate / Draw / StaminaReduce / low-HP Stamina / scaling buffs) plus a
+--- compressed rarity base (zero hardcoded drink IDs or names).
 function M.score_drink(drink, cfg, ps)
     local rarityTable = (cfg and cfg.drinkRarityScore) or DEFAULT_DRINK_RARITY_SCORE
     local rawRarity = drink and drink.rarity or ""
     local norm = normalize_rarity(rawRarity)
-    local tierScore = rarityTable[norm] or rarityTable[rawRarity] or DEFAULT_DRINK_RARITY_SCORE[norm] or 20
+    local tierScore = rarityTable[norm] or rarityTable[rawRarity] or DEFAULT_DRINK_RARITY_SCORE[norm] or 25
 
-    local text = tostring((drink and drink.name) or "") .. " " .. tostring((drink and drink.description) or "")
+    local desc = tostring((drink and drink.description) or "")
     local bonus = 0
+    local hasStrongMech = false
 
-    -- Extra play / action
-    if text:find("スキルカード使用数追加", 1, true)
-        or text:find("使用数追加", 1, true)
-        or text:find("再行動", 1, true) then
-        bonus = bonus + 28
+    -- Score multiplier / lesson value multiple (highest Top-10% human correlation)
+    if desc:find("スコア上昇量増加", 1, true)
+        or desc:find("パラメータ上昇量増加", 1, true)
+        or desc:find("スコア上昇量", 1, true)
+        or desc:find("上昇量増加", 1, true)
+        or (desc:find("スコア", 1, true) and (desc:find("倍", 1, true) or desc:find("%%"))) then
+        bonus = bonus + 115
+        hasStrongMech = true
     end
-    -- Draw / search / generate / upgrade
-    if text:find("引く", 1, true)
-        or text:find("ドロー", 1, true)
-        or text:find("手札", 1, true)
-        or text:find("生成", 1, true)
-        or text:find("強化", 1, true) then
-        bonus = bonus + 18
+    -- Extra turn
+    if desc:find("ターン追加", 1, true)
+        or desc:find("ターン延長", 1, true)
+        or (desc:find("ターンを", 1, true) and desc:find("増やす", 1, true)) then
+        bonus = bonus + 110
+        hasStrongMech = true
+    end
+    -- Extra play / play count buff / re-action
+    if desc:find("スキルカード使用数追加", 1, true)
+        or desc:find("使用数追加", 1, true)
+        or desc:find("再行動", 1, true) then
+        bonus = bonus + 105
+        hasStrongMech = true
+    end
+    -- Card create / generate / add to hand
+    if desc:find("生成", 1, true)
+        or desc:find("手札に加え", 1, true)
+        or desc:find("スキルカードを獲得", 1, true) then
+        bonus = bonus + 75
+        hasStrongMech = true
+    end
+    -- Draw / search
+    if desc:find("引く", 1, true)
+        or desc:find("ドロー", 1, true)
+        or desc:find("山札から", 1, true) then
+        bonus = bonus + 70
+        hasStrongMech = true
     end
     -- Cost 0 / stamina consumption reduction
-    if text:find("消費体力0", 1, true)
-        or text:find("消費体力減少", 1, true)
-        or text:find("消費体力半減", 1, true) then
-        bonus = bonus + 16
+    if desc:find("消費体力0", 1, true)
+        or desc:find("消費体力減少", 1, true)
+        or desc:find("消費体力半減", 1, true)
+        or desc:find("消費体力を", 1, true) then
+        bonus = bonus + 60
+        hasStrongMech = true
     end
-    -- Score / parameter / stance / buff
-    if text:find("スコア", 1, true)
-        or text:find("パラメータ", 1, true)
-        or text:find("絶好調", 1, true)
-        or text:find("好調", 1, true)
-        or text:find("集中", 1, true)
-        or text:find("好印象", 1, true)
-        or text:find("やる気", 1, true)
-        or text:find("全力", 1, true) then
-        bonus = bonus + 14
-    end
-    -- Stamina recovery (more valuable when stamina is below 50%)
-    if text:find("体力回復", 1, true) or text:find("体力を回復", 1, true) then
+    -- Stamina recovery (scales strongly when HP is low; modest when healthy)
+    if desc:find("体力回復", 1, true)
+        or desc:find("体力を回復", 1, true)
+        or (desc:find("体力", 1, true) and desc:find("回復", 1, true)) then
         local ratio = 1.0
         if ps and ps.stamina and ps.maxStamina and ps.maxStamina > 0 then
             ratio = ps.stamina / ps.maxStamina
         end
-        bonus = bonus + (ratio < 0.5 and 24 or 10)
+        if ratio < 0.45 then
+            bonus = bonus + 95
+        elseif ratio < 0.60 then
+            bonus = bonus + 50
+        else
+            bonus = bonus + 22
+        end
+        hasStrongMech = true
+    end
+    -- High-scaling stance / archetype multipliers
+    if desc:find("絶好調", 1, true)
+        or desc:find("全力", 1, true)
+        or desc:find("熱意", 1, true)
+        or desc:find("指針", 1, true)
+        or desc:find("強気", 1, true)
+        or desc:find("温存", 1, true) then
+        bonus = bonus + 45
+        hasStrongMech = true
+    end
+    -- Core archetype buffs / block
+    if desc:find("好調", 1, true)
+        or desc:find("集中", 1, true)
+        or desc:find("好印象", 1, true)
+        or desc:find("やる気", 1, true)
+        or desc:find("元気", 1, true) then
+        bonus = bonus + 30
+        hasStrongMech = true
+    end
+    -- In-exam card upgrade
+    if desc:find("強化", 1, true) then
+        bonus = bonus + 35
+        hasStrongMech = true
+    end
+    -- Generic flat score/parameter-only drinks get a small bonus so weak stat SSRs
+    -- never displace mechanical SR/R tempo drinks.
+    if not hasStrongMech and (desc:find("スコア", 1, true) or desc:find("パラメータ", 1, true)) then
+        bonus = bonus + 10
     end
     -- Plan-specific drinks (Sense / Logic / Anomaly) over Common
     local pt = tostring((drink and (drink.planType or drink.drinkPlanType)) or "")
     if pt == "Sense" or pt == "Logic" or pt == "Anomaly" then
-        bonus = bonus + 6
+        bonus = bonus + 10
+    end
+    if mentions_trouble_penalty(desc) then
+        bonus = bonus - 25
     end
 
-    if bonus < -10 then bonus = -10 end
-    if bonus > 70 then bonus = 70 end
     return tierScore + bonus
 end
 
 --- Pure helper: pick `discardCount` lowest-quality drink slots to discard.
+--- Applies strong duplicate decay (2nd: -35, 3rd: -110, 4th+: -180) so duplicate
+--- weak SSRs are discarded before distinct high-EV mechanical drinks.
 --- Returns `discardSlots` (array of 0-based `slot`), `discardedItems`, `keptItems`.
 function M.pick_drinks_to_discard(items, discardCount, cfg, ps)
     items = items or {}
     local count = math.max(0, math.min(#items, math.floor(discardCount or 0)))
 
-    local seenById = {}
+    local seenByKey = {}
     local scored = {}
     for i, it in ipairs(items) do
         local sc = M.score_drink(it, cfg, ps)
-        local id = tostring(it.id or "")
-        if id ~= "" then
-            local norm = normalize_rarity(it.rarity)
-            local dupKey = norm .. "|" .. id
-            local prev = seenById[dupKey] or 0
-            if prev >= 1 then
-                sc = sc - 5
-            end
-            seenById[dupKey] = prev + 1
+        local key = tostring(it.id or "")
+        if key == "" then key = tostring(it.name or "") end
+        if key ~= "" then
+            local prev = seenByKey[key] or 0
+            sc = sc + drink_duplicate_penalty(prev)
+            seenByKey[key] = prev + 1
         end
         scored[#scored + 1] = {
             slot = (it.slot ~= nil) and it.slot or (i - 1),
@@ -321,14 +392,33 @@ local function min_held_drink_score(ps, cfg)
     if not ps or type(ps.drinks) ~= "table" or #ps.drinks == 0 then
         return nil
     end
+    local seen = {}
     local minScore = nil
     for _, d in ipairs(ps.drinks) do
         local sc = M.score_drink(d, cfg, ps)
+        local key = tostring(d.id or "")
+        if key == "" then key = tostring(d.name or "") end
+        if key ~= "" then
+            local prev = seen[key] or 0
+            sc = sc + drink_duplicate_penalty(prev)
+            seen[key] = prev + 1
+        end
         if minScore == nil or sc < minScore then
             minScore = sc
         end
     end
     return minScore
+end
+
+local function count_held_drink_copies(ps, drinkId)
+    if not ps or type(ps.drinks) ~= "table" or type(drinkId) ~= "string" or drinkId == "" then
+        return 0
+    end
+    local count = 0
+    for _, d in ipairs(ps.drinks) do
+        if d.id == drinkId then count = count + 1 end
+    end
+    return count
 end
 
 local function score_reward(r, cfg, drinkLimitWarning, ps)
@@ -341,17 +431,19 @@ local function score_reward(r, cfg, drinkLimitWarning, ps)
     if rt:find("Drink") then
         local rawDrinkRarity = (r.drinkRarity and r.drinkRarity ~= "") and r.drinkRarity or (r.cardRarity or "")
         local normDrinkRarity = normalize_rarity(rawDrinkRarity)
+        local drinkId = r.drinkId or r.id or ""
         local drinkObj = {
-            id = r.drinkId or r.id or "",
+            id = drinkId,
             name = r.name or "",
             rarity = rawDrinkRarity,
             planType = r.drinkPlanType or "",
             description = desc,
         }
         local offeredDrinkScore = M.score_drink(drinkObj, cfg, ps)
+            + drink_duplicate_penalty(count_held_drink_copies(ps, drinkId))
         if normDrinkRarity ~= "" then
-            -- Scale drink quality onto the reward scale (Ssr ~56-65, Sr ~36-46, R ~18-28, N ~6-15)
-            score = score + offeredDrinkScore * 0.14
+            -- Map mechanical drink quality (~45..300) onto the reward scale (~10..65)
+            score = score + offeredDrinkScore * 0.22
         else
             score = score + (cfg.drinkBaseScore or 22) + 10
         end
@@ -382,8 +474,8 @@ local function score_reward(r, cfg, drinkLimitWarning, ps)
     if r.isNew then score = score + (cfg.preferNewBonus or 5) end
     if (r.addParameter or 0) > 0 then score = score + math.min(25, r.addParameter * 0.4) end
 
-    -- Avoid trouble/negative descriptions
-    if desc:find("トラブル") then score = score - 50 end
+    -- Avoid trouble/negative descriptions (never penalize "トラブルカード以外")
+    if mentions_trouble_penalty(desc) then score = score - 50 end
 
     return score
 end
@@ -1040,6 +1132,7 @@ local examRoot = "ScreenCanvas/ContentArea/"
 local rewardRoot = examRoot .. "RewardPanel/"
 
 local function active_path(name, path)
+    if not (pilot.read and pilot.read.find) then return nil end
     local res = pilot.read.find({ pattern = name })
     for _, node in ipairs(res and res.matches or {}) do
         if node.active and (node.path == path
@@ -1049,18 +1142,29 @@ local function active_path(name, path)
     end
 end
 
+local function difference_layer(st)
+    if not st or st.loading or st.errorSheetActive then return nil end
+    local top = st.topLayer
+    if not st.layersActive and (not top or top == "" or top == "(none)") then
+        return "(none)"
+    end
+    if st.layersActive and top == "ProduceCustomizeCardSelectorOverlayPresenter" then
+        return top
+    end
+    return nil
+end
+
 local function difference_foreground(st, screen)
     return st.screen == screen and (screen == "ScheduleEvent" or screen == "RemainActivateEffect"
         or screen == "ScheduleCustomize" or screen == "ScheduleShop" or screen == "ScheduleInterval"
         or screen == "ScheduleOpenLesson" or screen == "ScheduleLesson" or screen == "ScheduleSelfLesson"
         or screen == "SchedulePresent" or screen == "ScheduleBusiness" or screen == "ExamResult")
-        and not st.loading and not st.layersActive and not st.errorSheetActive
-        and (not st.topLayer or st.topLayer == "" or st.topLayer == "(none)")
+        and difference_layer(st) ~= nil
 end
 
-local function dismiss_difference(path, pointer)
+local function dismiss_difference(path, pointer, expectedLayer)
     local action = pointer and pilot.act.click_path or pilot.act.invoke_callback
-    local out = action({ path = path, expectedLayer = "(none)" })
+    local out = action({ path = path, expectedLayer = expectedLayer or "(none)" })
     local reply = tostring(out and out.message or "")
     pilot.log("[produce] card result " .. path .. " -> " .. reply)
     return reply
@@ -1097,8 +1201,10 @@ function M.handle_card_change(st)
         end
         local path = overlay and dialogButton or button
         if not overlay and sentScreen then goto wait end
-        if not difference_foreground(pilot.state(), screen) then return true end
-        reply = dismiss_difference(path, pointer == path or (not overlay and not disabledDialog))
+        local live = pilot.state()
+        local expectedLayer = difference_layer(live)
+        if not difference_foreground(live, screen) or not expectedLayer then return true end
+        reply = dismiss_difference(path, pointer == path or (not overlay and not disabledDialog), expectedLayer)
         if reply:find("^blocked:") then
             -- Unity still lists a disabled overlay in FindMatches. The
             -- underlying result has a separate, independently guarded button.
@@ -1269,8 +1375,9 @@ function M.handle_event(ev, ps, cfg)
             local netPP = ppGain - ppCost
             local statGain = c.statGain or 0
 
-            -- Strongly avoid trouble cards or risky low-probability choices
-            if badge:find("トラブル") or desc:find("トラブル") then score = score - 60 end
+            -- Strongly avoid trouble cards or risky low-probability choices.
+            -- Never penalize Card-Change descriptions like "トラブルカード以外のスキルカード...".
+            if badge:find("トラブル", 1, true) or mentions_trouble_penalty(desc) then score = score - 60 end
             if c.alwaysSuccessful == false and (c.successProbabilityPermyriad or 10000) < 7000 then
                 score = score - 25
             end
@@ -1407,6 +1514,54 @@ local function is_shop_service_type(rt)
     return rt:find("Upgrade") ~= nil or rt:find("Delete") ~= nil or rt:find("Change") ~= nil
 end
 
+local function is_shop_customize_item(it)
+    local rt = tostring(it and it.resourceType or "")
+    return rt:find("Customize", 1, true) ~= nil or (it and it.slotCategory == "card_customize")
+end
+
+local function is_shop_stamina_item(it)
+    local rt = tostring(it and it.resourceType or "")
+    return rt == "Stamina" or rt:find("Stamina", 1, true) ~= nil or (it and it.slotCategory == "recover_stamina")
+end
+
+local function is_shop_confirm_layer(top)
+    return type(top) == "string" and (
+        top:find("ShopConfirm", 1, true) ~= nil
+        or top == "ProduceStaminaRecoverSheetPresenter"
+        or top:find("IntervalConfirm", 1, true) ~= nil
+        or top:find("RecoverStaminaConfirm", 1, true) ~= nil
+    )
+end
+
+local function find_shop_slot(shop, idx)
+    for _, it in ipairs((shop and shop.items) or {}) do
+        if it.index == idx then return it end
+    end
+    return nil
+end
+
+local function clone_shop_excluding_disabled(curShop, disabledIndices, drinksBlocked)
+    if not next(disabledIndices) and not drinksBlocked then
+        return curShop
+    end
+    local copy = {}
+    for k, v in pairs(curShop) do copy[k] = v end
+    local items = {}
+    for i, it in ipairs(curShop.items or {}) do
+        local rt = tostring(it.resourceType or "")
+        if disabledIndices[it.index] or (drinksBlocked and rt:find("Drink", 1, true) ~= nil) then
+            local c = {}
+            for k, v in pairs(it) do c[k] = v end
+            c.canBuy = false
+            items[i] = c
+        else
+            items[i] = it
+        end
+    end
+    copy.items = items
+    return copy
+end
+
 local function is_shop_item_buyable(it)
     if type(it) ~= "table" or it.purchased or it.locked or it.isExclude == true or it.canBuy == false then
         return false
@@ -1530,11 +1685,14 @@ function M.handle_shop(shop, cfg, ps, trace)
 
     local solverMode = cfg.useDeckSolver and pilot.solver and pilot.solver.choose_deck_mutation
         and supported_deck_scenario(ps)
-    local maxPasses = solverMode and (8 + maxRefreshes * 4) or (1 + maxRefreshes)
+    local maxPasses = solverMode and (10 + maxRefreshes * 4) or (4 + maxRefreshes)
     local curShop = shop
     local curPs = ps
     local prevPP
+    local lastBuyMeta
     local drinksBlocked = false
+    local disabledIndices = {}
+    local disabledReplans = 0
 
     for pass = 1, maxPasses do
         if pass > 1 then
@@ -1548,12 +1706,31 @@ function M.handle_shop(shop, cfg, ps, trace)
             if stCheck.errorSheetActive or stCheck.layersActive
                 or not nextShop or not nextShop.shopScreenOpen
                 or not same_step(ps, nextPs)
-                or type(nextShop.producePoint) ~= "number"
-                or nextShop.producePoint >= prevPP then
+                or type(nextShop.producePoint) ~= "number" then
+                break
+            end
+            local progressed = false
+            if lastBuyMeta and lastBuyMeta.kind == "disabled_replan" then
+                progressed = nextShop.producePoint == prevPP
+            elseif lastBuyMeta and lastBuyMeta.price == 0 then
+                -- Free 0-PP services (e.g. Interval #9 CardCustomize) do not reduce PP;
+                -- verify strict slot progress (remainCount drop, purchased, or canBuy=false).
+                local afterSlot = find_shop_slot(nextShop, lastBuyMeta.index)
+                progressed = (nextShop.producePoint < prevPP)
+                    or (afterSlot == nil)
+                    or (afterSlot.purchased == true)
+                    or (afterSlot.canBuy == false)
+                    or (type(lastBuyMeta.remainCount) == "number" and type(afterSlot.remainCount) == "number"
+                        and afterSlot.remainCount < lastBuyMeta.remainCount)
+            else
+                progressed = nextShop.producePoint < prevPP
+            end
+            if not progressed then
                 break
             end
             curShop = nextShop
             curPs = nextPs
+            lastBuyMeta = nil
         end
 
         local pp = curShop.producePoint or 0
@@ -1568,7 +1745,7 @@ function M.handle_shop(shop, cfg, ps, trace)
         local minHeldDrink = isDrinkFull and min_held_drink_score(curPs, cfg) or nil
 
         local shopPs = curPs
-        local solverChoices, solverShopRes, postSolveShop
+        local solverChoices, solverEvaluated, solverShopRes, postSolveShop
         if solverMode then
             if not has_deck_forecast(shopPs) and pilot.read and pilot.read.produce_state then
                 local hasAffordableDeckOpt = false
@@ -1577,8 +1754,10 @@ function M.handle_shop(shop, cfg, ps, trace)
                     local price = it.price or 999999
                     local deckOpt = (rt:find("ProduceCard") ~= nil and not is_shop_service_type(rt))
                         or is_shop_service_type(rt)
-                    if deckOpt and is_shop_item_buyable(it)
-                        and price > 0 and price <= (pp - reservePP) then
+                        or is_shop_customize_item(it)
+                        or rt:find("Drink", 1, true) ~= nil
+                    if deckOpt and is_shop_item_buyable(it) and not disabledIndices[it.index]
+                        and ((price == 0) or (price > 0 and price <= (pp - reservePP))) then
                         hasAffordableDeckOpt = true
                         break
                     end
@@ -1600,10 +1779,11 @@ function M.handle_shop(shop, cfg, ps, trace)
                 end
             end
             if has_deck_forecast(shopPs) then
+                local solverShop = clone_shop_excluding_disabled(curShop, disabledIndices, drinksBlocked)
                 local okShop, resShop = pcall(pilot.solver.choose_deck_mutation, {
                     kind = "shop",
                     state = shopPs,
-                    shop = curShop,
+                    shop = solverShop,
                     reservePP = reservePP,
                     includeServices = true,
                     refreshCount = refreshCount,
@@ -1626,22 +1806,28 @@ function M.handle_shop(shop, cfg, ps, trace)
                     end
                     if row then row.mean = resShop end
                     solverChoices = {}
+                    solverEvaluated = {}
                     local skipUtil = (resShop.skip and resShop.skip.utility) or 0
                     local skipRaw = (resShop.skip and resShop.skip.rawMean) or -1e18
-                    if resShop.action == "buy" then
-                        for rankIdx, r in ipairs(resShop.rankings or {}) do
+                    for rankIdx, r in ipairs(resShop.rankings or {}) do
+                        if type(r.index) == "number" then
+                            solverEvaluated[r.index] = true
                             local u = r.utility or -1e9
-                            local beatsSkip = (u > skipUtil)
+                            local beatsSkip = (resShop.action == "buy") and (
+                                (u > skipUtil)
                                 or (u == skipUtil and (r.rawMean or -1e18) > skipRaw)
-                            if type(r.index) == "number" and beatsSkip then
-                                -- Map solver rank above Skip onto the shop priority scale (competes with SSR drinks ~400-470)
-                                local bonus = math.max(0, 120 - (rankIdx - 1) * 20)
-                                solverChoices[r.index] = 360 + bonus
+                            )
+                            if beatsSkip then
+                                -- Preserve true solver utility ordering directly above Skip
+                                -- (unified across cards, drinks, upgrades, deletes, changes, customizes).
+                                local delta = u - skipUtil
+                                solverChoices[r.index] = 10000 + delta + math.max(0, 1 - (rankIdx - 1) * 1e-4)
                             end
                         end
-                        if type(resShop.index) == "number" and solverChoices[resShop.index] == nil then
-                            solverChoices[resShop.index] = 480
-                        end
+                    end
+                    if resShop.action == "buy" and type(resShop.index) == "number" and solverChoices[resShop.index] == nil then
+                        solverChoices[resShop.index] = 10001
+                        solverEvaluated[resShop.index] = true
                     end
                     local idxLabel = (type(resShop.index) == "number") and tostring(resShop.index) or "none"
                     pilot.log(string.format("[produce.shop] solver pass=%d action=%s idx=%s reserve=%d (samples=%d, %.0fms)",
@@ -1652,45 +1838,74 @@ function M.handle_shop(shop, cfg, ps, trace)
             end
         end
 
+        local curStamina = tonumber(shopPs and shopPs.stamina)
+        local curMaxStamina = tonumber(shopPs and shopPs.maxStamina)
+        local needsStamina = curStamina ~= nil and curMaxStamina ~= nil and curMaxStamina > 0
+            and curStamina < (curMaxStamina - 4)
+
         local candidates = {}
         for _, it in ipairs(items) do
             local rt = tostring(it.resourceType or "")
             local isService = is_shop_service_type(rt)
-            local isCard = rt:find("ProduceCard") ~= nil and not isService and rt:find("Customize") == nil
-            local isDrink = rt:find("ProduceDrink") ~= nil
-            local eligible = isCard or isDrink or (solverChoices ~= nil and isService)
-            if eligible and is_shop_item_buyable(it) then
+            local isCustomize = is_shop_customize_item(it)
+            local isStamina = is_shop_stamina_item(it)
+            local isCard = rt:find("ProduceCard") ~= nil and not isService and not isCustomize
+            local isDrink = rt:find("ProduceDrink") ~= nil or (rt:find("Drink", 1, true) ~= nil and not isCard)
+            local eligible = isCard or isDrink or isCustomize or isStamina or (solverChoices ~= nil and isService)
+            if eligible and is_shop_item_buyable(it) and not disabledIndices[it.index] then
                 local price = it.price or 999999
                 local want = false
                 local priority = 0
-                if price > 0 and price <= (pp - reservePP) then
+                if isCustomize and price == 0 then
+                    -- Free 0-PP ScheduleInterval #9 CardCustomize: always use!
+                    want = true
+                    priority = 100000
+                elseif isStamina and needsStamina and price >= 0 and price <= pp then
+                    -- ScheduleInterval #10 Stamina recovery when HP < maxStamina - 4.
+                    want = true
+                    priority = 90000 + (curMaxStamina - curStamina) * 10
+                elseif (price == 0) or (price > 0 and price <= (pp - reservePP)) then
                     if isDrink then
-                        local normRarity = normalize_rarity(it.rarity)
-                        local drinkObj = {
-                            id = it.resourceId or "",
-                            name = it.name or "",
-                            rarity = it.rarity or "",
-                            planType = it.planType or "",
-                            description = it.description or "",
-                        }
-                        local itemDrinkScore = M.score_drink(drinkObj, cfg, shopPs)
-                        local ssrCap = lastShop and math.huge or (pp >= 260 and 220 or 140)
-                        local srCap = lastShop and 180 or (pp >= 260 and 140 or 100)
-                        local priceOk = (normRarity == "Ssr" and price <= ssrCap)
-                            or (normRarity == "Sr" and price <= srCap)
-                            or (price <= 80)
-                            or (it.discount == true)
-                        if priceOk then
-                            if isDrinkFull and minHeldDrink ~= nil then
-                                if itemDrinkScore > minHeldDrink + 20 then
+                        local solverHandledDrinks = solverChoices ~= nil and (
+                            (solverShopRes and solverShopRes.drinksEvaluated == true)
+                            or (solverEvaluated and solverEvaluated[it.index] == true)
+                        )
+                        if solverHandledDrinks then
+                            local solverPri = solverChoices[it.index]
+                            if solverPri ~= nil then
+                                want = true
+                                priority = solverPri
+                            end
+                        else
+                            -- Heuristic fallback only when solver is inactive or did not evaluate drinks.
+                            local normRarity = normalize_rarity(it.rarity)
+                            local drinkObj = {
+                                id = it.resourceId or "",
+                                name = it.name or "",
+                                rarity = it.rarity or "",
+                                planType = it.planType or "",
+                                description = it.description or "",
+                            }
+                            local itemDrinkScore = M.score_drink(drinkObj, cfg, shopPs)
+                                + drink_duplicate_penalty(count_held_drink_copies(shopPs, it.resourceId))
+                            local ssrCap = lastShop and math.huge or (pp >= 260 and 220 or 140)
+                            local srCap = lastShop and 180 or (pp >= 260 and 140 or 100)
+                            local priceOk = (normRarity == "Ssr" and price <= ssrCap)
+                                or (normRarity == "Sr" and price <= srCap)
+                                or (price <= 80)
+                                or (it.discount == true)
+                            if priceOk then
+                                if isDrinkFull and minHeldDrink ~= nil then
+                                    if itemDrinkScore > minHeldDrink + 20 then
+                                        want = true
+                                    end
+                                else
                                     want = true
                                 end
-                            else
-                                want = true
                             end
+                            priority = itemDrinkScore + (it.discount and 20 or 0)
                         end
-                        priority = itemDrinkScore + (it.discount and 20 or 0)
-                    elseif isCard or isService then
+                    elseif isCard or isService or isCustomize then
                         if solverChoices ~= nil then
                             local solverPri = solverChoices[it.index]
                             if solverPri ~= nil then
@@ -1700,8 +1915,8 @@ function M.handle_shop(shop, cfg, ps, trace)
                         elseif isCard and (it.discount or ((it.upgradeCount or 0) > 0 and price <= 140)) then
                             want = true
                             local cardRarity = normalize_rarity(it.rarity)
-                            local rarityBonus = ((cfg.rarityScore and cfg.rarityScore[cardRarity]) or (cardRarity == "Legend" and 55) or 10) * 4
-                            priority = 160 + rarityBonus + (it.upgradeCount or 0) * 40 + (it.discount and 30 or 0)
+                            local rarityBonus = ((cfg.rarityScore and cfg.rarityScore[cardRarity]) or (cardRarity == "Legend" and 55) or 10) * 1.5
+                            priority = 60 + rarityBonus + (it.upgradeCount or 0) * 20 + (it.discount and 15 or 0)
                         end
                     end
                 end
@@ -1721,6 +1936,7 @@ function M.handle_shop(shop, cfg, ps, trace)
 
         local live = postSolveShop or curShop
         local boughtThisPass = false
+        local hadDisabledSkip = false
         local abortLoop = false
         for rank, cand in ipairs(candidates) do
             local it = cand.item
@@ -1728,7 +1944,12 @@ function M.handle_shop(shop, cfg, ps, trace)
             local rt = tostring(it.resourceType or "")
             local drink = rt:find("Drink", 1, true) ~= nil
             local service = is_shop_service_type(rt)
-            if price <= pp - reservePP and not (drink and drinksBlocked)
+            local customizeService = is_shop_customize_item(it)
+            local staminaItem = is_shop_stamina_item(it)
+            local canAffordLive = (price == 0)
+                or (staminaItem and price <= pp)
+                or (price <= pp - reservePP)
+            if canAffordLive and not (drink and drinksBlocked) and not disabledIndices[it.index]
                 and ((not postSolveShop and live == curShop) or still_offered(live, it)) then
                 pilot.log(string.format(
                     "[produce.shop] buying #%d (pos=%d) [%s] %s (%d PP)",
@@ -1757,19 +1978,24 @@ function M.handle_shop(shop, cfg, ps, trace)
                         abortLoop = true
                         break
                     end
+                    disabledIndices[it.index] = true
+                    hadDisabledSkip = true
                     if row and buyCount == 0 then row.decision = { action = "leave", reason = "not_purchased" } end
-                    if rank == #candidates then break end
                     if drink and isDrinkFull and msg:find("^SHOP_BUY_DISABLED:") then drinksBlocked = true end
                     live = pilot.read.produce_shop()
                     if not live or not live.shopScreenOpen or not live.producePoint or live.producePoint ~= pp then
                         abortLoop = true
                         break
                     end
+                    if rank == #candidates then break end
                     goto next_item
                 end
-                -- Wait for ShopConfirm sheet and/or card selector overlay (for CardUpgrade / CardDelete / CardChange).
-                local confirmed, handledSelector, idleAfterSelect, idleAfterConfirm = false, false, 0, 0
-                local waitTicks = service and 24 or 10
+                -- Wait for ShopConfirm sheet, ProduceStaminaRecoverSheetPresenter, card selector overlay,
+                -- or ProduceCustomizeCardSelectorOverlayPresenter / ScheduleCustomize (Interval #9).
+                local confirmed, handledSelector, idleAfterSelect, idleAfterConfirm, idleDirect = false, false, 0, 0, 0
+                local needsOverlay = service or customizeService
+                local waitTicks = customizeService and 45 or (service and 24 or 10)
+                local custProgress = {}
                 for _ = 1, waitTicks do
                     pilot.sleep(350)
                     local st = pilot.state()
@@ -1778,11 +2004,17 @@ function M.handle_shop(shop, cfg, ps, trace)
                         break
                     end
                     local top = tostring(st.topLayer or "")
-                    if st.layersActive and top:find("ShopConfirm") then
+                    if st.layersActive and is_shop_confirm_layer(top) then
                         if st.sheetReady ~= false then
                             pilot.sleep(250)
                             attempt.confirmRequested = true
-                            local cf = pilot.act.sheet_confirm({ expectedLayer = top })
+                            local cfParams = { expectedLayer = top }
+                            if top == "ProduceStaminaRecoverSheetPresenter" then
+                                cfParams.count = 1
+                                cfParams.expectedPrice = price
+                                cfParams.expectedPP = pp
+                            end
+                            local cf = pilot.act.sheet_confirm(cfParams)
                             local cfMsg = tostring(cf and cf.message or "")
                             attempt.confirmMessage = cfMsg
                             pilot.log("[produce.shop] confirm -> " .. cfMsg)
@@ -1792,7 +2024,7 @@ function M.handle_shop(shop, cfg, ps, trace)
                                 confirmed = true
                                 pilot.sleep(700)
                                 pcall(function() pilot.wait.loading_done(10000) end)
-                                if not service or handledSelector then break end
+                                if not needsOverlay or handledSelector then break end
                             elseif cfMsg:find("not ready", 1, true) == nil and cfMsg:find("blocked:", 1, true) == nil then
                                 abortLoop = true
                                 break
@@ -1816,8 +2048,52 @@ function M.handle_shop(shop, cfg, ps, trace)
                             pilot.sleep(500)
                             pcall(function() pilot.wait.loading_done(10000) end)
                         end
+                    elseif customizeService and ((st.layersActive and top == "ProduceCustomizeCardSelectorOverlayPresenter")
+                        or st.screen == "ScheduleCustomize") then
+                        local cards = pilot.read.produce_cards and pilot.read.produce_cards()
+                        if cards and (cards.overlayOpen or cards.customizeScreenOpen) then
+                            local okCust, custMsg = M.handle_customize(cards, custProgress, cfg, shopPs)
+                            attempt.customizeHandled = okCust
+                            attempt.customizeMessage = custMsg
+                            if okCust then
+                                handledSelector = true
+                                local didExecute = custMsg and (custMsg:find("^customize execute clicked")
+                                    or custMsg:find("^customize overlay execute requested"))
+                                if didExecute or (custMsg and custMsg:find("^customize go_next clicked")) then
+                                    pilot.sleep(500)
+                                    pcall(function() pilot.wait.loading_done(10000) end)
+                                end
+                                if didExecute then
+                                    -- Clear cached solver decisions and refresh deck state so a
+                                    -- multi-use overlay (remainCount = 2 -> 1) never evaluates stale cards.
+                                    custProgress.solvedCard = nil
+                                    custProgress.solvedCustomize = nil
+                                    M.handle_card_change(pilot.state())
+                                    if pilot.read and pilot.read.produce_state then
+                                        local okFresh, freshPs = pcall(pilot.read.produce_state, {
+                                            includeDeckContext = true, includeDeckForecast = true,
+                                        })
+                                        if okFresh and same_step(ps, freshPs) then
+                                            shopPs = freshPs
+                                        end
+                                    end
+                                end
+                            end
+                        elseif M.handle_card_change(st) then
+                            pilot.sleep(400)
+                            if pilot.read and pilot.read.produce_state then
+                                local okFresh, freshPs = pcall(pilot.read.produce_state, {
+                                    includeDeckContext = true, includeDeckForecast = true,
+                                })
+                                if okFresh and same_step(ps, freshPs) then
+                                    shopPs = freshPs
+                                end
+                            end
+                        end
+                    elseif needsOverlay and M.handle_card_change(st) then
+                        pilot.sleep(400)
                     elseif confirmed and not st.layersActive and not st.loading then
-                        if not service or handledSelector then
+                        if not needsOverlay or handledSelector then
                             break
                         end
                         idleAfterConfirm = idleAfterConfirm + 1
@@ -1829,10 +2105,26 @@ function M.handle_shop(shop, cfg, ps, trace)
                     elseif handledSelector and not st.layersActive and not st.loading then
                         idleAfterSelect = idleAfterSelect + 1
                         local postShop = pilot.read.produce_shop and pilot.read.produce_shop()
-                        if (postShop and type(postShop.producePoint) == "number" and postShop.producePoint < pp)
+                        local afterSlot = find_shop_slot(postShop, it.index)
+                        local freeProgressed = price == 0 and (
+                            afterSlot == nil or afterSlot.purchased == true or afterSlot.canBuy == false
+                            or (type(it.remainCount) == "number" and type(afterSlot.remainCount) == "number"
+                                and afterSlot.remainCount < it.remainCount)
+                        )
+                        if freeProgressed
+                            or (postShop and type(postShop.producePoint) == "number" and postShop.producePoint < pp)
                             or idleAfterSelect >= 3 then
                             break
                         end
+                    elseif staminaItem and not st.layersActive and not st.loading then
+                        -- Stamina recovery may execute directly without opening a confirm sheet.
+                        idleDirect = idleDirect + 1
+                        local postShop = pilot.read.produce_shop and pilot.read.produce_shop()
+                        if postShop and type(postShop.producePoint) == "number" and postShop.producePoint < pp then
+                            confirmed = true
+                            break
+                        end
+                        if idleDirect >= 3 then break end
                     end
                 end
                 if abortLoop then
@@ -1844,7 +2136,7 @@ function M.handle_shop(shop, cfg, ps, trace)
                     abortLoop = true
                     break
                 end
-                if confirmed and not service then
+                if confirmed and not needsOverlay then
                     pilot.sleep(400)
                     pcall(function() pilot.wait.loading_done(10000) end)
                 end
@@ -1862,13 +2154,13 @@ function M.handle_shop(shop, cfg, ps, trace)
                     elseif st2.layersActive and tostring(st2.topLayer or ""):find("ProduceDrinkMax") then
                         M.handle_drink_max(cfg, shopPs, trace)
                         pilot.sleep(400)
-                    elseif service and M.handle_card_change(st2) then
+                    elseif needsOverlay and M.handle_card_change(st2) then
                         pilot.sleep(400)
                     else
                         local adv = pilot.act.produce_advance()
                         local advMsg = tostring(adv and adv.message or "")
                         if advMsg == "nothing to advance" then
-                            if service and not serviceSettleChecked
+                            if needsOverlay and not serviceSettleChecked
                                 and (st2.screen == "ScheduleShop" or st2.screen == "ScheduleInterval")
                                 and not st2.layersActive and pilot.read and pilot.read.find then
                                 serviceSettleChecked = true
@@ -1884,6 +2176,13 @@ function M.handle_shop(shop, cfg, ps, trace)
                 buyCount = buyCount + 1
                 boughtThisPass = true
                 prevPP = pp
+                lastBuyMeta = {
+                    price = price,
+                    index = it.index,
+                    remainCount = it.remainCount,
+                    isStamina = staminaItem,
+                    prevStamina = curStamina,
+                }
                 if trace and row then
                     local post = trace:checkpoint("shop", attempt)
                     attempt.observedPP = post and post.producePoint
@@ -1897,13 +2196,22 @@ function M.handle_shop(shop, cfg, ps, trace)
             break
         end
 
-        if boughtThisPass and not solverMode then
+        if boughtThisPass and not solverMode and not (lastBuyMeta and (lastBuyMeta.price == 0 or lastBuyMeta.isStamina)) then
             break
         end
 
         if not boughtThisPass then
+            if hadDisabledSkip and solverMode and disabledReplans < 3 then
+                -- Re-evaluate the remaining shelf excluding disabled slots so leftover PP
+                -- is never stranded behind a stale `buy_current_shelf_first`.
+                disabledReplans = disabledReplans + 1
+                prevPP = pp
+                lastBuyMeta = { kind = "disabled_replan" }
+                goto continue_shop_pass
+            end
+            local refreshSolverRes = hadDisabledSkip and nil or solverShopRes
             local wantRefresh, refReason, refreshPrice = should_refresh_shop(
-                live, solverShopRes, pp, reservePP, spendDays, refreshCount, maxRefreshes
+                live, refreshSolverRes, pp, reservePP, spendDays, refreshCount, maxRefreshes
             )
             if not wantRefresh then
                 break
@@ -2038,12 +2346,16 @@ function M.handle_shop(shop, cfg, ps, trace)
 
             refreshCount = refreshCount + 1
             prevPP = pp
+            disabledIndices = {}
+            disabledReplans = 0
+            lastBuyMeta = { price = refreshPrice }
             refAttempt.observedPP = postRefShop.producePoint
             refAttempt.ppDropped = true
             if trace and row then
                 trace:checkpoint("shop_refresh", refAttempt)
             end
         end
+        ::continue_shop_pass::
     end
 
     local buyClicked = buyCount > 0
@@ -2117,7 +2429,63 @@ local customizeSheets = {
     ProduceReferenceConfirmSheetPresenter = true,
 }
 
-local function solve_customize_index(phase, number, level, remain, progress, cfg, ps)
+local function collect_affordable_customize_numbers(cards)
+    if type(cards) ~= "table" then return nil end
+    if type(cards.eligibleCardNumbers) == "table" and #cards.eligibleCardNumbers > 0 then
+        return cards.eligibleCardNumbers
+    end
+    if type(cards.affordableCardNumbers) == "table" and #cards.affordableCardNumbers > 0 then
+        return cards.affordableCardNumbers
+    end
+    local out = {}
+    for _, c in ipairs(cards.cards or {}) do
+        if type(c) == "table" and not c.deleted and c.canCustomize == true
+            and c.category ~= "Trouble" and type(c.number) == "number" and c.number > 0 then
+            out[#out + 1] = c.number
+        end
+    end
+    return #out > 0 and out or nil
+end
+
+local function solve_customize_card(cards, remain, progress, cfg, ps)
+    if not (cfg and cfg.useDeckSolver and pilot.solver and pilot.solver.choose_deck_mutation) then
+        return nil
+    end
+    local numbers = collect_affordable_customize_numbers(cards)
+    if not numbers or #numbers == 0 then return nil end
+    local cacheKey = string.format("select_card:%d:%s", remain, table.concat(numbers, ","))
+    if progress.solvedCard and progress.solvedCard.key == cacheKey then
+        return progress.solvedCard.targetCardNumber
+    end
+    if ps == nil and pilot.read and pilot.read.produce_state then
+        local okRead, live = pcall(pilot.read.produce_state, { includeDeckContext = true, includeDeckForecast = true })
+        if okRead then ps = live end
+    end
+    if not has_deck_forecast(ps) then return nil end
+    local ok, res = pcall(pilot.solver.choose_deck_mutation, {
+        kind = "customize",
+        state = ps,
+        cardNumbers = numbers,
+        allowSkip = false,
+    })
+    if not ok or type(res) ~= "table" then
+        pilot.warn("[produce.customize] select_card solver fallback: " .. tostring(res))
+        return nil
+    end
+    local target = tonumber(res.cardNumber)
+    if not target or not math.tointeger(target) or target <= 0 then return nil end
+    local allowed = false
+    for _, n in ipairs(numbers) do
+        if n == target then allowed = true; break end
+    end
+    if not allowed then return nil end
+    progress.solvedCard = { key = cacheKey, targetCardNumber = target, result = res }
+    pilot.log(string.format("[produce.customize] solver select_card -> card=#%d %s recipe=#%d (samples=%d, %.0fms)",
+        target, tostring(res.cardId or ""), tonumber(res.customizeIndex) or 0, res.samples or 0, res.elapsedMs or 0))
+    return target
+end
+
+local function solve_customize_index(phase, number, level, remain, progress, cfg, ps, cards)
     if (phase ~= "select_option" and phase ~= "overlay") or number <= 0 then
         return 0
     end
@@ -2134,6 +2502,16 @@ local function solve_customize_index(phase, number, level, remain, progress, cfg
     end
     if not has_deck_forecast(ps) then return 0 end
     local allowSkip = phase == "overlay"
+    local availSet
+    if type(cards) == "table" and type(cards.customizeOptions) == "table" and #cards.customizeOptions > 0 then
+        availSet = {}
+        for _, opt in ipairs(cards.customizeOptions) do
+            if type(opt) == "table" and type(opt.index) == "number"
+                and opt.available ~= false and opt.locked ~= true then
+                availSet[opt.index] = true
+            end
+        end
+    end
     local ok, res = pcall(pilot.solver.choose_deck_mutation, {
         kind = "customize",
         state = ps,
@@ -2145,6 +2523,15 @@ local function solve_customize_index(phase, number, level, remain, progress, cfg
         return 0
     end
     local idx = tonumber(res.customizeIndex)
+    if availSet and next(availSet) and (not idx or not availSet[idx]) and type(res.rankings) == "table" then
+        for _, r in ipairs(res.rankings) do
+            local candIdx = tonumber(r.customizeIndex)
+            if candIdx and availSet[candIdx] then
+                idx = candIdx
+                break
+            end
+        end
+    end
     if not idx or not math.tointeger(idx) then return 0 end
     if idx < 0 and not allowSkip then
         idx = 0
@@ -2156,12 +2543,16 @@ local function solve_customize_index(phase, number, level, remain, progress, cfg
 end
 
 function M.handle_customize(cards, progress, cfg, ps)
-    local phase = cards.overlayOpen and "overlay" or cards.customizePhase
+    local rawPhase = cards.customizePhase
+    local overlayTwoPhase = cards.overlayOpen and (rawPhase == "select_card" or rawPhase == "select_option" or rawPhase == "transition")
+    local phase = (cards.overlayOpen and not overlayTwoPhase) and "overlay" or rawPhase
     local remain = cards.remainingCustomizeCount or -1
     local number = cards.selectedCardNumber or 0
     local level = cards.selectedCustomizeCount or 0
-    if not cards.overlayOpen then
-        if cards.upgradePending then return false, "强化效果尚未结算，等待选卡或强化结果" end
+    if not cards.overlayOpen or overlayTwoPhase then
+        if not cards.overlayOpen and cards.upgradePending then
+            return false, "强化效果尚未结算，等待选卡或强化结果"
+        end
         if phase ~= "select_card" and phase ~= "select_option" then return false, "customize transitioning" end
         if remain < 0 or (phase == "select_card" and (not cards.customizeListReady
             or cards.affordableCardCount == nil)) then return false, "customize not ready" end
@@ -2194,9 +2585,14 @@ function M.handle_customize(cards, progress, cfg, ps)
     -- improved several times even when there are no new slots left.
     local leave = (phase == "select_card" and cards.affordableCardCount == 0)
         or (phase == "select_option" and cards.selectableOptionCount == 0 and not cards.executeReady)
-    local chosenIndex = leave and -1 or solve_customize_index(phase, number, level, remain, progress, cfg, ps)
+    local chosenIndex = leave and -1 or solve_customize_index(phase, number, level, remain, progress, cfg, ps, cards)
+    local targetCardNumber = (not leave and phase == "select_card")
+        and solve_customize_card(cards, remain, progress, cfg, ps) or nil
     local params = { phase = phase, cardNumber = number, cardCount = level,
         remaining = remain, customizeIndex = chosenIndex }
+    if targetCardNumber then
+        params.targetCardNumber = targetCardNumber
+    end
     local res = pilot.act.produce_customize_choose(params)
     local msg = tostring(res and res.message or "")
     pilot.log(string.format("[produce.customize] phase=%s remain=%d card=%d -> %s", phase, remain, number, msg))
@@ -2209,6 +2605,10 @@ function M.handle_customize(cards, progress, cfg, ps)
     progress.pending = { phase = phase, remaining = remain, cardNumber = number, level = level,
         index = cards.selectCustomizeIndex, recipe = cards.selectedCustomizeId, ready = cards.executeReady,
         message = msg, execute = execute, exit = exit, back = msg:find("^customize back clicked") }
+    if execute then
+        progress.solvedCard = nil
+        progress.solvedCustomize = nil
+    end
     if execute or exit then
         -- Wait for confirmation sheet (e.g. ProduceReferenceConfirmSheet / exit confirm) or loading
         for _ = 1, 5 do

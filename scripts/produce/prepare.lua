@@ -415,10 +415,10 @@ function M.select_scenario_and_idol(cfg, opts)
     }
 end
 
-function M.run(cfg, allow_start)
+function M.run(cfg, allow_start, trace)
     local result = M.select_scenario_and_idol(cfg, { confirmIdol = true })
     if not result.ok then return result end
-    return require("produce.formation").run(cfg, result, allow_start)
+    return require("produce.formation").run(cfg, result, allow_start, trace)
 end
 
 return M

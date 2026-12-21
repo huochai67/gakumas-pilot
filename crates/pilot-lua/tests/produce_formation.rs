@@ -659,12 +659,20 @@ fn hif_main_1_selection_memory_prepare_and_start_flow() {
         end
 
         -- 1. mode="prepare" (allow_start=false): picks sel_2 via solver, advances directly to start_confirm, spends 0 AP!
+        local recorded = {}
+        pilot.record_produce_event = function(ev) recorded[#recorded + 1] = ev end
         local r_prep = run_hif("prepare", false)
         assert(r_prep.ok and r_prep.stage == "start_confirm" and not started, tostring(r_prep.error))
         assert(idolSelectCalls == 1 and solverCalls == 1)
         assert(table.concat(calls, ",") == "select_memories,next", table.concat(calls, ","))
         assert(selectedIds and #selectedIds == 1 and selectedIds[1] == "sel_2")
         assert(r_prep.memorySolver and r_prep.memorySolver.baselineDelta == 420.5)
+        assert(#recorded == 1 and recorded[1].kind == "memory_solver"
+            and recorded[1].baselineDelta == 420.5
+            and recorded[1].prescreenedCount == 2
+            and recorded[1].evaluatedLoadoutCount == 2
+            and recorded[1].elapsedMs == 40,
+            "memory_solver telemetry must be logged with baselineDelta, prescreenedCount, evaluatedLoadoutCount, elapsedMs")
 
         -- 2. Full auto start (allow_start=true): starts cleanly without supportRecommended!
         local r_start = run_hif("start", true)

@@ -531,7 +531,7 @@
 ---@field tap_path fun(params: { path: string, expectedLayer?: string }): ActionResult
 ---@field invoke_callback fun(params: { path: string, expectedLayer?: string }): ActionResult
 ---@field tap_at fun(params: { x: number, y: number }): ActionResult
----@field sheet_confirm fun(params?: { expectedLayer?: string, expectedPrice?: integer, expectedPP?: integer, itemId?: string, pickerId?: integer, exchangeId?: string, price?: integer, quantity?: integer, currencyId?: string, reserve?: integer, kind?: string, drawCount?: integer, drawCost?: integer }): ActionResult
+---@field sheet_confirm fun(params?: { expectedLayer?: string, expectedPrice?: integer, expectedPP?: integer, count?: integer, itemId?: string, pickerId?: integer, exchangeId?: string, price?: integer, quantity?: integer, currencyId?: string, reserve?: integer, kind?: string, drawCount?: integer, drawCost?: integer }): ActionResult
 ---@field sheet_close fun(params?: { expectedLayer?: string }): ActionResult
 ---@field ap_recover_item fun(params: {expectedLayer:string, sheetId:integer, itemId:string, recovery:integer, stock:integer, ap:integer, quantity:integer}): ActionResult
 ---@field loading_hide fun(): ActionResult
@@ -571,7 +571,7 @@
 ---@field produce_shop_refresh fun(params?: { expectedPrice?: integer, expectedPP?: integer, expectedShopKind?: string }): ActionResult
 ---@field produce_shop_exit fun(): table
 ---@field produce_outing_choose fun(params: { businessType?: string, index?: integer }): table
----@field produce_customize_choose fun(params: { customizeIndex: integer, phase: string, cardNumber: integer, cardCount: integer, remaining: integer }): table
+---@field produce_customize_choose fun(params: { customizeIndex: integer, phase: string, cardNumber: integer, cardCount: integer, remaining: integer, targetCardNumber?: integer }): table
 ---@field produce_drink_max_discard fun(params: { index?: integer, indices?: integer[], keepIndices?: integer[] }): table
 ---@field exam_start fun(): table
 ---@field exam_play fun(params?: { index?: integer }): table
@@ -630,6 +630,8 @@
 ---@field upgradeCount? integer
 ---@field price? integer
 ---@field targetDeckIndex? integer
+---@field targetCardNumber? integer
+---@field drinksEvaluated? boolean
 ---@field effectiveReservePP? integer
 ---@field ppPenaltyPerPoint? number
 ---@field futureSpendDays? integer
@@ -665,7 +667,7 @@
 ---@field require_master fun() Raises if the local rules cannot be loaded.
 ---@field contest_simulate fun(req: ContestRequest): ContestResult
 ---@field choose_card fun(req: { state: table, offer: table, options?: table }): PilotCardChoice
----@field choose_deck_mutation fun(req: { kind: "reward"|"upgrade"|"delete"|"change"|"customize"|"shop", state: table, offer?: table, overlay?: table, shop?: table, cardNumber?: integer, card?: table, customizeOptions?: table[], allowSkip?: boolean, reservePP?: integer, ppPenaltyPerPoint?: number, includeServices?: boolean, refreshCount?: integer, maxShopRefreshes?: integer, options?: table }): PilotDeckMutationChoice
+---@field choose_deck_mutation fun(req: { kind: "reward"|"upgrade"|"delete"|"change"|"customize"|"shop", state: table, offer?: table, overlay?: table, shop?: table, cardNumber?: integer, cardNumbers?: integer[], card?: table, customizeOptions?: table[], allowSkip?: boolean, reservePP?: integer, ppPenaltyPerPoint?: number, includeServices?: boolean, refreshCount?: integer, maxShopRefreshes?: integer, options?: table }): PilotDeckMutationChoice
 ---@field evaluate_memory_loadouts fun(req: { produceId: string, idolCardId: string, producerLevel?: integer, isSelectionMemory?: boolean, baseStats?: table, idolStats?: table, finalExam: table, baseDeck?: table[], items?: table[], baseItems?: table[], supportCards?: table[], drinks?: table[], future?: string[], blocked?: string[], maxMemories?: integer, poolSize?: integer, maxLoadouts?: integer, baselineMemoryIds?: string[], recommendedMemoryIds?: string[], equippedMemoryIds?: string[], ratingWeight?: number, options?: table, loadouts?: table[], memories?: ProduceMemoryCandidate[] }): PilotMemoryEvaluation
 ---@field solve_exam fun(req: { mode?: string, budgetMs?: integer, threads?: integer, openingJson?: table, obs?: table, loadout?: table }): table
 ---@field exam_session_reset fun()

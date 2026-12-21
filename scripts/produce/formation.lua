@@ -92,7 +92,7 @@ end
 
 -- A manual step is a stopping point. On resume the caller reads the new
 -- foreground stage, so it never re-enters the scenario or edits a skipped deck.
-function M.run(cfg, result, allow_start)
+function M.run(cfg, result, allow_start, trace)
     local stage = result.stage
     local produce = result.scenarioResult or cfg.produceId
     local idol = result.idolCardId or cfg.targetIdolCardId
@@ -338,6 +338,26 @@ function M.run(cfg, result, allow_start)
                             samples = eval_res.samples,
                             elapsedMs = eval_res.elapsedMs,
                         }
+                        local solver_event = {
+                            kind = "memory_solver",
+                            stage = stage,
+                            produceId = produce,
+                            idolCardId = idol,
+                            bestId = memory_solver_summary.bestId,
+                            bestMemoryIds = memory_solver_summary.bestMemoryIds,
+                            baselineId = memory_solver_summary.baselineId,
+                            baselineDelta = memory_solver_summary.baselineDelta,
+                            eligibleMemoryCount = memory_solver_summary.eligibleMemoryCount,
+                            prescreenedCount = memory_solver_summary.prescreenedCount,
+                            evaluatedLoadoutCount = memory_solver_summary.evaluatedLoadoutCount,
+                            samples = memory_solver_summary.samples,
+                            elapsedMs = memory_solver_summary.elapsedMs,
+                        }
+                        if trace and trace.event then
+                            trace:event(solver_event)
+                        elseif cfg.recordDeckDecisions ~= false and type(pilot.record_produce_event) == "function" then
+                            pcall(pilot.record_produce_event, solver_event)
+                        end
 
                         -- Re-read fresh formation snapshot after multi-second solve before any write.
                         local prep2 = pilot.read.produce_prepare_state({includeFormation = true})

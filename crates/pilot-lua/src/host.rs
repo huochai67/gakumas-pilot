@@ -2042,9 +2042,10 @@ return M
             -- Skew is not an eligibility rule; a sole SP lesson is still legal.
             local only = {selectableStepTypes={"LegendLessonVisualSp"}}
             assert(planner.choose_step(ps,only,sched,{})=="LegendLessonVisualSp")
+            -- Smooth gap penalty does not throw away a +400 SP lesson over a 1-pt gap.
             ps.vocal,ps.dance,ps.visual=950,949,2543
             local near = planner.plan_dp(ps,opts,sched,{})
-            assert(near.stepType=="LegendLessonDanceNormal" and near.candidates[1].secondaryGap==0)
+            assert(near.stepType=="LegendLessonVisualSp")
             ps.dance=950
             assert(planner.choose_step(ps,opts,sched,{})=="LegendLessonVisualSp")
             ps.visual=3000
@@ -2056,11 +2057,16 @@ return M
             sched.days[2].stepTypes={"AuditionMid1"}
             local mid = planner.plan_dp(ps,opts,sched,{})
             assert(mid.baseline==300 and mid.stepType=="LegendLessonVisualSp")
-            -- Equal references use growth; an unreported baseline stays unknown.
+            -- Equal references use growth as tie-break, without distorting +400 SP vs +300 Normal.
             local tied={vocal=1000,dance=1000,visual=1000,stepType="AuditionFinal"}
             ps.danceGrowthRatePermil=300
             local tie=planner.plan_dp(ps,opts,{finalExamTarget=tied,days=sched.days},{})
-            assert(tie.primary=="Dance" and tie.baseline==0 and tie.stepType=="LegendLessonDanceNormal")
+            assert(tie.primary=="Dance" and tie.baseline==0 and tie.stepType=="LegendLessonVisualSp")
+            local equalYield={days={{stepNumber=1,lessonRewards={
+                LegendLessonVisualNormal={visual=300},LegendLessonDanceNormal={dance=300}
+            }},{stepNumber=2,stepTypes={"AuditionFinal"}}},finalExamTarget=tied}
+            local equalTie=planner.plan_dp(ps,{selectableStepTypes={"LegendLessonVisualNormal","LegendLessonDanceNormal"}},equalYield,{})
+            assert(equalTie.stepType=="LegendLessonDanceNormal")
         "#).exec().unwrap();
     }
 
@@ -2085,7 +2091,10 @@ return M
             local dp=planner.plan_dp(ps,opts,sched,{})
             assert(dp.stepType=="LessonVisualSp" and dp.projectedStats.dance==900)
             assert(dp.candidates[1].secondaryGap==0 and dp.projectedExam.ratingDelta==2300)
+            -- A 1-pt shortfall does not override a +200 SP lesson, while a large 100-pt shortfall still prioritizes covering the floor.
             days[2].eventRewards.EventSchool.bonuses[1].amount=99
+            assert(planner.choose_step(ps,opts,sched,{})=="LessonVisualSp")
+            days[2].eventRewards.EventSchool.bonuses[1].amount=0
             assert(planner.choose_step(ps,opts,sched,{})=="LessonDanceNormal")
             days[2].eventRewards.EventSchool.bonuses[1].amount=100
             -- Several routes share the same stats after choosing in opposite order.
@@ -2239,9 +2248,12 @@ return M
             pilot.read.produce_schedule=function()
                 return {nextExamTarget=target,days={{stepNumber=5,stepTypes={"AuditionFinal"}}}}
             end
-            local choices={{index=1,dance=50,statGain=50},{index=2,visual=160,statGain=160}}
+            -- A large secondary shortfall (+120 dance closing 150-pt gap) beats +160 visual;
+            -- once the floor is met (gap=0), visual wins.
+            ps.dance=200
+            local choices={{index=1,dance=120,statGain=120},{index=2,visual=160,statGain=160}}
             assert(handlers.handle_event({choices=choices},ps,{}))
-            assert(chosen==1 and trace.primary=="Visual" and trace.secondaryGap==50)
+            assert(chosen==1 and trace.primary=="Visual" and trace.secondaryGap==150)
             ps.dance=350
             assert(handlers.handle_event({choices=choices},ps,{}))
             assert(chosen==2 and trace.secondaryGap==0)
@@ -2776,5 +2788,239 @@ return M
         assert_eq!(mock.recorded_calls().await, calls);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn planner_overhaul_fixes_equal_weight_sp_gap_inversion_and_dynamic_customize_shop() {
+        let lua = Lua::new();
+        configure_package_path(
+            &lua,
+            &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts"),
+        )
+        .unwrap();
+        lua.load(r#"
+            local planner = require("produce.planner")
+            local cfg = require("produce.config").resolve({}, nil, {})
+
+            -- 1. Equal-weight produce-007: zero primary bias -> secondary SP lesson beats primary Normal!
+            local ps007 = {
+                produceId = "produce-007", stamina = 30, maxStamina = 34, producePoint = 120,
+                vocal = 500, dance = 500, visual = 600,
+                vocalGrowthRatePermil = 100, danceGrowthRatePermil = 100, visualGrowthRatePermil = 250,
+                vocalLimit = 3000, danceLimit = 3000, visualLimit = 3000,
+                pendingStepNumber = 4,
+            }
+            local target007 = { stepType = "AuditionFinal", vocal = 1000, dance = 1000, visual = 1000 }
+            local opts007 = { selectableStepTypes = { "LessonVisualNormal", "LessonDanceSp" } }
+            local sched007 = {
+                finalExamTarget = target007,
+                days = {
+                    { stepNumber = 4, lessonRewards = {
+                        LessonVisualNormal = { visual = 120, staminaCost = 6 },
+                        LessonDanceSp = { dance = 210, staminaCost = 8 },
+                    } },
+                    { stepNumber = 5, stepTypes = { "AuditionFinal" } },
+                },
+            }
+            local dp007 = planner.plan_dp(ps007, opts007, sched007, cfg)
+            assert(dp007.stepType == "LessonDanceSp", "produce-007 must take higher-yield SP lesson, got " .. tostring(dp007.stepType))
+
+            -- 2. No hard secondaryGap inversion: a 21-pt gap never throws away a +1,255 rating SP lesson!
+            local target006 = {
+                stepType = "AuditionFinal", vocal = 1062, dance = 1360, visual = 1827,
+                parameterBaseLine = 950, baseScore = 173950,
+                rivals = { { min = 146133, max = 201803 }, { min = 97422, max = 129896 } },
+                scoreCurve = {
+                    { parameter = 0, vocal = 64, dance = 482, visual = 964 },
+                    { parameter = 1062, vocal = 6436, dance = 6854, visual = 7336 },
+                    { parameter = 1360, vocal = 7640, dance = 8642, visual = 9124 },
+                    { parameter = 1827, vocal = 9527, dance = 10529, visual = 11926 },
+                    { parameter = 10000, vocal = 42549, dance = 43551, visual = 44949 },
+                },
+            }
+            local psGap = {
+                produceId = "produce-006", stamina = 30, maxStamina = 34, producePoint = 100,
+                vocal = 950, dance = 929, visual = 1900, -- 21-pt dance gap
+                vocalLimit = 3000, danceLimit = 3000, visualLimit = 3000,
+                pendingStepNumber = 14,
+            }
+            local optsGap = { selectableStepTypes = { "LegendLessonVisualSp", "LegendLessonDanceNormal" } }
+            local schedGap = {
+                nextExamTarget = target006, finalExamTarget = target006,
+                days = {
+                    { stepNumber = 14, lessonRewards = {
+                        LegendLessonVisualSp = { visual = 450, staminaCost = 8 },
+                        LegendLessonDanceNormal = { dance = 150, staminaCost = 6 },
+                    } },
+                    { stepNumber = 15, stepTypes = { "AuditionFinal" } },
+                },
+            }
+            local dpGap = planner.plan_dp(psGap, optsGap, schedGap, cfg)
+            assert(dpGap.stepType == "LegendLessonVisualSp", "21-pt gap must not throw away +450 SP lesson, got " .. tostring(dpGap.stepType))
+
+            -- 3. Dynamic Customize vs Shop: Customize beats Shop on Legend/HIF when PP >= customizeMinPP & deck uncustomized.
+            local psCust = {
+                produceId = "produce-007", stamina = 28, maxStamina = 34, producePoint = 220,
+                vocal = 1000, dance = 1200, visual = 1000,
+                pendingStepNumber = 12,
+                deckContext = {
+                    cards = {
+                        { number = 1, id = "p_card-ssr-1", upgradeCount = 1, customizeCount = 0, originType = "StepReward" },
+                        { number = 2, id = "p_card-sr-1", upgradeCount = 1, customizeCount = 0, originType = "StepReward" },
+                        { number = 3, id = "p_card-sr-2", upgradeCount = 0, customizeCount = 0, originType = "StepReward" },
+                    },
+                },
+            }
+            local optsCS = { selectableStepTypes = { "Shop", "Customize" } }
+            local schedCS = { totalSteps = 18, days = {
+                { stepNumber = 12, stepTypes = { "Shop|shop", "Customize|customize" } },
+                { stepNumber = 13, stepTypes = { "AuditionFinal|exam" } },
+            } }
+            local dpCust = planner.plan_dp(psCust, optsCS, schedCS, cfg)
+            assert(dpCust.stepType == "Customize", "Uncustomized deck with 220 PP should pick Customize over Shop, got " .. tostring(dpCust.stepType))
+
+            -- Once deck already has 4 customized cards and exam is tomorrow with 360 PP, Shop wins!
+            psCust.producePoint = 360
+            psCust.deckContext.cards = {
+                { number = 1, id = "p_card-1", customizeCount = 1, originType = "StepReward" },
+                { number = 2, id = "p_card-2", customizeCount = 2, originType = "StepReward" },
+                { number = 3, id = "p_card-3", customizeCount = 1, originType = "StepReward" },
+                { number = 4, id = "p_card-4", customizeCount = 1, originType = "StepReward" },
+                { number = 5, id = "p_card-5", customizeCount = 0, originType = "StepReward" },
+            }
+            local dpShopAfter = planner.plan_dp(psCust, optsCS, schedCS, cfg)
+            assert(dpShopAfter.stepType == "Shop", "Well-customized deck with 360 PP before exam should pick Shop, got " .. tostring(dpShopAfter.stepType))
+
+            -- 4. High excess PP (574 PP): Shop decisively beats EventActivity!
+            local psRich = {
+                produceId = "produce-003", stamina = 26, maxStamina = 34, producePoint = 574,
+                vocal = 900, dance = 1400, visual = 800,
+                pendingStepNumber = 16,
+            }
+            local optsRich = { selectableStepTypes = { "Shop", "EventActivity" } }
+            local schedRich = { totalSteps = 18, days = {
+                { stepNumber = 16, stepTypes = { "Shop|shop", "EventActivity|outing" },
+                  eventRewards = { EventActivity = { vocal = 50, dance = 50, visual = 50, staminaRecoverFlat = 8 } } },
+                { stepNumber = 17, stepTypes = { "AuditionFinal|exam" } },
+            } }
+            local dpRich = planner.plan_dp(psRich, optsRich, schedRich, cfg)
+            assert(dpRich.stepType == "Shop", "Holding 574 PP must pick Shop over EventActivity, got " .. tostring(dpRich.stepType))
+        "#)
+        .exec()
+        .unwrap();
+    }
+
+    #[test]
+    fn drink_scoring_duplicate_decay_trouble_filter_and_hif_r1_drink_conservation() {
+        let lua = Lua::new();
+        configure_package_path(
+            &lua,
+            &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts"),
+        )
+        .unwrap();
+        lua.load(r#"
+            package.loaded.pilot = {}
+            local handlers = require("produce.handlers")
+            local exam_loop = require("produce.exam_loop")
+            local cfg = require("produce.config").resolve({}, nil, {})
+            local psHealthy = { stamina = 28, maxStamina = 34 }
+            local psLow = { stamina = 10, maxStamina = 34 }
+
+            -- 1. Mechanical SR drinks beat weak stat-only SSR drinks (zero hardcoded IDs!).
+            local scoreMultSr = { id = "d_boost", rarity = "Sr", planType = "Common", description = "スコア上昇量増加+50%" }
+            local drawSr = { id = "d_draw", rarity = "Sr", planType = "Logic", description = "スキルカードを2枚引く" }
+            local costZeroSr = { id = "d_cost0", rarity = "Sr", planType = "Common", description = "消費体力0" }
+            local weakSsr = { id = "d_weak_ssr", rarity = "Ssr", planType = "Common", description = "パラメータ+12" }
+            assert(handlers.score_drink(scoreMultSr, cfg, psHealthy) > handlers.score_drink(weakSsr, cfg, psHealthy))
+            assert(handlers.score_drink(drawSr, cfg, psHealthy) > handlers.score_drink(weakSsr, cfg, psHealthy))
+            assert(handlers.score_drink(costZeroSr, cfg, psHealthy) > handlers.score_drink(weakSsr, cfg, psHealthy))
+
+            -- 2. Low-HP stamina drink value rises sharply when HP < 45%.
+            local healSr = { id = "d_heal", rarity = "Sr", planType = "Common", description = "体力回復+50%" }
+            assert(handlers.score_drink(healSr, cfg, psLow) > handlers.score_drink(healSr, cfg, psHealthy) + 50)
+
+            -- 3. Strong duplicate decay: 4x weak SSR + 1x SR ScoreMult -> discards duplicate SSRs, keeps SR ScoreMult!
+            local rack = {
+                { slot = 0, id = "d_dup_ssr", rarity = "Ssr", description = "好調+2" },
+                { slot = 1, id = "d_dup_ssr", rarity = "Ssr", description = "好調+2" },
+                { slot = 2, id = "d_dup_ssr", rarity = "Ssr", description = "好調+2" },
+                { slot = 3, id = "d_dup_ssr", rarity = "Ssr", description = "好調+2" },
+                { slot = 4, id = "d_boost",   rarity = "Sr",  description = "スコア上昇量増加+50%" },
+            }
+            local discardSlots = handlers.pick_drinks_to_discard(rack, 2, cfg, psHealthy)
+            assert(#discardSlots == 2)
+            assert(discardSlots[1] == 3 and discardSlots[2] == 2,
+                "must discard 4th and 3rd duplicate SSRs, got " .. tostring(discardSlots[1]) .. "," .. tostring(discardSlots[2]))
+
+            -- 4. "トラブルカード以外" does NOT trigger the -60 trouble penalty on Card-Change events!
+            local chosenIdx
+            pilot = {
+                read = { produce_event = function() return { active = false } end },
+                act = { produce_event_choose = function(p) chosenIdx = p.index; return { message = "execution requested" } end },
+                log = function() end, sleep = function() end, wait = { loading_done = function() end },
+            }
+            local evChange = {
+                choices = {
+                    { index = 1, active = true, valid = true, ready = true, text = "チェンジ",
+                      description = "トラブルカード以外のスキルカードを選択してチェンジ", hasReward = true },
+                    { index = 2, active = true, valid = true, ready = true, text = "何もしない",
+                      description = "少し休む", hasReward = false },
+                },
+            }
+            assert(handlers.handle_event(evChange, psHealthy, cfg))
+            assert(chosenIdx == 1, "Card-Change with 'トラブルカード以外' must not be penalized, got #" .. tostring(chosenIdx))
+
+            -- Real trouble card choice STILL gets penalized -60!
+            local evRealTrouble = {
+                choices = {
+                    { index = 1, active = true, valid = true, ready = true, text = "無理をする",
+                      description = "トラブルカード「眠気」を1枚獲得", hasReward = true },
+                    { index = 2, active = true, valid = true, ready = true, text = "安全策",
+                      description = "少し休む", hasReward = false },
+                },
+            }
+            assert(handlers.handle_event(evRealTrouble, psHealthy, cfg))
+            assert(chosenIdx == 2, "Real trouble description must still be penalized, got #" .. tostring(chosenIdx))
+
+            -- 5. H.I.F Main (produce-008) Round 1 -> Round 2 drink conservation
+            local cfgDrinksOn = require("produce.config").resolve({ midtermUseDrinks = true }, nil, {})
+            local r1High = {
+                produceId = "produce-008", stepType = "AuditionMid1",
+                vocalBonusPermil = 5000, score = 720000, currentTurn = 6, limitTurn = 12,
+                drinks = { { id = "d1", canUse = true }, { id = "d2", canUse = true }, { id = "d3", canUse = true } },
+            }
+            local o1 = exam_loop.build_solve_opts(r1High, cfgDrinksOn, {})
+            assert(o1.useDrinks == false, "HIF R1 >= 700k must conserve drinks for R2")
+
+            local r1TwoLeft = {
+                produceId = "produce-008", stepType = "AuditionMid1",
+                vocalBonusPermil = 5000, score = 350000, currentTurn = 5, limitTurn = 12,
+                drinks = { { id = "d1", canUse = true }, { id = "d2", canUse = true } },
+            }
+            local o2 = exam_loop.build_solve_opts(r1TwoLeft, cfgDrinksOn, {})
+            assert(o2.useDrinks == false, "HIF R1 with <=2 drinks and safe score must conserve for R2")
+
+            local r1ThreeLow = {
+                produceId = "produce-008", stepType = "AuditionMid1",
+                vocalBonusPermil = 5000, score = 150000, currentTurn = 4, limitTurn = 12,
+                drinks = { { id = "d1", canUse = true }, { id = "d2", canUse = true }, { id = "d3", canUse = true } },
+            }
+            local o3 = exam_loop.build_solve_opts(r1ThreeLow, cfgDrinksOn, {})
+            assert(o3.useDrinks == true, "HIF R1 with 3 drinks and low score can still spend 1 drink")
+
+            local r2Final = {
+                produceId = "produce-008", stepType = "AuditionFinal",
+                vocalBonusPermil = 5000, score = 800000, currentTurn = 6, limitTurn = 12,
+                drinks = { { id = "d1", canUse = true }, { id = "d2", canUse = true } },
+            }
+            local o4 = exam_loop.build_solve_opts(r2Final, cfgDrinksOn, {})
+            assert(o4.useDrinks == true, "HIF R2 Final always uses drinks")
+
+            -- Explicit args.useDrinks overrides conservation.
+            local o5 = exam_loop.build_solve_opts(r1High, cfgDrinksOn, { useDrinks = true })
+            assert(o5.useDrinks == true)
+        "#)
+        .exec()
+        .unwrap();
     }
 }

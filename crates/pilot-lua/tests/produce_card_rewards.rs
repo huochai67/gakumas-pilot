@@ -996,3 +996,372 @@ fn pre_final_interval_shop_pp_refresh_buys_after_refresh_and_guards_stale_or_fai
         assert(#bought == 1 and bought[1] == 0 and #refreshes == 1 and curPP == 140)
     "#);
 }
+
+#[test]
+fn interval_free_customize_stamina_unified_drinks_disabled_replan_and_select_card_solver() {
+    run(r#"
+        local h = require('produce.handlers')
+        pilot.warn = function() end
+        pilot.wait.event = function() end
+
+        -- 1. ScheduleCustomize `select_card` solver picks targetCardNumber (not index 0!)
+        local custCalls = {}
+        local mutRequests = {}
+        pilot.state = function()
+            return { screen = 'ScheduleCustomize', layersActive = false, topLayer = '(none)' }
+        end
+        pilot.solver.choose_deck_mutation = function(req)
+            mutRequests[#mutRequests + 1] = req
+            if req.kind == 'customize' and req.cardNumbers then
+                return { kind = 'customize', action = 'customize', cardNumber = 22, customizeIndex = 1,
+                    cardId = 'ssr_card', samples = 16, elapsedMs = 20 }
+            end
+            return { kind = 'customize', action = 'customize', cardNumber = 22, customizeIndex = 1,
+                samples = 16, elapsedMs = 15 }
+        end
+        pilot.act.produce_customize_choose = function(p)
+            custCalls[#custCalls + 1] = p
+            return { message = 'customize card selected (index=2, card=22): ok' }
+        end
+        local progress = {}
+        local cardsSnap = {
+            customizeScreenOpen = true,
+            overlayOpen = false,
+            customizePhase = 'select_card',
+            remainingCustomizeCount = 2,
+            selectedCardNumber = 0,
+            selectedCustomizeCount = 0,
+            customizeListReady = true,
+            affordableCardCount = 2,
+            eligibleCardNumbers = { 11, 22 },
+            cards = {
+                { number = 11, produceCardId = 'r_card', canCustomize = true },
+                { number = 22, produceCardId = 'ssr_card', canCustomize = true },
+            },
+        }
+        assert(h.handle_customize(cardsSnap, progress, cfg))
+        assert(#custCalls == 1 and custCalls[1].targetCardNumber == 22,
+            'expected targetCardNumber=22, got ' .. tostring(custCalls[1] and custCalls[1].targetCardNumber))
+        assert(#mutRequests == 1 and mutRequests[1].kind == 'customize' and #mutRequests[1].cardNumbers == 2)
+
+        -- 2. ScheduleInterval: 0-PP #9 CardCustomize (remainCount 2 -> 1 -> 0),
+        --    #10 Stamina (10 PP, ProduceStaminaRecoverSheetPresenter with count=1, expectedPrice=10, expectedPP),
+        --    unified solver drink buy (drinksEvaluated=true), and SHOP_BUY_DISABLED replan -> refresh!
+        step = 8
+        remaining = { ['9'] = { 'AuditionFinal|exam' } }
+        local curPP = 160
+        local curHP, maxHP = 15, 36
+        local custRemain = 2
+        local overlayOpen = false
+        local overlayPhase = 'select_card'
+        local overlaySelected = 0
+        local staminaSheetOpen = false
+        local shopConfirmOpen = false
+        local shelfVer = 1
+        local shopBuys, staminaConfirms, refreshCalls, overlayCalls = {}, {}, {}, {}
+
+        pilot.read.produce_state = function(opts)
+            local ps = {
+                stepNumber = step, stepType = 'Interval', produceId = 'produce-008',
+                inProgress = true, stamina = curHP, maxStamina = maxHP, producePoint = curPP,
+                drinks = {}, drinkLimit = 3, isDrinkMax = false,
+            }
+            if opts and opts.includeDeckContext then
+                ps.deckContext = {
+                    cards = {
+                        { number = 11, id = 'r_card', upgradeCount = 0 },
+                        { number = 22, id = 'ssr_card', upgradeCount = 1 },
+                    },
+                    remaining = remaining,
+                    forecast = opts.includeDeckForecast and { producerLevel = 60 },
+                }
+            end
+            return ps
+        end
+
+        local function intervalShop()
+            if shelfVer == 1 then
+                return {
+                    shopScreenOpen = true, shopKind = 'interval', producePoint = curPP,
+                    refreshEnabled = true, refreshReady = true, refreshUsesProducePoint = true,
+                    refreshPrice = 50, refreshRemainCount = -1,
+                    items = {
+                        { index = 0, position = 1, resourceType = 'ProduceCard', resourceId = 'blocked_card',
+                          price = 70, canBuy = true, purchased = false, locked = false, remainCount = 1 },
+                        { index = 4, position = 5, resourceType = 'ProduceDrink', resourceId = 'd_good',
+                          rarity = 'Sr', price = 60, canBuy = true, purchased = false, locked = false, remainCount = 1 },
+                        { index = 9, position = 10, resourceType = 'CardCustomize', resourceId = '',
+                          slotCategory = 'card_customize', price = 0, remainCount = custRemain,
+                          canBuy = custRemain > 0, purchased = custRemain == 0, locked = false },
+                        { index = 10, position = 11, resourceType = 'Stamina', resourceId = '',
+                          slotCategory = 'recover_stamina', price = 10, staminaRecoverValue = 12,
+                          remainCount = -1, canBuy = curHP < maxHP, purchased = false, locked = false },
+                    },
+                }
+            else
+                return {
+                    shopScreenOpen = true, shopKind = 'interval', producePoint = curPP,
+                    refreshEnabled = true, refreshReady = true, refreshUsesProducePoint = true,
+                    refreshPrice = 50, refreshRemainCount = -1,
+                    items = {
+                        { index = 4, position = 5, resourceType = 'ProduceDrink', resourceId = 'd_after_ref',
+                          rarity = 'Sr', price = 60, canBuy = true, purchased = false, locked = false, remainCount = 1 },
+                    },
+                }
+            end
+        end
+
+        pilot.read.produce_shop = intervalShop
+        pilot.read.produce_cards = function()
+            return {
+                customizeScreenOpen = overlayOpen,
+                overlayOpen = overlayOpen,
+                customizePhase = overlayPhase,
+                remainingCustomizeCount = custRemain,
+                selectedCardNumber = overlaySelected,
+                selectedCustomizeCount = 0,
+                customizeListReady = true,
+                affordableCardCount = custRemain > 0 and 2 or 0,
+                selectableOptionCount = 1,
+                executeReady = overlayPhase == 'select_option',
+                eligibleCardNumbers = { 11, 22 },
+                cards = {
+                    { number = 11, produceCardId = 'r_card', canCustomize = true },
+                    { number = 22, produceCardId = 'ssr_card', canCustomize = true },
+                },
+            }
+        end
+        pilot.state = function()
+            if staminaSheetOpen then
+                return { screen = 'ScheduleInterval', layersActive = true, topLayer = 'ProduceStaminaRecoverSheetPresenter', sheetReady = true }
+            end
+            if shopConfirmOpen then
+                return { screen = 'ScheduleInterval', layersActive = true, topLayer = 'ShopConfirm', sheetReady = true }
+            end
+            if overlayOpen then
+                return { screen = 'ScheduleInterval', layersActive = true, topLayer = 'ProduceCustomizeCardSelectorOverlayPresenter', sheetReady = true }
+            end
+            return { screen = 'ScheduleInterval', layersActive = false, topLayer = '(none)' }
+        end
+        pilot.act.produce_advance = function() return { message = 'nothing to advance' } end
+        pilot.act.produce_shop_exit = function() return { message = 'exited' } end
+        pilot.act.produce_customize_choose = function(p)
+            overlayCalls[#overlayCalls + 1] = p
+            if p.phase == 'select_card' then
+                overlaySelected = p.targetCardNumber or 22
+                overlayPhase = 'select_option'
+                return { message = 'customize proceed clicked (card=' .. tostring(overlaySelected) .. '): ok' }
+            else
+                custRemain = custRemain - 1
+                overlayOpen = false
+                overlayPhase = 'select_card'
+                overlaySelected = 0
+                return { message = 'customize execute clicked (card=22, idx=0): ok' }
+            end
+        end
+        pilot.act.produce_shop_buy = function(p)
+            shopBuys[#shopBuys + 1] = p.index
+            if p.index == 9 then
+                overlayOpen = true
+                overlayPhase = 'select_card'
+                overlaySelected = 0
+                return { message = 'produce shop buy clicked (interval, service=CardCustomize, slot=card_customize)' }
+            elseif p.index == 10 then
+                staminaSheetOpen = true
+                return { message = 'produce shop buy clicked (interval, service=Stamina, slot=recover_stamina)' }
+            elseif p.index == 0 then
+                return { message = 'SHOP_BUY_DISABLED: excluded index=0' }
+            elseif p.index == 4 then
+                shopConfirmOpen = true
+                return { message = 'produce shop buy clicked (interval, slot=buy_drink)' }
+            end
+            return { message = 'SHOP_SLOT_EMPTY' }
+        end
+        pilot.act.sheet_confirm = function(p)
+            if p.expectedLayer == 'ProduceStaminaRecoverSheetPresenter' then
+                assert(p.count == 1 and p.expectedPrice == 10 and p.expectedPP == curPP,
+                    'stamina confirm must pass count=1, expectedPrice=10, expectedPP')
+                staminaConfirms[#staminaConfirms + 1] = p
+                staminaSheetOpen = false
+                curPP = curPP - 10
+                curHP = math.min(maxHP, curHP + 12)
+                return { status = 'requested', message = 'sheet_confirmed' }
+            elseif p.expectedLayer == 'ShopConfirm' then
+                shopConfirmOpen = false
+                curPP = curPP - 60
+                return { status = 'requested', message = 'sheet_confirmed' }
+            end
+            return { status = 'requested', message = 'sheet_confirmed' }
+        end
+        pilot.act.produce_shop_refresh = function(p)
+            refreshCalls[#refreshCalls + 1] = p
+            curPP = curPP - p.expectedPrice
+            shelfVer = shelfVer + 1
+            return { status = 'requested', message = 'refreshed' }
+        end
+
+        pilot.solver.choose_deck_mutation = function(req)
+            if req.kind == 'customize' then
+                return { kind = 'customize', action = 'customize', cardNumber = 22, customizeIndex = 0,
+                    samples = 12, elapsedMs = 10 }
+            end
+            -- Shop solver: drinksEvaluated=true!
+            if shelfVer == 1 then
+                local slot0 = req.shop.items[1]
+                if slot0 and slot0.canBuy ~= false then
+                    -- First recommends slot 0 (which will return SHOP_BUY_DISABLED!) and skips slot 4 drink.
+                    return {
+                        kind = 'shop', action = 'buy', index = 0, drinksEvaluated = true,
+                        effectiveReservePP = 0, futureSpendDays = 0,
+                        skip = { utility = 100 },
+                        rankings = {
+                            { index = 0, utility = 200, resourceType = 'ProduceCard', price = 70 },
+                            { index = 4, utility = 90, resourceType = 'ProduceDrink', price = 60 },
+                        },
+                        shopRefresh = { recommend = false, reason = 'buy_current_shelf_first' },
+                        samples = 12, elapsedMs = 10,
+                    }
+                else
+                    -- After slot 0 was marked disabled, solver skips shelf 1 and recommends refresh!
+                    return {
+                        kind = 'shop', action = 'skip', index = nil, drinksEvaluated = true,
+                        effectiveReservePP = 0, futureSpendDays = 0,
+                        skip = { utility = 100 },
+                        rankings = { { index = 4, utility = 90, resourceType = 'ProduceDrink', price = 60 } },
+                        shopRefresh = { recommend = true, reason = 'pre_final_leftover_pp' },
+                        samples = 12, elapsedMs = 10,
+                    }
+                end
+            else
+                -- After refresh: solver buys drink #4 (60 PP) on unified utility scale!
+                if curPP >= 60 then
+                    return {
+                        kind = 'shop', action = 'buy', index = 4, drinksEvaluated = true,
+                        effectiveReservePP = 0, futureSpendDays = 0,
+                        skip = { utility = 100 },
+                        rankings = { { index = 4, utility = 250, resourceType = 'ProduceDrink', price = 60 } },
+                        shopRefresh = { recommend = false, reason = 'buy_current_shelf_first' },
+                        samples = 12, elapsedMs = 10,
+                    }
+                end
+                return {
+                    kind = 'shop', action = 'skip', index = nil, drinksEvaluated = true,
+                    effectiveReservePP = 0, futureSpendDays = 0,
+                    skip = { utility = 100 }, rankings = {},
+                    shopRefresh = { recommend = false, reason = 'insufficient_pp_after_refresh' },
+                    samples = 12, elapsedMs = 10,
+                }
+            end
+        end
+
+        local ps = h.read_decision_state(cfg)
+        local ok, msg = h.handle_shop(intervalShop(), cfg, ps)
+        assert(ok, msg)
+        -- Both 0-PP #9 CardCustomize uses executed!
+        assert(custRemain == 0, 'both free 0-PP customizes must be used, remain=' .. tostring(custRemain))
+        assert(#overlayCalls >= 4 and overlayCalls[1].targetCardNumber == 22)
+        -- Stamina healed 15 -> 27 -> 36 (2 buys of 10 PP, stops once >= 36 - 4 = 32)!
+        assert(#staminaConfirms == 2 and curHP == 36, 'expected 2 stamina confirms -> HP 36, got ' .. tostring(#staminaConfirms) .. '/' .. tostring(curHP))
+        -- Slot 0 SHOP_BUY_DISABLED did not strand PP: replanned, refreshed (-50 PP), bought post-refresh drink #4 (-60 PP)!
+        assert(#refreshCalls == 1, 'expected 1 PP refresh after disabled slot replan, got ' .. tostring(#refreshCalls))
+        assert(curPP == 30, 'expected 160 - 20(stam) - 50(ref) - 60(drink) = 30 PP left, got ' .. tostring(curPP))
+
+        -- 3. Multi-use overlay (stays open across remainCount 2 -> 1 -> 0): must re-read fresh deckContext
+        --    between customize #1 and #2, AND generic SimpleSheetPresenter must NEVER be auto-confirmed!
+        local card22CustCount = 0
+        local custSolverSeenCounts = {}
+        custRemain = 2
+        overlayOpen = false
+        overlayPhase = 'select_card'
+        overlaySelected = 0
+        curHP = 36
+        curPP = 100
+        shelfVer = 1
+        pilot.read.produce_state = function(opts)
+            local psFresh = {
+                stepNumber = step, stepType = 'Interval', produceId = 'produce-008',
+                inProgress = true, stamina = curHP, maxStamina = maxHP, producePoint = curPP,
+                drinks = {}, drinkLimit = 3, isDrinkMax = false,
+            }
+            if opts and opts.includeDeckContext then
+                psFresh.deckContext = {
+                    cards = {
+                        { number = 11, id = 'r_card', upgradeCount = 0, customizeCount = 0 },
+                        { number = 22, id = 'ssr_card', upgradeCount = 1, customizeCount = card22CustCount,
+                          customizeGrowEffectIds = card22CustCount > 0 and { 'grow_1' } or {} },
+                    },
+                    remaining = remaining,
+                    forecast = opts.includeDeckForecast and { producerLevel = 60 },
+                }
+            end
+            return psFresh
+        end
+        pilot.act.produce_customize_choose = function(p)
+            if p.phase == 'select_card' then
+                overlaySelected = p.targetCardNumber or 22
+                overlayPhase = 'select_option'
+                return { message = 'customize proceed clicked (card=' .. tostring(overlaySelected) .. '): ok' }
+            else
+                custRemain = custRemain - 1
+                card22CustCount = card22CustCount + 1
+                -- Keep overlay OPEN when custRemain == 1 to test multi-use state refresh!
+                if custRemain == 0 then
+                    overlayOpen = false
+                else
+                    overlayPhase = 'select_card'
+                    overlaySelected = 0
+                end
+                return { message = 'customize execute clicked (card=22, idx=0): ok' }
+            end
+        end
+        pilot.solver.choose_deck_mutation = function(req)
+            if req.kind == 'customize' then
+                local c22 = req.state.deckContext.cards[2]
+                if req.cardNumbers then
+                    custSolverSeenCounts[#custSolverSeenCounts + 1] = c22.customizeCount
+                end
+                return { kind = 'customize', action = 'customize', cardNumber = 22, customizeIndex = 0,
+                    samples = 12, elapsedMs = 10 }
+            end
+            return {
+                kind = 'shop', action = 'skip', index = nil, drinksEvaluated = true,
+                effectiveReservePP = 0, futureSpendDays = 0,
+                skip = { utility = 100 }, rankings = {},
+                shopRefresh = { recommend = false, reason = 'insufficient_pp_after_refresh' },
+                samples = 12, elapsedMs = 10,
+            }
+        end
+        ps = h.read_decision_state(cfg)
+        ok, msg = h.handle_shop(intervalShop(), cfg, ps)
+        assert(ok and custRemain == 0 and card22CustCount == 2, tostring(msg))
+        assert(#custSolverSeenCounts == 2 and custSolverSeenCounts[1] == 0 and custSolverSeenCounts[2] == 1,
+            'multi-use customize overlay must re-read fresh deckContext between uses: '
+            .. tostring(custSolverSeenCounts[1]) .. ',' .. tostring(custSolverSeenCounts[2]))
+
+        -- Generic SimpleSheetPresenter during shop buy must NOT be auto-confirmed!
+        local simpleSheetConfirmed = false
+        pilot.state = function()
+            return { screen = 'ScheduleInterval', layersActive = true, topLayer = 'SimpleSheetPresenter', sheetReady = true }
+        end
+        pilot.act.produce_shop_buy = function()
+            return { message = 'produce shop buy clicked (interval, slot=buy_drink)' }
+        end
+        pilot.act.sheet_confirm = function(p)
+            if p and p.expectedLayer == 'SimpleSheetPresenter' then simpleSheetConfirmed = true end
+            return { status = 'requested', message = 'sheet_confirmed' }
+        end
+        pilot.solver.choose_deck_mutation = function()
+            return {
+                kind = 'shop', action = 'buy', index = 4, drinksEvaluated = true,
+                effectiveReservePP = 0, futureSpendDays = 0,
+                skip = { utility = 100 },
+                rankings = { { index = 4, utility = 250, resourceType = 'ProduceDrink', price = 60 } },
+                shopRefresh = { recommend = false, reason = 'buy_current_shelf_first' },
+                samples = 12, elapsedMs = 10,
+            }
+        end
+        local okSimple = h.handle_shop(intervalShop(), cfg, h.read_decision_state(cfg))
+        assert(not simpleSheetConfirmed, 'handle_shop must never auto-confirm generic SimpleSheetPresenter')
+        assert(not okSimple, 'handle_shop must abort cleanly instead of exiting with unexpected SimpleSheetPresenter active')
+    "#);
+}

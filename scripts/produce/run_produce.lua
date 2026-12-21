@@ -441,6 +441,8 @@ function M.run(ctx)
             local cards = pilot.read.produce_cards()
             if cards and cards.overlayOpen then
                 customize(cards, st, tick)
+            elseif handlers.handle_card_change(st) then
+                stallCount = 0
             else
                 record_stall(st, tick, "waiting for customize selector")
             end
@@ -816,7 +818,7 @@ function M.run(ctx)
         if not ps or not ps.inProgress then
             if stepsChosen == 0 and examsPlayed == 0 and not started then
                 pilot.log("[produce] no active produce run -> running scenario & idol selection")
-                local prep_res = prepare.run(cfg, true)
+                local prep_res = prepare.run(cfg, true, trace)
                 if not prep_res or not prep_res.ok then
                     local err_msg = tostring(prep_res and prep_res.message or "开局选剧本/角色失败")
                     trace:finish("incomplete", err_msg)
@@ -868,7 +870,29 @@ function M.run(ctx)
         if opts and opts.scheduleScreenOpen and (opts.pendingStepNumber or 0) > 0 and opts.pendingStepNumber ~= lastChosenStep then
             stallCount = 0
             local sched = pilot.read.produce_schedule()
-            local chosen, reason, planning = planner.choose_step(ps, opts, sched, cfg)
+            -- Fetch deckContext on demand when Customize or Shop is offered so DP
+            -- can price customization need accurately from uncustomized card count.
+            local planPs = ps
+            if type(planPs.deckContext) ~= "table" then
+                local needDeck = false
+                for _, stOpt in ipairs(opts.selectableStepTypes or {}) do
+                    if stOpt == "Customize" or stOpt == "Shop" then needDeck = true; break end
+                end
+                if not needDeck then
+                    for _, cell in ipairs(opts.cells or {}) do
+                        if cell.selectable and (cell.stepType == "Customize" or cell.stepType == "Shop") then
+                            needDeck = true; break
+                        end
+                    end
+                end
+                if needDeck then
+                    local okFull, fullPs = pcall(pilot.read.produce_state, { includeDeckContext = true })
+                    if okFull and type(fullPs) == "table" and fullPs.inProgress then
+                        planPs = fullPs
+                    end
+                end
+            end
+            local chosen, reason, planning = planner.choose_step(planPs, opts, sched, cfg)
             if chosen then
                 pilot.log(string.format(
                     "[produce] W%dD%d (step %d) HP=%d/%d PP=%d Vo/Da/Vi=%d/%d/%d -> %s (%s)",

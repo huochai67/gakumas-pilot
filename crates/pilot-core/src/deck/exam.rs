@@ -185,10 +185,16 @@ pub(super) fn project_final_stats(
         };
     }
 
+    // Calibrated scenario-aware expected per-day gains (including SP/Star/support
+    // and midterm placement bonuses). H.I.F Main (`produce-008`) carries over stats
+    // from Qualifier with no lesson days remaining.
     let (sp_base, lesson_base, event_base, midterm_base, shop_base) = match produce_id {
-        "produce-006" => (145.0, 85.0, 35.0, 60.0, 12.0),
-        "produce-004" | "produce-005" | "produce-008" => (125.0, 75.0, 32.0, 50.0, 10.0),
-        _ => (110.0, 65.0, 28.0, 40.0, 8.0),
+        "produce-006" => (270.0, 165.0, 90.0, 210.0, 30.0),
+        "produce-007" => (255.0, 155.0, 85.0, 190.0, 30.0),
+        "produce-003" => (215.0, 130.0, 75.0, 150.0, 25.0),
+        "produce-004" | "produce-005" => (210.0, 130.0, 75.0, 160.0, 25.0),
+        "produce-008" => (0.0, 0.0, 0.0, 60.0, 10.0),
+        _ => (150.0, 95.0, 50.0, 90.0, 15.0),
     };
     let mut total_base_gain = 0.0;
     for day in future {
@@ -201,8 +207,10 @@ pub(super) fn project_final_stats(
         };
     }
 
-    // Allocate projected gains across Vo/Da/Vi favoring the specialist exam axis
-    // and stronger growth rates, while keeping secondary axes developing.
+    // Water-fill projected gains across Vo/Da/Vi favoring the specialist exam axis
+    // and stronger growth rates. When an axis hits its stat cap, redirect remaining
+    // training budget to uncapped axes (matching real schedule pivots and ensuring
+    // higher growth rate never reduces projected total stats).
     let target_w = [
         f64::from(target.vocal.max(1)),
         f64::from(target.dance.max(1)),
@@ -218,24 +226,91 @@ pub(super) fn project_final_stats(
         (target_w[1] * growth_mult[1]).powf(1.35),
         (target_w[2] * growth_mult[2]).powf(1.35),
     ];
-    let share_sum = (raw_shares[0] + raw_shares[1] + raw_shares[2]).max(1e-9);
     let curve_max = target.max_curve_parameter();
+    let caps = [
+        clamp_stat(current[0], i32::MAX, limits[0], curve_max),
+        clamp_stat(current[1], i32::MAX, limits[1], curve_max),
+        clamp_stat(current[2], i32::MAX, limits[2], curve_max),
+    ];
 
-    let mut projected = [0i32; 3];
-    for i in 0..3 {
-        let gain = (total_base_gain * (raw_shares[i] / share_sum) * growth_mult[i]).round() as i32;
-        projected[i] = clamp_stat(current[i], current[i].saturating_add(gain), limits[i], curve_max);
+    let mut projected = current;
+    let mut capped = [
+        projected[0] >= caps[0],
+        projected[1] >= caps[1],
+        projected[2] >= caps[2],
+    ];
+    let mut remaining_base = total_base_gain;
+    for _ in 0..3 {
+        if remaining_base <= 1e-6 {
+            break;
+        }
+        let share_sum: f64 = (0..3)
+            .filter(|&i| !capped[i])
+            .map(|i| raw_shares[i])
+            .sum();
+        if share_sum <= 1e-9 {
+            break;
+        }
+        let mut any_newly_capped = false;
+        let mut spent_on_capped = 0.0;
+        for i in 0..3 {
+            if capped[i] {
+                continue;
+            }
+            let alloc_base = remaining_base * (raw_shares[i] / share_sum);
+            let headroom = f64::from(caps[i].saturating_sub(projected[i]));
+            let base_to_cap = headroom / growth_mult[i];
+            if alloc_base >= base_to_cap {
+                projected[i] = caps[i];
+                capped[i] = true;
+                spent_on_capped += base_to_cap;
+                any_newly_capped = true;
+            }
+        }
+        if any_newly_capped {
+            remaining_base = (remaining_base - spent_on_capped).max(0.0);
+        } else {
+            for i in 0..3 {
+                if capped[i] {
+                    continue;
+                }
+                let alloc_base = remaining_base * (raw_shares[i] / share_sum);
+                let gain = (alloc_base * growth_mult[i]).round() as i32;
+                projected[i] = clamp_stat(
+                    current[i],
+                    projected[i].saturating_add(gain),
+                    limits[i],
+                    curve_max,
+                );
+            }
+            break;
+        }
     }
 
-    // Account for modest max-stamina growth from remaining weeks/events and
-    // avoid distorting early-week card decisions by momentary low current HP.
-    let stamina_growth = (future.len() as i32 / 3).min(8);
-    let proj_max_stamina = max_stamina.saturating_add(stamina_growth).max(1);
-    let current_post_recovery = (i64::from(stamina) + base_recovery) as i32;
-    let healthy_entry = ((i64::from(proj_max_stamina) * 85) / 100) as i32;
-    let proj_stamina = current_post_recovery
-        .max(healthy_entry)
-        .clamp(1, proj_max_stamina);
+    // Account for modest max-stamina growth from remaining training weeks/events
+    // and avoid distorting early-week card decisions by momentary low current HP.
+    // H.I.F Main (`produce-008`) has no training/outing weeks: do not inflate
+    // maxStamina or assume an automatic 85% heal before Round 2.
+    let (proj_max_stamina, proj_stamina) = if produce_id == "produce-008" {
+        let p_max = max_stamina.max(1);
+        let current_post_recovery = (i64::from(stamina) + base_recovery) as i32;
+        let has_round1 = future.iter().any(|d| matches!(d, Day::Midterm));
+        let expected_r2_hp = if has_round1 {
+            current_post_recovery.saturating_sub(10)
+        } else {
+            current_post_recovery
+        };
+        (p_max, expected_r2_hp.clamp(1, p_max))
+    } else {
+        let stamina_growth = (future.len() as i32 / 3).min(8);
+        let p_max = max_stamina.saturating_add(stamina_growth).max(1);
+        let current_post_recovery = (i64::from(stamina) + base_recovery) as i32;
+        let healthy_entry = ((i64::from(p_max) * 85) / 100) as i32;
+        let p_stam = current_post_recovery
+            .max(healthy_entry)
+            .clamp(1, p_max);
+        (p_max, p_stam)
+    };
 
     ProjectedStats {
         vocal: projected[0],
@@ -244,6 +319,21 @@ pub(super) fn project_final_stats(
         max_stamina: proj_max_stamina,
         stamina: proj_stamina,
     }
+}
+
+/// Target-weighted mean score-curve multiplier (in permil) at projected stats.
+/// Used to scale `TrimmedMean` shop PP opportunity cost to realistic exam scores.
+pub(super) fn projected_mean_multiplier(target: &Target, projected: ProjectedStats) -> f64 {
+    if target.score_curve.is_empty() {
+        return 0.0;
+    }
+    let w_vo = f64::from(target.vocal.max(1));
+    let w_da = f64::from(target.dance.max(1));
+    let w_vi = f64::from(target.visual.max(1));
+    let m_vo = f64::from(target.multiplier(projected.vocal, |p| p.vocal));
+    let m_da = f64::from(target.multiplier(projected.dance, |p| p.dance));
+    let m_vi = f64::from(target.multiplier(projected.visual, |p| p.visual));
+    (w_vo * m_vo + w_da * m_da + w_vi * m_vi) / (w_vo + w_da + w_vi)
 }
 
 // OpenBoardSnapshot resolves ordinary passives and their remaining uses.
@@ -689,6 +779,156 @@ mod tests {
         assert!(
             (with_growth.vocal + with_growth.dance + with_growth.visual)
                 > (base.vocal + base.dance + base.visual) + 50
+        );
+    }
+
+    #[test]
+    fn calibrated_projection_matches_produce_003_007_and_008_entry_hp() {
+        // produce-003 (Hajime Master) day 5: realistic gains avoid the old -1430 underestimation.
+        let master_target: Target = serde_json::from_value(json!({
+            "gimmickId": "",
+            "turn": 12,
+            "vocal": 1,
+            "dance": 3,
+            "visual": 2,
+            "scoreCurve": [
+                {"parameter": 100, "vocal": 1500, "dance": 3000, "visual": 2000},
+                {"parameter": 1800, "vocal": 5500, "dance": 9500, "visual": 7000}
+            ]
+        }))
+        .unwrap();
+        let future_003 = vec![
+            Day::SpLesson,
+            Day::Lesson,
+            Day::Event,
+            Day::SpLesson,
+            Day::Shop,
+            Day::Midterm,
+            Day::SpLesson,
+            Day::Lesson,
+            Day::Event,
+            Day::SpLesson,
+            Day::Shop,
+        ];
+        let p003 = project_final_stats(
+            "produce-003",
+            [260, 420, 300],
+            [120, 260, 140],
+            [1800, 1800, 1800],
+            24,
+            34,
+            500,
+            &master_target,
+            &future_003,
+        );
+        let sum_003 = p003.vocal + p003.dance + p003.visual;
+        assert!(
+            sum_003 >= 2700 && p003.dance >= 1450,
+            "produce-003 early projected sum should be realistic (>=2700), got {sum_003} ({p003:?})"
+        );
+
+        // produce-007 (H.I.F Qualifier) day 3: realistic gains avoid the old -1320..-1875 shortfall.
+        let qual_target: Target = serde_json::from_value(json!({
+            "gimmickId": "",
+            "turn": 12,
+            "vocal": 1,
+            "dance": 3,
+            "visual": 1,
+            "scoreCurve": [
+                {"parameter": 100, "vocal": 2000, "dance": 3500, "visual": 2000},
+                {"parameter": 3000, "vocal": 7500, "dance": 11000, "visual": 7500}
+            ]
+        }))
+        .unwrap();
+        let future_007 = vec![
+            Day::SpLesson,
+            Day::Event,
+            Day::SpLesson,
+            Day::Lesson,
+            Day::Shop,
+            Day::Midterm,
+            Day::SpLesson,
+            Day::Event,
+            Day::SpLesson,
+            Day::Midterm,
+            Day::SpLesson,
+            Day::Event,
+            Day::Shop,
+            Day::SpLesson,
+        ];
+        let p007 = project_final_stats(
+            "produce-007",
+            [350, 500, 350],
+            [150, 250, 150],
+            [3000, 3000, 3000],
+            28,
+            36,
+            500,
+            &qual_target,
+            &future_007,
+        );
+        let sum_007 = p007.vocal + p007.dance + p007.visual;
+        assert!(
+            sum_007 >= 3900,
+            "produce-007 early projected sum should be realistic (>=3900), got {sum_007} ({p007:?})"
+        );
+
+        // produce-008 (H.I.F Main): no stamina_growth inflation and no fake 85% heal before R2.
+        let p008_pre_r1 = project_final_stats(
+            "produce-008",
+            [1500, 2800, 1400],
+            [100, 200, 100],
+            [3000, 3000, 3000],
+            36,
+            36,
+            0,
+            &qual_target,
+            &[Day::Shop, Day::Midterm, Day::Shop],
+        );
+        assert_eq!(p008_pre_r1.max_stamina, 36);
+        assert_eq!(p008_pre_r1.stamina, 26); // accounts for R1 net drain instead of 37
+
+        let p008_interval = project_final_stats(
+            "produce-008",
+            [1500, 2800, 1400],
+            [100, 200, 100],
+            [3000, 3000, 3000],
+            15,
+            36,
+            0,
+            &qual_target,
+            &[Day::Shop],
+        );
+        assert_eq!(p008_interval.max_stamina, 36);
+        assert_eq!(p008_interval.stamina, 15); // never artificially bumped to 31..37
+
+        // Water-filling cap monotonicity: higher primary growth never lowers total projected stats.
+        let low_g = project_final_stats(
+            "produce-006",
+            [200, 200, 240],
+            [50, 50, 100],
+            [1500, 1500, 1500],
+            30,
+            30,
+            500,
+            &sample_target(),
+            &future_003,
+        );
+        let high_g = project_final_stats(
+            "produce-006",
+            [200, 200, 240],
+            [50, 50, 580],
+            [1500, 1500, 1500],
+            30,
+            30,
+            500,
+            &sample_target(),
+            &future_003,
+        );
+        assert!(
+            (high_g.vocal + high_g.dance + high_g.visual)
+                > (low_g.vocal + low_g.dance + low_g.visual),
+            "water-filling must overflow capped primary training to secondary axes: low={low_g:?} high={high_g:?}"
         );
     }
 }
