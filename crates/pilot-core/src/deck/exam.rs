@@ -187,13 +187,14 @@ pub(super) fn project_final_stats(
 
     // Calibrated scenario-aware expected per-day gains (including SP/Star/support
     // and midterm placement bonuses). H.I.F Main (`produce-008`) carries over stats
-    // from Qualifier with no lesson days remaining.
+    // from Qualifier and still has Week-1 Open Lessons / SP Lessons and School Events
+    // before Round 1 (~+989 real Week-1 gains in live runs).
     let (sp_base, lesson_base, event_base, midterm_base, shop_base) = match produce_id {
         "produce-006" => (270.0, 165.0, 90.0, 210.0, 30.0),
         "produce-007" => (255.0, 155.0, 85.0, 190.0, 30.0),
         "produce-003" => (215.0, 130.0, 75.0, 150.0, 25.0),
         "produce-004" | "produce-005" => (210.0, 130.0, 75.0, 160.0, 25.0),
-        "produce-008" => (0.0, 0.0, 0.0, 60.0, 10.0),
+        "produce-008" => (220.0, 150.0, 150.0, 60.0, 10.0),
         _ => (150.0, 95.0, 50.0, 90.0, 15.0),
     };
     let mut total_base_gain = 0.0;
@@ -901,6 +902,45 @@ mod tests {
         );
         assert_eq!(p008_interval.max_stamina, 36);
         assert_eq!(p008_interval.stamina, 15); // never artificially bumped to 31..37
+
+        // produce-008 Week-1 early steps (2 SP lessons + 2 school events + Shop + Midterm + Interval):
+        // calibrated gains match ~+989 real Week-1 gains instead of underpredicting by -415.
+        let hif_main_target: Target = serde_json::from_value(json!({
+            "gimmickId": "",
+            "turn": 12,
+            "vocal": 3,
+            "dance": 1,
+            "visual": 1,
+            "scoreCurve": [
+                {"parameter": 100, "vocal": 2000, "dance": 1200, "visual": 1200},
+                {"parameter": 3200, "vocal": 9000, "dance": 5000, "visual": 5000}
+            ]
+        }))
+        .unwrap();
+        let p008_w1 = project_final_stats(
+            "produce-008",
+            [2541, 1221, 807],
+            [200, 100, 100],
+            [3200, 3200, 3200],
+            37,
+            37,
+            0,
+            &hif_main_target,
+            &[
+                Day::Event,
+                Day::SpLesson,
+                Day::Event,
+                Day::SpLesson,
+                Day::Shop,
+                Day::Midterm,
+                Day::Shop,
+            ],
+        );
+        let gain_008 = (p008_w1.vocal + p008_w1.dance + p008_w1.visual) - (2541 + 1221 + 807);
+        assert!(
+            (800..=1150).contains(&gain_008) && p008_w1.vocal >= 3100,
+            "produce-008 Week-1 projected gain should match ~+989 real gains, got +{gain_008} ({p008_w1:?})"
+        );
 
         // Water-filling cap monotonicity: higher primary growth never lowers total projected stats.
         let low_g = project_final_stats(

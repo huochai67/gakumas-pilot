@@ -332,14 +332,16 @@ namespace GakumasPilotBridge
             if (actual == nameof(Campus.InGame.ProduceStaminaRecoverSheetPresenter))
             {
                 var staminaSheet = sheet.TryCast<Campus.InGame.ProduceStaminaRecoverSheetPresenter>();
-                var staminaModel = PresenterUtil.ReadModel<Campus.InGame.ProduceStaminaRecoverSheetModel>(staminaSheet);
-                if (expected != actual || staminaModel == null)
+                var staminaModel = staminaSheet?.Model ?? staminaSheet?._model;
+                if (expected != actual || staminaSheet == null || staminaModel == null)
                     return Blocked("stamina recover confirmation requires matching expectedLayer and model");
+                if (staminaSheet.IsDisableInteraction)
+                    return Unavailable("stamina recover sheet interaction disabled");
                 int maxCount = staminaModel.GetMaxStaminaRecoverCount();
                 if (staminaModel.Stamina >= staminaModel.MaxStamina || maxCount <= 0)
                     return Blocked($"stamina recover unavailable: stamina={staminaModel.Stamina}/{staminaModel.MaxStamina}, maxCount={maxCount}");
 
-                // Never trust the game's preset slider/count or stale quote: require explicit count, expectedPrice, and expectedPP.
+                // Never trust the game's preset slider/count or stale quote: require explicit count, expectedPrice (unit), and expectedPP.
                 if (p.ValueKind != JsonValueKind.Object
                     || !p.TryGetProperty("count", out var countEl)
                     || countEl.ValueKind != JsonValueKind.Number
@@ -364,21 +366,32 @@ namespace GakumasPilotBridge
                 if (staminaModel.ProducePoint != expPP)
                     return Blocked($"stamina recover PP mismatch: expected={expPP}, actual={staminaModel.ProducePoint}");
 
-                var staminaView = PresenterUtil.Member(staminaSheet, "_view") as Campus.InGame.ProduceStaminaRecoverSheetView;
+                var staminaView = staminaSheet._view;
                 var slider = staminaView?.CountSlider;
+                bool sliderActive = slider != null && slider.gameObject.activeInHierarchy;
                 int curCount = staminaModel._currentStaminaRecoverCount?.Value ?? staminaModel.CurrentStaminaRecoverCount?.Value ?? 0;
-                if (curCount != wantCount)
+                if (sliderActive)
                 {
-                    if (slider != null && slider.gameObject.activeInHierarchy)
+                    if (slider.Model == null || wantCount < slider.Model.MinCount || wantCount > slider.Model.MaxCount)
+                        return Blocked($"stamina recover slider count out of range: requested={wantCount}, min={slider.Model?.MinCount}, max={slider.Model?.MaxCount}");
+                    var curSliderProp = slider.Model._count;
+                    int curSlider = curSliderProp != null ? curSliderProp.Value : (slider.Model.Count?.Value ?? -1);
+                    if (curCount != wantCount || curSlider != wantCount)
                         slider.SetCount(wantCount);
-                    else
-                        staminaModel.SetCurrentStaminaRecoverCount(wantCount);
                 }
-                // Read back both the bound sheet model and the slider model (when active).
+                else if (curCount != wantCount)
+                {
+                    staminaModel.SetCurrentStaminaRecoverCount(wantCount);
+                }
+
+                // Re-verify the sheet remained foreground and both bound model and slider match wantCount.
+                if (ScreenLayerManager.Instance?.GetTopLayer()?.TryCast<Campus.InGame.ProduceStaminaRecoverSheetPresenter>()?.Pointer != staminaSheet.Pointer
+                    || staminaSheet.IsDisableInteraction)
+                    return Blocked("stamina recover sheet changed while setting count");
                 int modelCount = staminaModel._currentStaminaRecoverCount?.Value ?? staminaModel.CurrentStaminaRecoverCount?.Value ?? 0;
                 if (modelCount != wantCount)
                     return Blocked($"stamina recover count mismatch: expected={wantCount}, model={modelCount}");
-                if (slider != null && slider.gameObject.activeInHierarchy)
+                if (sliderActive)
                 {
                     var sliderProp = slider.Model?._count;
                     int sliderCount = sliderProp != null ? sliderProp.Value : (slider.Model?.Count?.Value ?? -1);
@@ -387,8 +400,13 @@ namespace GakumasPilotBridge
                 }
 
                 int totalCost = staminaModel.GetConsumeProducePoint(modelCount);
-                if (staminaModel.ProducePoint < totalCost)
+                if (totalCost < 0 || staminaModel.ProducePoint < totalCost)
                     return Blocked($"stamina recover insufficient PP: totalCost={totalCost}, pp={staminaModel.ProducePoint}");
+                if (p.TryGetProperty("expectedTotalCost", out var totalCostEl) && totalCostEl.ValueKind != JsonValueKind.Null)
+                {
+                    if (totalCostEl.ValueKind != JsonValueKind.Number || !totalCostEl.TryGetInt32(out int expTotalCost) || expTotalCost != totalCost)
+                        return Blocked($"stamina recover total cost mismatch: expected={totalCostEl}, actual={totalCost}");
+                }
             }
             if (actual == nameof(ShopProductConfirmSheetPresenter))
             {

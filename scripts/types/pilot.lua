@@ -29,6 +29,7 @@
 ---@field active boolean
 ---@field clickable? boolean
 ---@field interactable? boolean
+---@field canvasReady? boolean
 
 ---@class ExchangeItem
 ---@field id string
@@ -531,7 +532,7 @@
 ---@field tap_path fun(params: { path: string, expectedLayer?: string }): ActionResult
 ---@field invoke_callback fun(params: { path: string, expectedLayer?: string }): ActionResult
 ---@field tap_at fun(params: { x: number, y: number }): ActionResult
----@field sheet_confirm fun(params?: { expectedLayer?: string, expectedPrice?: integer, expectedPP?: integer, count?: integer, itemId?: string, pickerId?: integer, exchangeId?: string, price?: integer, quantity?: integer, currencyId?: string, reserve?: integer, kind?: string, drawCount?: integer, drawCost?: integer }): ActionResult
+---@field sheet_confirm fun(params?: { expectedLayer?: string, expectedPrice?: integer, expectedPP?: integer, expectedTotalCost?: integer, count?: integer, itemId?: string, pickerId?: integer, exchangeId?: string, price?: integer, quantity?: integer, currencyId?: string, reserve?: integer, kind?: string, drawCount?: integer, drawCost?: integer }): ActionResult
 ---@field sheet_close fun(params?: { expectedLayer?: string }): ActionResult
 ---@field ap_recover_item fun(params: {expectedLayer:string, sheetId:integer, itemId:string, recovery:integer, stock:integer, ap:integer, quantity:integer}): ActionResult
 ---@field loading_hide fun(): ActionResult
@@ -667,12 +668,12 @@
 ---@field require_master fun() Raises if the local rules cannot be loaded.
 ---@field contest_simulate fun(req: ContestRequest): ContestResult
 ---@field choose_card fun(req: { state: table, offer: table, options?: table }): PilotCardChoice
----@field choose_deck_mutation fun(req: { kind: "reward"|"upgrade"|"delete"|"change"|"customize"|"shop", state: table, offer?: table, overlay?: table, shop?: table, cardNumber?: integer, cardNumbers?: integer[], card?: table, customizeOptions?: table[], allowSkip?: boolean, reservePP?: integer, ppPenaltyPerPoint?: number, includeServices?: boolean, refreshCount?: integer, maxShopRefreshes?: integer, options?: table }): PilotDeckMutationChoice
+---@field choose_deck_mutation fun(req: { kind: "reward"|"upgrade"|"delete"|"change"|"customize"|"shop", state: table, offer?: table, overlay?: table, shop?: table, cardNumber?: integer, cardNumbers?: integer[], card?: table, customizeOptions?: table[], allowSkip?: boolean, availablePP?: integer, reservePP?: integer, ppPenaltyPerPoint?: number, includeServices?: boolean, refreshCount?: integer, maxShopRefreshes?: integer, options?: table }): PilotDeckMutationChoice
 ---@field evaluate_memory_loadouts fun(req: { produceId: string, idolCardId: string, producerLevel?: integer, isSelectionMemory?: boolean, baseStats?: table, idolStats?: table, finalExam: table, baseDeck?: table[], items?: table[], baseItems?: table[], supportCards?: table[], drinks?: table[], future?: string[], blocked?: string[], maxMemories?: integer, poolSize?: integer, maxLoadouts?: integer, baselineMemoryIds?: string[], recommendedMemoryIds?: string[], equippedMemoryIds?: string[], ratingWeight?: number, options?: table, loadouts?: table[], memories?: ProduceMemoryCandidate[] }): PilotMemoryEvaluation
 ---@field solve_exam fun(req: { mode?: string, budgetMs?: integer, threads?: integer, openingJson?: table, obs?: table, loadout?: table }): table
 ---@field exam_session_reset fun()
 ---@field exam_session_info fun(): table
----@field exam_session_step fun(examState: table, opts?: { mode?: string, budgetMs?: integer, threads?: integer, resetSession?: boolean, useDrinks?: boolean, targetScore?: integer }): table
+---@field exam_session_step fun(examState: table, opts?: { mode?: string, budgetMs?: integer, threads?: integer, resetSession?: boolean, useDrinks?: boolean, excludedDrinkSlots?: integer[], targetScore?: integer }): table
 ---@field solve_live_exam fun(opts?: { mode?: string, budgetMs?: integer, threads?: integer, resetSession?: boolean }): table
 
 ---@class PilotTime

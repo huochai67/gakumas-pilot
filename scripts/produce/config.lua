@@ -305,6 +305,7 @@ M.defaults = {
     produceId = "",
     targetCharacterId = "",
     targetIdolCardId = "",
+    selectionMemoryId = "",
     autoSelectSupportCards = false,
     autoSelectMemoryCards = false,
     useMemorySolver = true,

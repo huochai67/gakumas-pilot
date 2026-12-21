@@ -288,7 +288,7 @@ function M:exam_result(result)
         exam.audition = result
         if result.isComplete == false or type(result.score) ~= "number" then return end
         exam.score = result.score
-        exam.source = "exam_result"
+        exam.source = (type(result.source) == "string" and result.source ~= "") and result.source or "exam_result"
     else
         return
     end

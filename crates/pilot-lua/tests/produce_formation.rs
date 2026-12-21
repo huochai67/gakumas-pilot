@@ -699,6 +699,40 @@ fn hif_main_1_selection_memory_prepare_and_start_flow() {
         -- 6. Strict safety failures: unverified bridge flag or tampered digest at start_confirm.
         assert(not run_hif("unverified", true).ok and not started)
         assert(not run_hif("tamper", true).ok and not started)
+
+        -- 7. Transient selectionMemoryId pin: verifies owned/selectable/idol-matched memory,
+        --    selects exact pinned memory ("sel_1") even when solver prefers "sel_2", and logs telemetry!
+        local config = require("produce.config")
+        local saved = {}
+        local resolved = config.resolve({ selectionMemoryId = "sel_1" }, nil, saved)
+        assert(resolved.selectionMemoryId == "sel_1" and saved.selectionMemoryId == nil)
+        assert(config.resolve({}, nil, saved).selectionMemoryId == "")
+
+        recorded = {}
+        local r_pin = run_hif("pinned", true, { selectionMemoryId = "sel_1" })
+        assert(r_pin.ok and r_pin.started, tostring(r_pin.error))
+        assert(selectedIds and #selectedIds == 1 and selectedIds[1] == "sel_1",
+            "selectionMemoryId pin must select exact pinned memory sel_1, got " .. tostring(selectedIds and selectedIds[1]))
+        assert(#recorded == 1 and recorded[1].kind == "memory_solver" and recorded[1].pinnedMemoryId == "sel_1")
+
+        -- Pin rejects missing/unknown, rental, unselectable, or wrong-idol memory with 0 writes!
+        local r_missing = run_hif("pin_missing", true, { selectionMemoryId = "sel_unknown" })
+        assert(not r_missing.ok and #calls == 0 and not started)
+
+        local origCand = pilot.read.produce_memory_candidates
+        for _, badCase in ipairs({ "rental", "unselectable", "wrong_idol", "wrong_char" }) do
+            pilot.read.produce_memory_candidates = function()
+                local c = origCand()
+                if badCase == "rental" then c.memories[1].isRental = true
+                elseif badCase == "unselectable" then c.memories[1].selectable = false
+                elseif badCase == "wrong_idol" then c.memories[1].idolCardId = "other_idol"
+                elseif badCase == "wrong_char" then c.memories[1].characterId = "other_chr" end
+                return c
+            end
+            local r_bad = run_hif("pin_" .. badCase, true, { selectionMemoryId = "sel_1", targetCharacterId = "chr-hif" })
+            assert(not r_bad.ok and #calls == 0 and not started, "expected pin rejection for " .. badCase)
+        end
+        pilot.read.produce_memory_candidates = origCand
     "#)
     .exec()
     .unwrap();

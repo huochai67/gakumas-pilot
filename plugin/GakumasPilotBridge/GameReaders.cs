@@ -621,7 +621,8 @@ namespace GakumasPilotBridge
                 bool interactable = active && (campus != null
                     ? campus.IsEnabled && !campus.IsDisabled
                     : button != null && button.isActiveAndEnabled && button.IsInteractable());
-                nodes.Add(new { path, name, active, text, clickable, interactable });
+                bool canvasReady = active && ProduceBridge.IsCanvasChainReady(t);
+                nodes.Add(new { path, name, active, text, clickable, interactable, canvasReady });
             }
             for (int i = 0; i < t.childCount; i++)
                 WalkLayout(t.GetChild(i), path, depth + 1, includeInactive, nodes);

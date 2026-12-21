@@ -237,6 +237,87 @@ async fn hif_round_advances_once_without_using_retry_or_buying_interval_items() 
 }
 
 #[tokio::test]
+async fn hif_round_confirms_exam_result_and_waits_for_go_button_canvas_ready() {
+    let files = collect(
+        r#"
+        local run = require("produce.run_produce")
+        local base = "ScreenHeaderFooterCanvas/ContentArea/"
+        local score = base .. "AuditionResultHifScoreAnimation/"
+        local go = base .. "ResultRoot/ButtonRoot/GoButton"
+        local time, clicks, phase = 0, 0, "exam"
+        pilot.recover = function() end
+        pilot.sleep = function() end
+        pilot.wait.exam_turn_ready = function() end
+        pilot.time.monotonic_ms = function() return time end
+        pilot.wait.change = function(ms)
+            time = time + ms
+            if clicks == 1 and time >= 3500 then phase = "done" end
+        end
+        pilot.state = function()
+            if phase == "exam" then return { screen = "exam", topLayer = "(none)" } end
+            if phase == "hif_result" then return { screen = "AuditionBattleResultHif", topLayer = "(none)" } end
+            return { screen = "home", topLayer = "(none)" }
+        end
+        pilot.read.produce_state = function()
+            return {
+                produceId = "produce-008", idolCardId = "i_card-ttmr-3-000",
+                inProgress = phase ~= "done", status = phase == "done" and "Finished" or "StepAction",
+                stepNumber = 7, stepType = "AuditionMid1", producePoint = 220, stamina = 29, maxStamina = 37,
+            }
+        end
+        pilot.read.exam_result = function() return { active = false } end
+        pilot.read.exam_state = function()
+            if phase == "exam" then
+                return {
+                    active = true, isInitialized = true, isInProgress = true,
+                    produceId = "produce-008", stepType = "AuditionMid1",
+                    currentTurn = 9, limitTurn = 9, score = 242825, stamina = 29, maxStamina = 37,
+                    vocalBonusPermil = 25000, danceBonusPermil = 12000, visualBonusPermil = 10000,
+                    isShowTurnEndButton = true, hand = { { id = "c1", playable = true } }, drinks = {},
+                }
+            end
+            return { active = false }
+        end
+        pilot.solver.exam_session_step = function() return { action = { "end" } } end
+        pilot.act.exam_end_turn = function()
+            phase = "hif_result"
+            return { message = "ended turn via EndTurnRequestAsync" }
+        end
+        pilot.read.layout = function()
+            -- Fade-in lasts until time >= 2000ms (canvasReady=false -> 0 blocked clicks!).
+            local ready = time >= 2000
+            local function node(p, t, cr) return { active = true, path = p, text = t, interactable = true, canvasReady = cr } end
+            return { nodes = {
+                node(go, nil, ready), node(go .. "/ButtonRoot/Main/Text", "次へ", ready),
+                node(score .. "Title/Title", "H.I.F本戦"),
+                node(score .. "Title/SubTitle", "ラウンド1結果"),
+                node(score .. "ExamScoreRoot/ExamScore/ExamScoreValue", "242,825"),
+                node(score .. "EvaluationPointsRoot/ScoreValueRoot/ScoreValue", "291,390"),
+            } }
+        end
+        pilot.act.click_path = function(p)
+            assert(p.path == go and p.expectedLayer == "(none)")
+            assert(time >= 2000, "GoButton clicked before canvasReady became true at t=" .. tostring(time))
+            clicks = clicks + 1
+            return { status = "requested", message = "clicked GoButton" }
+        end
+        run.run({ args = { maxProduceTicks = 4 } })
+        assert(clicks == 1, "expected exactly 1 GoButton click after fade-in, got " .. tostring(clicks))
+    "#,
+    )
+    .await;
+    let exam_res = files["produce.jsonl"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["kind"] == "produce_exam_result")
+        .expect("produce_exam_result row");
+    assert_eq!(exam_res["data"]["score"], 242825);
+    assert_eq!(exam_res["data"]["source"], "hif_round");
+    assert!(exam_res["data"]["missingReason"].is_null());
+}
+
+#[tokio::test]
 async fn change_card_requires_matching_preview_before_one_confirmation() {
     collect(
         r#"

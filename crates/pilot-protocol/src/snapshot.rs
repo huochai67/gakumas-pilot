@@ -227,6 +227,8 @@ pub struct LayoutNode {
     pub text: String,
     pub clickable: bool,
     pub interactable: Option<bool>,
+    #[serde(default)]
+    pub canvas_ready: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

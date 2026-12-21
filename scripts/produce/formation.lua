@@ -138,6 +138,8 @@ function M.run(cfg, result, allow_start, trace)
     local memory_chosen_by_solver, memory_solver_fallback = false, false
     local baseline_captured, baseline_ids, baseline_deck = false, nil, nil
     local expected_memory_deck, memory_solver_summary = nil, nil
+    local pinned_selection_id = (type(cfg.selectionMemoryId) == "string" and cfg.selectionMemoryId ~= "")
+        and cfg.selectionMemoryId or nil
 
     local function memory_solver_enabled()
         return is_memory_stage(stage)
@@ -259,6 +261,94 @@ function M.run(cfg, result, allow_start, trace)
             local reply, reason = send(f, "next")
             if not reply then return fail(reason) end
             phase = "transition"
+            return
+        elseif phase == "auto" and stage == "selection_memory_select" and pinned_selection_id then
+            if type(pilot.read) ~= "table" or type(pilot.read.produce_memory_candidates) ~= "function" then
+                return fail("无法读取预选回忆候选以核对指定预选回忆")
+            end
+            local ok_read, cand = pcall(pilot.read.produce_memory_candidates)
+            if not ok_read or type(cand) ~= "table" or cand.active ~= true then
+                return fail("无法读取预选回忆候选：" .. tostring(type(cand) == "table" and cand.error or cand))
+            elseif cand.produceId ~= produce or cand.idolCardId ~= idol or cand.layer ~= "(none)" then
+                return fail("预选回忆候选与当前编成画面不符")
+            elseif cand.guard ~= f.guard then
+                return
+            end
+            local matched_memory = nil
+            for _, m in ipairs(cand.memories or {}) do
+                if type(m) == "table" and m.memoryId == pinned_selection_id then
+                    matched_memory = m
+                    break
+                end
+            end
+            if not matched_memory
+                or matched_memory.isRental == true
+                or matched_memory.selectable == false
+                or matched_memory.isSelectionMemory == false
+                or (matched_memory.idolCardId ~= nil and matched_memory.idolCardId ~= "" and matched_memory.idolCardId ~= idol)
+                or (matched_memory.characterId ~= nil and matched_memory.characterId ~= "" and not matches(cfg.targetCharacterId, matched_memory.characterId)) then
+                return fail("指定的预选回忆不可用或不匹配：" .. pinned_selection_id)
+            end
+            -- Optionally run memory_solver telemetry for audit/comparison while strictly selecting the pinned memory.
+            if memory_solver_enabled() then
+                local eval_req = build_live_memory_request(cand, cand.recommendedMemoryIds or cand.equippedMemoryIds)
+                if eval_req then
+                    local ok_solve, eval_res = pcall(pilot.solver.evaluate_memory_loadouts, eval_req)
+                    if ok_solve and type(eval_res) == "table" and type(eval_res.bestMemoryIds) == "table" then
+                        memory_solver_summary = {
+                            pinnedMemoryId = pinned_selection_id,
+                            bestId = eval_res.bestId,
+                            bestMemoryIds = eval_res.bestMemoryIds,
+                            baselineId = eval_res.baselineId,
+                            baselineDelta = eval_res.baselineDelta,
+                            eligibleMemoryCount = eval_res.eligibleMemoryCount,
+                            prescreenedCount = eval_res.prescreenedCount,
+                            evaluatedLoadoutCount = eval_res.evaluatedLoadoutCount,
+                            samples = eval_res.samples,
+                            elapsedMs = eval_res.elapsedMs,
+                        }
+                        local solver_event = {
+                            kind = "memory_solver",
+                            stage = stage,
+                            produceId = produce,
+                            idolCardId = idol,
+                            pinnedMemoryId = pinned_selection_id,
+                            bestId = memory_solver_summary.bestId,
+                            bestMemoryIds = memory_solver_summary.bestMemoryIds,
+                            baselineId = memory_solver_summary.baselineId,
+                            baselineDelta = memory_solver_summary.baselineDelta,
+                            eligibleMemoryCount = memory_solver_summary.eligibleMemoryCount,
+                            prescreenedCount = memory_solver_summary.prescreenedCount,
+                            evaluatedLoadoutCount = memory_solver_summary.evaluatedLoadoutCount,
+                            samples = memory_solver_summary.samples,
+                            elapsedMs = memory_solver_summary.elapsedMs,
+                        }
+                        if trace and trace.event then
+                            trace:event(solver_event)
+                        elseif cfg.recordDeckDecisions ~= false and type(pilot.record_produce_event) == "function" then
+                            pcall(pilot.record_produce_event, solver_event)
+                        end
+                    end
+                end
+            end
+            pilot.log("[prepare] selectionMemoryId pin verified -> selecting " .. pinned_selection_id)
+            local prep2 = pilot.read.produce_prepare_state({includeFormation = true})
+            local f2 = prep2 and prep2.formation
+            if type(f2) ~= "table" or f2.stage ~= stage or f2.layer ~= "(none)"
+                or f2.produceId ~= produce or f2.idolCardId ~= idol or type(f2.problem) == "string" then
+                return fail("预选回忆核对期间编成画面发生变化")
+            end
+            for key, deck in pairs(decks) do
+                if deck ~= f2[key] then return fail("已核对的阵容发生变化：" .. key) end
+            end
+            local reply, reason = send(f2, "select_memories", { memoryIds = { pinned_selection_id } })
+            if not reply then return fail(reason or "select_memories failed") end
+            if type(reply.selectedDeck) ~= "string" or reply.selectedDeck == "" then
+                return fail("缺少预选回忆核对摘要")
+            end
+            expected_memory_deck = reply.selectedDeck
+            memory_chosen_by_solver = true
+            phase = "solver_verify"
             return
         elseif phase == "auto" and memory_solver_enabled() then
             local ok_read, cand = pcall(pilot.read.produce_memory_candidates)

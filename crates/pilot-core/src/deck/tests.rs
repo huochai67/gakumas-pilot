@@ -199,7 +199,7 @@ fn adaptive_min_samples_raises_floor_for_early_high_variance_offers() {
 }
 
 #[test]
-fn free_zero_pp_customize_blocks_premature_shop_refresh() {
+fn interval_customize_entry_does_not_blindly_block_refresh_without_positive_buy() {
     let shop: ShopSnapshot = serde_json::from_value(json!({
         "producePoint": 245,
         "shopKind": "interval",
@@ -214,9 +214,23 @@ fn free_zero_pp_customize_blocks_premature_shop_refresh() {
         ]
     }))
     .unwrap();
-    let res = evaluate_shop_refresh(&shop, 0, 0, 0, 4, false);
-    assert_eq!(res["recommend"], false);
-    assert_eq!(res["reason"], "buy_current_shelf_first");
+    // Interval #9 CardCustomize has 0-PP entry ONLY; actual recipes cost 40-70+ PP.
+    // When solver found no positive-EV buy (including customize), refresh is allowed!
+    let res_skip = evaluate_shop_refresh(&shop, 0, 0, 0, 4, false);
+    assert_eq!(res_skip["recommend"], true);
+    assert_eq!(res_skip["reason"], "pre_final_leftover_pp");
+
+    // When solver found a positive-EV buy on the shelf (including a worthwhile customize), buy first.
+    let res_buy = evaluate_shop_refresh(&shop, 0, 0, 0, 4, true);
+    assert_eq!(res_buy["recommend"], false);
+    assert_eq!(res_buy["reason"], "buy_current_shelf_first");
+
+    // Customize PP penalty prices optional interval customizes cleanly against Skip.
+    let hif_obj = exam::default_objective("produce-008");
+    let pen_skip_final = customize_pp_penalty(&hif_obj, 0, true, None, 3000.0);
+    assert!(pen_skip_final > 0.0, "optional interval customize must price recipe PP cost");
+    assert_eq!(customize_pp_penalty(&hif_obj, 0, false, None, 3000.0), 0.0);
+    assert!((customize_pp_penalty(&hif_obj, 0, true, Some(0.25), 3000.0) - 0.25).abs() < 1e-9);
 }
 
 #[test]
@@ -499,4 +513,45 @@ fn unified_shop_drinks_and_multi_card_customize_solve_when_master_present() {
     let cust_ranks = cust_res["rankings"].as_array().unwrap();
     assert!(cust_ranks.iter().any(|r| r["cardNumber"] == 10));
     assert!(cust_ranks.iter().any(|r| r["cardNumber"] == 20));
+    assert!(cust_ranks.iter().all(|r| r["cost"].is_i64()));
+
+    // 4. Interval customize with insufficient PP (`availablePP = 10`, `allowSkip = true`) returns clean Skip!
+    let low_pp_cust = choose_mutation(
+        Arc::clone(&master),
+        json!({
+            "kind": "customize",
+            "state": base_state(vec![], false),
+            "cardNumbers": [10, 20],
+            "allowSkip": true,
+            "availablePP": 10,
+            "options": {"maxSamples": 8, "minSamples": 8}
+        }),
+        Instant::now(),
+    )
+    .expect("low-pp customize skip");
+    assert_eq!(low_pp_cust["action"], "skip");
+    assert_eq!(low_pp_cust["customizeIndex"], -1);
+
+    // 5. Interval shop with PP < 40 excludes #9 CardCustomize (recipes cost >=40 PP even if entry is 0 PP).
+    let low_pp_shop = choose_mutation(
+        Arc::clone(&master),
+        json!({
+            "kind": "shop",
+            "state": base_state(vec![], false),
+            "shop": {
+                "producePoint": 30,
+                "shopKind": "interval",
+                "items": [
+                    {"index": 9, "resourceType": "CardCustomize", "resourceId": "", "price": 0, "remainCount": 2, "canBuy": true}
+                ]
+            },
+            "reservePP": 0,
+            "includeServices": true,
+            "options": {"maxSamples": 8, "minSamples": 8}
+        }),
+        Instant::now(),
+    )
+    .expect("low-pp interval shop");
+    assert_eq!(low_pp_shop["action"], "skip");
+    assert!(low_pp_shop["rankings"].as_array().unwrap().is_empty());
 }

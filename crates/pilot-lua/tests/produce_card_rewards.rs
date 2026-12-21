@@ -1179,12 +1179,12 @@ fn interval_free_customize_stamina_unified_drinks_disabled_replan_and_select_car
         end
         pilot.act.sheet_confirm = function(p)
             if p.expectedLayer == 'ProduceStaminaRecoverSheetPresenter' then
-                assert(p.count == 1 and p.expectedPrice == 10 and p.expectedPP == curPP,
-                    'stamina confirm must pass count=1, expectedPrice=10, expectedPP')
+                assert(p.count == 2 and p.expectedPrice == 10 and p.expectedPP == curPP and p.expectedTotalCost == 20,
+                    'stamina confirm must batch count=2, expectedPrice=10, expectedPP, expectedTotalCost=20, got count=' .. tostring(p.count))
                 staminaConfirms[#staminaConfirms + 1] = p
                 staminaSheetOpen = false
-                curPP = curPP - 10
-                curHP = math.min(maxHP, curHP + 12)
+                curPP = curPP - 10 * p.count
+                curHP = math.min(maxHP, curHP + 12 * p.count)
                 return { status = 'requested', message = 'sheet_confirmed' }
             elseif p.expectedLayer == 'ShopConfirm' then
                 shopConfirmOpen = false
@@ -1208,8 +1208,22 @@ fn interval_free_customize_stamina_unified_drinks_disabled_replan_and_select_car
             -- Shop solver: drinksEvaluated=true!
             if shelfVer == 1 then
                 local slot0 = req.shop.items[1]
-                if slot0 and slot0.canBuy ~= false then
-                    -- First recommends slot 0 (which will return SHOP_BUY_DISABLED!) and skips slot 4 drink.
+                if custRemain > 0 then
+                    -- Once HP is safe (>= 78%), solver ranks #9 CardCustomize highest when worthwhile!
+                    return {
+                        kind = 'shop', action = 'buy', index = 9, drinksEvaluated = true,
+                        effectiveReservePP = 0, futureSpendDays = 0,
+                        skip = { utility = 100 },
+                        rankings = {
+                            { index = 9, utility = 220, resourceType = 'CardCustomize', price = 40 },
+                            { index = 0, utility = 200, resourceType = 'ProduceCard', price = 70 },
+                            { index = 4, utility = 90, resourceType = 'ProduceDrink', price = 60 },
+                        },
+                        shopRefresh = { recommend = false, reason = 'buy_current_shelf_first' },
+                        samples = 12, elapsedMs = 10,
+                    }
+                elseif slot0 and slot0.canBuy ~= false then
+                    -- Next recommends slot 0 (which will return SHOP_BUY_DISABLED!) and skips slot 4 drink.
                     return {
                         kind = 'shop', action = 'buy', index = 0, drinksEvaluated = true,
                         effectiveReservePP = 0, futureSpendDays = 0,
@@ -1257,11 +1271,14 @@ fn interval_free_customize_stamina_unified_drinks_disabled_replan_and_select_car
         local ps = h.read_decision_state(cfg)
         local ok, msg = h.handle_shop(intervalShop(), cfg, ps)
         assert(ok, msg)
-        -- Both 0-PP #9 CardCustomize uses executed!
-        assert(custRemain == 0, 'both free 0-PP customizes must be used, remain=' .. tostring(custRemain))
+        -- Stamina healed FIRST in 1 batched RPC (count=2: 15 -> 36 >= ceil(36*0.78)=29) BEFORE #9 CardCustomize!
+        assert(shopBuys[1] == 10 and shopBuys[2] == 9,
+            'Batched Stamina #10 (1 RPC) must run before #9 CardCustomize, got ' .. tostring(shopBuys[1]) .. ',' .. tostring(shopBuys[2]))
+        assert(#staminaConfirms == 1 and staminaConfirms[1].count == 2 and curHP == 36,
+            'expected 1 batched stamina confirm (count=2) -> HP 36, got ' .. tostring(#staminaConfirms) .. '/' .. tostring(curHP))
+        -- Both solver-ranked #9 CardCustomize uses executed AFTER HP was safe!
+        assert(custRemain == 0, 'both solver-ranked customizes must be used after HP safe, remain=' .. tostring(custRemain))
         assert(#overlayCalls >= 4 and overlayCalls[1].targetCardNumber == 22)
-        -- Stamina healed 15 -> 27 -> 36 (2 buys of 10 PP, stops once >= 36 - 4 = 32)!
-        assert(#staminaConfirms == 2 and curHP == 36, 'expected 2 stamina confirms -> HP 36, got ' .. tostring(#staminaConfirms) .. '/' .. tostring(curHP))
         -- Slot 0 SHOP_BUY_DISABLED did not strand PP: replanned, refreshed (-50 PP), bought post-refresh drink #4 (-60 PP)!
         assert(#refreshCalls == 1, 'expected 1 PP refresh after disabled slot replan, got ' .. tostring(#refreshCalls))
         assert(curPP == 30, 'expected 160 - 20(stam) - 50(ref) - 60(drink) = 30 PP left, got ' .. tostring(curPP))
@@ -1323,6 +1340,16 @@ fn interval_free_customize_stamina_unified_drinks_disabled_replan_and_select_car
                 return { kind = 'customize', action = 'customize', cardNumber = 22, customizeIndex = 0,
                     samples = 12, elapsedMs = 10 }
             end
+            if custRemain > 0 then
+                return {
+                    kind = 'shop', action = 'buy', index = 9, drinksEvaluated = true,
+                    effectiveReservePP = 0, futureSpendDays = 0,
+                    skip = { utility = 100 },
+                    rankings = { { index = 9, utility = 220, resourceType = 'CardCustomize', price = 40 } },
+                    shopRefresh = { recommend = false, reason = 'buy_current_shelf_first' },
+                    samples = 12, elapsedMs = 10,
+                }
+            end
             return {
                 kind = 'shop', action = 'skip', index = nil, drinksEvaluated = true,
                 effectiveReservePP = 0, futureSpendDays = 0,
@@ -1363,5 +1390,531 @@ fn interval_free_customize_stamina_unified_drinks_disabled_replan_and_select_car
         local okSimple = h.handle_shop(intervalShop(), cfg, h.read_decision_state(cfg))
         assert(not simpleSheetConfirmed, 'handle_shop must never auto-confirm generic SimpleSheetPresenter')
         assert(not okSimple, 'handle_shop must abort cleanly instead of exiting with unexpected SimpleSheetPresenter active')
+    "#);
+}
+
+#[test]
+fn interval_stamina_first_before_customize_and_shop_passes_preserved() {
+    run(r#"
+        local h = require('produce.handlers')
+        pilot.warn = function() end
+        pilot.wait.event = function() end
+
+        -- Exact e80bd1 Step 8 replay: 3/37 HP, 220 PP, Stamina +2 HP for 10 PP,
+        -- #9 CardCustomize (0 PP entry, recipes cost 40-70 PP), high-EV drink (75 PP).
+        step = 8
+        remaining = { ['9'] = { 'AuditionFinal|exam' } }
+        local curPP = 220
+        local curHP, maxHP = 3, 37
+        local drinkBought = false
+        local staminaSheetOpen = false
+        local shopConfirmOpen = false
+        local buys = {}
+        local solverCalledAtHP = {}
+
+        pilot.read.produce_state = function(opts)
+            local ps = {
+                stepNumber = step, stepType = 'Interval', produceId = 'produce-008',
+                inProgress = true, stamina = curHP, maxStamina = maxHP, producePoint = curPP,
+                drinks = drinkBought and { { id = 'pdrink_rec' } } or {}, drinkLimit = 3, isDrinkMax = false,
+            }
+            if opts and opts.includeDeckContext then
+                ps.deckContext = {
+                    cards = { { number = 11, id = 'c_ssr', upgradeCount = 1 } },
+                    remaining = remaining,
+                    forecast = opts.includeDeckForecast and { producerLevel = 60 },
+                }
+            end
+            return ps
+        end
+
+        local function shopSnap()
+            return {
+                shopScreenOpen = true, shopKind = 'interval', producePoint = curPP,
+                refreshEnabled = true, refreshReady = true, refreshUsesProducePoint = true,
+                refreshPrice = 50, refreshRemainCount = -1,
+                items = {
+                    { index = 3, position = 4, resourceType = 'ProduceCard', resourceId = 'c_card',
+                      price = 80, canBuy = true, purchased = false, locked = false, remainCount = -1 },
+                    { index = 6, position = 7, resourceType = 'ProduceDrink', resourceId = 'pdrink_rec',
+                      rarity = 'Sr', price = 75, canBuy = not drinkBought, purchased = drinkBought, locked = false, remainCount = -1 },
+                    { index = 9, position = 10, resourceType = 'CardCustomize', resourceId = '',
+                      slotCategory = 'card_customize', price = 0, remainCount = 2,
+                      canBuy = true, purchased = false, locked = false },
+                    { index = 10, position = 11, resourceType = 'Stamina', resourceId = '',
+                      slotCategory = 'recover_stamina', price = 10, staminaRecoverValue = 2,
+                      remainCount = -1, canBuy = curHP < maxHP, purchased = false, locked = false },
+                },
+            }
+        end
+
+        pilot.read.produce_shop = shopSnap
+        pilot.state = function()
+            if staminaSheetOpen then
+                return { screen = 'ScheduleInterval', layersActive = true, topLayer = 'ProduceStaminaRecoverSheetPresenter', sheetReady = true }
+            end
+            if shopConfirmOpen then
+                return { screen = 'ScheduleInterval', layersActive = true, topLayer = 'ShopConfirm', sheetReady = true }
+            end
+            return { screen = 'ScheduleInterval', layersActive = false, topLayer = '(none)' }
+        end
+        pilot.act.produce_advance = function() return { message = 'nothing to advance' } end
+        pilot.act.produce_shop_exit = function() return { message = 'exited' } end
+        pilot.act.produce_shop_buy = function(p)
+            buys[#buys + 1] = p.index
+            if p.index == 10 then
+                staminaSheetOpen = true
+                return { message = 'produce shop buy clicked (interval, service=Stamina)' }
+            elseif p.index == 6 then
+                shopConfirmOpen = true
+                return { message = 'produce shop buy clicked (interval, slot=buy_drink)' }
+            elseif p.index == 9 then
+                error('#9 CardCustomize must NEVER be opened ahead of urgent Stamina or higher-EV Drink or with PP < 40!')
+            end
+            return { message = 'SHOP_SLOT_EMPTY' }
+        end
+        local staminaConfirms = {}
+        pilot.act.sheet_confirm = function(p)
+            if p.expectedLayer == 'ProduceStaminaRecoverSheetPresenter' then
+                assert(p.count == 13 and p.expectedPrice == 10 and p.expectedPP == curPP and p.expectedTotalCost == 130,
+                    'expected batched count=13, expectedPrice=10, expectedPP=220, expectedTotalCost=130, got count=' .. tostring(p.count))
+                staminaConfirms[#staminaConfirms + 1] = p
+                staminaSheetOpen = false
+                curPP = curPP - 10 * p.count
+                curHP = math.min(maxHP, curHP + 2 * p.count)
+                return { status = 'requested', message = 'sheet_confirmed' }
+            elseif p.expectedLayer == 'ShopConfirm' then
+                shopConfirmOpen = false
+                curPP = curPP - 75
+                drinkBought = true
+                return { status = 'requested', message = 'sheet_confirmed' }
+            end
+            return { status = 'requested', message = 'sheet_confirmed' }
+        end
+
+        pilot.solver.choose_deck_mutation = function(req)
+            solverCalledAtHP[#solverCalledAtHP + 1] = req.state.stamina
+            if not drinkBought and curPP >= 75 then
+                -- Drink #6 (+250) beats CardCustomize #9 (+130) on unified scale!
+                return {
+                    kind = 'shop', action = 'buy', index = 6, drinksEvaluated = true,
+                    effectiveReservePP = 0, futureSpendDays = 0,
+                    skip = { utility = 100 },
+                    rankings = {
+                        { index = 6, utility = 250, resourceType = 'ProduceDrink', price = 75 },
+                        { index = 9, utility = 130, resourceType = 'CardCustomize', price = 60 },
+                    },
+                    shopRefresh = { recommend = false, reason = 'buy_current_shelf_first' },
+                    samples = 24, elapsedMs = 30,
+                }
+            end
+            -- Final pass with 15 PP left: empty skip!
+            return {
+                kind = 'shop', action = 'skip', index = nil, drinksEvaluated = true,
+                effectiveReservePP = 0, futureSpendDays = 0,
+                skip = { utility = 100 }, rankings = {},
+                shopRefresh = { recommend = false, reason = 'insufficient_pp_after_refresh' },
+                samples = 0, elapsedMs = 0,
+            }
+        end
+
+        rows = {}
+        local ok, msg = h.handle_shop(shopSnap(), cfg, h.read_decision_state(cfg))
+        assert(ok, msg)
+        -- 1. Stamina healed FIRST in 1 batched RPC: count=13 * +2 HP = 29/37 (>= math.ceil(37 * 0.78) = 29), 130 PP spent!
+        assert(curHP == 29, 'expected HP healed to 29/37 (>=78%), got ' .. tostring(curHP))
+        assert(#staminaConfirms == 1 and staminaConfirms[1].count == 13 and buys[1] == 10,
+            'expected 1 batched Stamina #10 buy (count=13), got confirms=' .. tostring(#staminaConfirms))
+        -- Solver never wasted time running at 3/37 HP; first ran at 29/37 HP!
+        assert(solverCalledAtHP[1] == 29, 'solver should wait until HP >= 78%, got ' .. tostring(solverCalledAtHP[1]))
+        -- 2. Higher-EV drink bought at buy #2 (90 -> 15 PP), #9 never opened with 15 PP < 40!
+        assert(drinkBought and buys[2] == 6 and #buys == 2 and curPP == 15)
+        -- 3. Shop telemetry: row.mean is NOT overwritten by final empty skip pass; row.passes preserves both passes!
+        local shopRow = rows[#rows]
+        assert(shopRow and shopRow.mean and shopRow.mean.action == 'buy' and #shopRow.mean.rankings == 2,
+            'row.mean must preserve last meaningful buy decision, not trailing empty skip')
+        assert(shopRow.passes and #shopRow.passes == 2
+            and shopRow.passes[1].mean.action == 'buy'
+            and shopRow.passes[2].mean.action == 'skip',
+            'row.passes must preserve every solver pass')
+        assert(shopRow.attempts[1].count == 13 and shopRow.attempts[1].totalCost == 130)
+        assert(shopRow.attempts[2].mean and shopRow.attempts[2].mean.action == 'buy' and shopRow.attempts[2].pass == 2)
+
+        -- 4. Inside #9 CardCustomize overlay when HP is safe & PP >= 40: solver returning action='skip'
+        --    exits overlay cleanly (customizeIndex=-1) and lets handle_shop proceed without looping!
+        curHP, curPP = 32, 120
+        drinkBought = false
+        buys = {}
+        local overlayOpen = false
+        local custExited = false
+        local sawAllowSkip, sawAvailPP = false, nil
+        pilot.read.produce_cards = function()
+            return {
+                customizeScreenOpen = overlayOpen, overlayOpen = overlayOpen,
+                customizePhase = 'select_card', remainingCustomizeCount = 2,
+                selectedCardNumber = 0, selectedCustomizeCount = 0,
+                customizeListReady = true, affordableCardCount = 1,
+                eligibleCardNumbers = { 11 },
+                cards = { { number = 11, produceCardId = 'c_ssr', canCustomize = true } },
+            }
+        end
+        pilot.state = function()
+            if overlayOpen then
+                return { screen = 'ScheduleInterval', layersActive = true, topLayer = 'ProduceCustomizeCardSelectorOverlayPresenter', sheetReady = true }
+            end
+            if shopConfirmOpen then
+                return { screen = 'ScheduleInterval', layersActive = true, topLayer = 'ShopConfirm', sheetReady = true }
+            end
+            return { screen = 'ScheduleInterval', layersActive = false, topLayer = '(none)' }
+        end
+        pilot.act.produce_shop_buy = function(p)
+            buys[#buys + 1] = p.index
+            if p.index == 9 then
+                overlayOpen = true
+                return { message = 'produce shop buy clicked (interval, service=CardCustomize)' }
+            elseif p.index == 6 then
+                shopConfirmOpen = true
+                return { message = 'produce shop buy clicked (interval, slot=buy_drink)' }
+            end
+            return { message = 'SHOP_SLOT_EMPTY' }
+        end
+        pilot.act.produce_customize_choose = function(p)
+            assert(p.customizeIndex == -1, 'expected skip exit customizeIndex=-1, got ' .. tostring(p.customizeIndex))
+            overlayOpen = false
+            custExited = true
+            return { message = 'customize go_next clicked (overlay): ok' }
+        end
+        pilot.solver.choose_deck_mutation = function(req)
+            if req.kind == 'customize' then
+                sawAllowSkip = req.allowSkip == true
+                sawAvailPP = req.availablePP
+                return { kind = 'customize', action = 'skip', customizeIndex = -1, cardNumber = 0, samples = 12, elapsedMs = 10 }
+            end
+            local slot9 = req.shop.items[3]
+            if slot9 and slot9.canBuy ~= false then
+                return {
+                    kind = 'shop', action = 'buy', index = 9, drinksEvaluated = true,
+                    effectiveReservePP = 0, futureSpendDays = 0,
+                    skip = { utility = 100 },
+                    rankings = { { index = 9, utility = 120, resourceType = 'CardCustomize', price = 70 } },
+                    shopRefresh = { recommend = false, reason = 'buy_current_shelf_first' },
+                    samples = 12, elapsedMs = 10,
+                }
+            elseif not drinkBought then
+                return {
+                    kind = 'shop', action = 'buy', index = 6, drinksEvaluated = true,
+                    effectiveReservePP = 0, futureSpendDays = 0,
+                    skip = { utility = 100 },
+                    rankings = { { index = 6, utility = 115, resourceType = 'ProduceDrink', price = 75 } },
+                    shopRefresh = { recommend = false, reason = 'buy_current_shelf_first' },
+                    samples = 12, elapsedMs = 10,
+                }
+            end
+            return {
+                kind = 'shop', action = 'skip', index = nil, drinksEvaluated = true,
+                effectiveReservePP = 0, futureSpendDays = 0,
+                skip = { utility = 100 }, rankings = {},
+                shopRefresh = { recommend = false, reason = 'insufficient_pp_after_refresh' },
+                samples = 0, elapsedMs = 0,
+            }
+        end
+        ok, msg = h.handle_shop(shopSnap(), cfg, h.read_decision_state(cfg))
+        assert(ok and custExited and sawAllowSkip and sawAvailPP == 120,
+            'overlay skip must pass allowSkip=true, availablePP=120 and exit cleanly')
+        assert(drinkBought and curPP == 45 and buys[1] == 9 and buys[2] == 6 and #buys == 2,
+            'after skipping #9 overlay, handle_shop must disable #9 and buy remaining drink without looping')
+    "#);
+}
+
+#[test]
+fn hif_round1_strict_two_drink_conservation_and_zero_whiplash() {
+    run(r#"
+        local exam_loop = require('produce.exam_loop')
+        local baseCfg = {
+            midtermUseDrinks = true,
+            hifRound1ConserveDrinks = true,
+            solverBudgetMs = 400,
+        }
+        -- Drink metadata as provided by produce_state().drinks (exam_state omits descriptions):
+        -- slot 0: ExtraPlay SSR (top-1), slot 1: weak flat stat R (surplus), slot 2: ScoreMult SSR (top-2).
+        local drinkMeta = {
+            d_extraplay = { id = 'd_extraplay', rarity = 'Ssr', planType = 'Common', description = 'スキルカード使用数追加+1' },
+            d_weak_r    = { id = 'd_weak_r',    rarity = 'R',   planType = 'Common', description = 'スコア+10' },
+            d_scoremult = { id = 'd_scoremult', rarity = 'Ssr', planType = 'Sense',  description = 'スコア上昇量増加50%' },
+        }
+        local function make_r1(turn, score, drinks)
+            return {
+                produceId = 'produce-008',
+                stepType = 'AuditionMid1',
+                currentTurn = turn,
+                limitTurn = 9,
+                score = score,
+                vocalBonusPermil = 25000,
+                danceBonusPermil = 12000,
+                visualBonusPermil = 10000,
+                drinks = drinks,
+            }
+        end
+
+        -- 1. With 3 usable drinks on Turn 1: reserves top-2 (slots 0 & 2) via excludedDrinkSlots,
+        --    leaving ONLY surplus slot 1 available to Turn 1's planner (zero T1->T2 whiplash!).
+        local drinks3 = {
+            { index = 0, id = 'd_extraplay', rarity = 'Ssr', canUse = true },
+            { index = 1, id = 'd_weak_r',    rarity = 'R',   canUse = true },
+            { index = 2, id = 'd_scoremult', rarity = 'Ssr', canUse = true },
+        }
+        local optsT1 = exam_loop.build_solve_opts(make_r1(1, 0, drinks3), baseCfg, {}, drinkMeta)
+        assert(optsT1.useDrinks == true)
+        assert(optsT1.excludedDrinkSlots and #optsT1.excludedDrinkSlots == 2
+            and optsT1.excludedDrinkSlots[1] == 0 and optsT1.excludedDrinkSlots[2] == 2,
+            'expected top-2 slots {0, 2} excluded, got ' .. tostring(optsT1.excludedDrinkSlots and table.concat(optsT1.excludedDrinkSlots, ',')))
+
+        -- 2. Once surplus slot 1 is spent (usable == 2): useDrinks MUST be false on ALL remaining turns
+        --    including T8 and T9 (final 2 turns), even when score < 300k!
+        local drinks2 = {
+            { index = 0, id = 'd_extraplay', rarity = 'Ssr', canUse = true },
+            { index = 1, id = '',            rarity = '',    canUse = false },
+            { index = 2, id = 'd_scoremult', rarity = 'Ssr', canUse = true },
+        }
+        for _, turn in ipairs({ 1, 2, 5, 7, 8, 9 }) do
+            local o = exam_loop.build_solve_opts(make_r1(turn, 120000, drinks2), baseCfg, {}, drinkMeta)
+            assert(o.useDrinks == false and o.excludedDrinkSlots == nil,
+                'hard 2-drink reserve floor must hold on turn ' .. tostring(turn))
+        end
+
+        -- 3. Even with 3 usable drinks, score >= 700,000 locks all drinks for Round 2.
+        local optsHigh = exam_loop.build_solve_opts(make_r1(6, 705000, drinks3), baseCfg, {}, drinkMeta)
+        assert(optsHigh.useDrinks == false and optsHigh.excludedDrinkSlots == nil)
+
+        -- 4. Round 2 (AuditionFinal) unlocks ALL conserved drinks with no exclusions!
+        local r2 = make_r1(1, 0, drinks2)
+        r2.stepType = 'AuditionFinal'
+        local optsR2 = exam_loop.build_solve_opts(r2, baseCfg, {}, drinkMeta)
+        assert(optsR2.useDrinks == true and optsR2.excludedDrinkSlots == nil)
+
+        -- 5. Explicit hifRound1ConserveDrinks=false disables conservation cleanly.
+        local optsOff = exam_loop.build_solve_opts(make_r1(8, 120000, drinks2),
+            { midtermUseDrinks = true, hifRound1ConserveDrinks = false }, {}, drinkMeta)
+        assert(optsOff.useDrinks == true and optsOff.excludedDrinkSlots == nil)
+    "#);
+}
+
+#[test]
+fn interval_stamina_batched_count_and_delayed_post_confirm_pp_wait_until() {
+    run(r#"
+        local h = require('produce.handlers')
+        local nowMs = 0
+        local waitChangeCalls = 0
+        local pendingRpc = nil
+
+        local function settle_if_due()
+            if pendingRpc and nowMs >= pendingRpc.atMs then
+                local fn = pendingRpc.apply
+                pendingRpc = nil
+                fn()
+            end
+        end
+
+        pilot.time = {
+            monotonic_ms = function()
+                settle_if_due()
+                return nowMs
+            end,
+        }
+        pilot.wait.change = function(ms)
+            waitChangeCalls = waitChangeCalls + 1
+            nowMs = nowMs + (ms or 250)
+            settle_if_due()
+        end
+        pilot.wait.event = function() end
+        pilot.act.produce_advance = function() return { message = 'nothing to advance' } end
+        pilot.act.produce_shop_exit = function() return { message = 'exited' } end
+
+        -- Part A: Exact e0ac68 Step 8 replay (8/37 HP, 281 PP, +2 HP / 10 PP) with slow server RPCs!
+        -- Stamina batches count=11 (ceil((ceil(37*0.78)-8)/2) = ceil(21/2) = 11 -> 30/37 HP, 110 PP) in 1 RPC,
+        -- whose PP drop arrives 1750ms AFTER confirm (well past old 700ms sleep, well within 4000ms wait_until).
+        step, stepType = 8, 'Interval'
+        remaining = { ['9'] = { 'AuditionFinal|exam' } }
+        local curPP, curHP, maxHP = 281, 8, 37
+        local drinkBought, cardBought = false, false
+        local staminaSheetOpen, shopConfirmOpen = false, false
+        local buys, staminaConfirms = {}, {}
+
+        pilot.read.produce_state = function(opts)
+            settle_if_due()
+            local ps = {
+                stepNumber = step, stepType = 'Interval', produceId = 'produce-008',
+                inProgress = true, stamina = curHP, maxStamina = maxHP, producePoint = curPP,
+                drinks = drinkBought and { { id = 'pdrink_ace' } } or {}, drinkLimit = 3, isDrinkMax = false,
+            }
+            if opts and opts.includeDeckContext then
+                ps.deckContext = {
+                    cards = { { number = 11, id = 'c_ssr', upgradeCount = 1 } },
+                    remaining = remaining,
+                    forecast = opts.includeDeckForecast and { producerLevel = 78 },
+                }
+            end
+            return ps
+        end
+
+        local function shopSnap()
+            settle_if_due()
+            return {
+                shopScreenOpen = true, shopKind = 'interval', producePoint = curPP,
+                refreshEnabled = true, refreshReady = true, refreshUsesProducePoint = true,
+                refreshPrice = 10, refreshRemainCount = -1,
+                items = {
+                    { index = 3, position = 4, resourceType = 'ProduceCard', resourceId = 'c_ace',
+                      price = 80, canBuy = not cardBought, purchased = cardBought, locked = false, remainCount = 1 },
+                    { index = 6, position = 7, resourceType = 'ProduceDrink', resourceId = 'pdrink_ace',
+                      rarity = 'Ssr', price = 75, canBuy = not drinkBought, purchased = drinkBought, locked = false, remainCount = 1 },
+                    { index = 10, position = 11, resourceType = 'Stamina', resourceId = '',
+                      slotCategory = 'recover_stamina', price = 10, staminaRecoverValue = 2,
+                      remainCount = -1, canBuy = curHP < maxHP, purchased = false, locked = false },
+                },
+            }
+        end
+
+        pilot.read.produce_shop = shopSnap
+        pilot.state = function()
+            settle_if_due()
+            if staminaSheetOpen then
+                return { screen = 'ScheduleInterval', layersActive = true, topLayer = 'ProduceStaminaRecoverSheetPresenter', sheetReady = true }
+            end
+            if shopConfirmOpen then
+                return { screen = 'ScheduleInterval', layersActive = true, topLayer = 'ScheduleShopConfirmSheetPresenter', sheetReady = true }
+            end
+            return { screen = 'ScheduleInterval', layersActive = false, topLayer = '(none)' }
+        end
+
+        local pendingBuyIdx = nil
+        pilot.act.produce_shop_buy = function(p)
+            buys[#buys + 1] = p.index
+            pendingBuyIdx = p.index
+            if p.index == 10 then
+                staminaSheetOpen = true
+                return { message = 'produce shop buy clicked (interval, service=Stamina)' }
+            else
+                shopConfirmOpen = true
+                return { message = 'produce shop buy clicked (interval)' }
+            end
+        end
+
+        pilot.act.sheet_confirm = function(p)
+            if p.expectedLayer == 'ProduceStaminaRecoverSheetPresenter' then
+                staminaConfirms[#staminaConfirms + 1] = p
+                staminaSheetOpen = false
+                -- Delayed RPC: PP & HP update 1750ms later!
+                local cnt = p.count
+                pendingRpc = {
+                    atMs = nowMs + 1750,
+                    apply = function()
+                        curPP = curPP - 10 * cnt
+                        curHP = math.min(maxHP, curHP + 2 * cnt)
+                    end,
+                }
+                return { status = 'requested', message = 'sheet_confirmed' }
+            elseif p.expectedLayer == 'ScheduleShopConfirmSheetPresenter' then
+                shopConfirmOpen = false
+                local idx = pendingBuyIdx
+                -- Delayed RPC: PP & slot update 1000ms later!
+                pendingRpc = {
+                    atMs = nowMs + 1000,
+                    apply = function()
+                        if idx == 6 then
+                            curPP = curPP - 75
+                            drinkBought = true
+                        elseif idx == 3 then
+                            curPP = curPP - 80
+                            cardBought = true
+                        end
+                    end,
+                }
+                return { status = 'requested', message = 'sheet_confirmed' }
+            end
+            return { status = 'requested', message = 'sheet_confirmed' }
+        end
+
+        pilot.solver.choose_deck_mutation = function(req)
+            if not drinkBought and req.shop.producePoint >= 75 then
+                return {
+                    kind = 'shop', action = 'buy', index = 6, drinksEvaluated = true,
+                    effectiveReservePP = 0, futureSpendDays = 0,
+                    skip = { utility = 100 }, rankings = { { index = 6, utility = 260 } },
+                    shopRefresh = { recommend = false, reason = 'buy_current_shelf_first' },
+                    samples = 16, elapsedMs = 10,
+                }
+            elseif not cardBought and req.shop.producePoint >= 80 then
+                return {
+                    kind = 'shop', action = 'buy', index = 3, drinksEvaluated = true,
+                    effectiveReservePP = 0, futureSpendDays = 0,
+                    skip = { utility = 100 }, rankings = { { index = 3, utility = 220 } },
+                    shopRefresh = { recommend = false, reason = 'buy_current_shelf_first' },
+                    samples = 16, elapsedMs = 10,
+                }
+            end
+            return {
+                kind = 'shop', action = 'skip', index = nil, drinksEvaluated = true,
+                effectiveReservePP = 0, futureSpendDays = 0,
+                skip = { utility = 220 }, rankings = {},
+                shopRefresh = { recommend = false, reason = 'insufficient_pp_after_refresh' },
+                samples = 16, elapsedMs = 10,
+            }
+        end
+
+        local ok, msg = h.handle_shop(shopSnap(), cfg, h.read_decision_state(cfg))
+        assert(ok and msg:find('buys=3'), tostring(msg))
+        assert(#staminaConfirms == 1, 'expected 1 batched stamina RPC, got ' .. tostring(#staminaConfirms))
+        assert(staminaConfirms[1].count == 11 and staminaConfirms[1].expectedPrice == 10
+            and staminaConfirms[1].expectedPP == 281 and staminaConfirms[1].expectedTotalCost == 110)
+        assert(curHP == 30 and drinkBought and cardBought and curPP == 16,
+            string.format('expected HP=30, drink+card bought, PP=16; got HP=%d PP=%d', curHP, curPP))
+        assert(table.concat(buys, ',') == '10,6,3', table.concat(buys, ','))
+        assert(waitChangeCalls >= 10, 'expected ui.wait_until to yield via pilot.wait.change for delayed RPCs, got ' .. tostring(waitChangeCalls))
+
+        -- Part B: PP-capped batched count (3/37 HP, 55 PP, reservePP=0 -> count=5 -> 13/37 HP, 5 PP).
+        curPP, curHP, maxHP = 55, 3, 37
+        drinkBought, cardBought = true, true
+        buys, staminaConfirms = {}, {}
+        pilot.act.sheet_confirm = function(p)
+            staminaConfirms[#staminaConfirms + 1] = p
+            staminaSheetOpen = false
+            curPP = curPP - 10 * p.count
+            curHP = math.min(maxHP, curHP + 2 * p.count)
+            return { status = 'requested', message = 'sheet_confirmed' }
+        end
+        ok, msg = h.handle_shop(shopSnap(), cfg, h.read_decision_state(cfg))
+        assert(ok and #staminaConfirms == 1 and staminaConfirms[1].count == 5 and curPP == 5 and curHP == 13,
+            string.format('PP-capped stamina failed: count=%s PP=%d HP=%d', tostring(staminaConfirms[1] and staminaConfirms[1].count), curPP, curHP))
+
+        -- Part C: ReservePP-capped batched count (non-final shop with future spend days -> reservePP=40,
+        -- 100 PP, 10/37 HP, targetHP=29 -> needed=10, capped by floor((100-40)/10)=6 -> 22/37 HP, 40 PP).
+        step = 6
+        remaining = { ['7'] = { 'Shop|shop' }, ['9'] = { 'AuditionFinal|exam' } }
+        curPP, curHP, maxHP = 100, 10, 37
+        buys, staminaConfirms = {}, {}
+        ok, msg = h.handle_shop(shopSnap(), cfg, h.read_decision_state(cfg))
+        -- First buy takes count=6 (100->40 PP, 10->22 HP), then still needsStamina with 40 PP (unitPrice=10 <= 40,
+        -- reserve cap clamps to >=1 -> 1 each if allowed; check first confirm specifically respected reservePP=6!).
+        assert(ok and staminaConfirms[1].count == 6 and staminaConfirms[1].expectedPP == 100,
+            'expected reservePP-capped first batch count=6, got ' .. tostring(staminaConfirms[1] and staminaConfirms[1].count))
+
+        -- Part D: Stalled RPC timeout guard: if PP NEVER drops within 4000ms, ui.wait_until times out cleanly
+        -- without pilot.warn panic and exits without ever double-submitting!
+        step = 8
+        remaining = { ['9'] = { 'AuditionFinal|exam' } }
+        curPP, curHP, maxHP = 281, 8, 37
+        buys, staminaConfirms = {}, {}
+        local t0 = nowMs
+        pilot.act.sheet_confirm = function(p)
+            staminaConfirms[#staminaConfirms + 1] = p
+            staminaSheetOpen = false
+            -- Deliberately NEVER drops curPP!
+            return { status = 'requested', message = 'sheet_confirmed' }
+        end
+        ok, msg = h.handle_shop(shopSnap(), cfg, h.read_decision_state(cfg))
+        assert(ok and #buys == 1 and #staminaConfirms == 1 and curPP == 281,
+            'stalled RPC must stop after 1 buy with 0 retries, got buys=' .. tostring(#buys))
+        assert(nowMs - t0 >= 4000, 'must wait full 4000ms deadline before giving up, elapsed=' .. tostring(nowMs - t0))
     "#);
 }

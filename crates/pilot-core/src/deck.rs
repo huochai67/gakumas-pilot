@@ -7,7 +7,7 @@ mod memory;
 pub(crate) use memory::evaluate_memory_loadouts;
 
 use crate::{PilotError, PilotResult};
-use engine_core::{arr, b, data, refs, s, tail, Cell, Master, OpenDrink, OpenItem, OpenSupportCard, R};
+use engine_core::{arr, b, data, n, refs, s, tail, Cell, Master, OpenDrink, OpenItem, OpenSupportCard, R};
 use engine_deck::{
     Candidate, CompletionMode, Day, Decision, DecisionRequest, DeckSolver, Mutation, Objective,
     RerollConfig, ScheduleWeights, SolveConfig, WorldEvalMode,
@@ -687,6 +687,12 @@ struct CustomizeOptionInput {
     customize_path: Option<u32>,
     #[serde(default)]
     customize_grow_effect_ids: Vec<String>,
+    #[serde(default)]
+    cost: Option<i32>,
+    #[serde(default)]
+    available: Option<bool>,
+    #[serde(default)]
+    locked: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -703,6 +709,10 @@ struct CustomizeMutationRequest {
     customize_options: Vec<CustomizeOptionInput>,
     #[serde(default)]
     allow_skip: bool,
+    #[serde(default)]
+    available_pp: Option<i32>,
+    #[serde(default)]
+    pp_penalty_per_point: Option<f64>,
     #[serde(default)]
     options: SolveOptions,
 }
@@ -1005,11 +1015,25 @@ fn run_selector_mutation(
     }))
 }
 
+const INTERVAL_CUSTOMIZE_MIN_COST_PP: i32 = 40;
+
+fn customize_recipe_cost(master: &Master, card_id: &str, up: i32, opt_idx: usize) -> i32 {
+    let paths = refs(&master.card(card_id, up)["produceCardCustomizeIds"], "id");
+    let Some(recipe_id) = paths.get(opt_idx) else {
+        return 0;
+    };
+    let row = master.row("ProduceCardCustomize", recipe_id);
+    if row.is_null() {
+        return 0;
+    }
+    n(&row["producePoint"]).max(0)
+}
+
 fn enumerate_master_customize_options(
     master: &Master,
     deck_index: usize,
     held: &Held,
-) -> Vec<(usize, Mutation)> {
+) -> Vec<(usize, i32, Mutation)> {
     let id = &held.form.id;
     let up = held.form.upgrade_count as i32;
     let existing_count = held.form.customize_count;
@@ -1040,6 +1064,7 @@ fn enumerate_master_customize_options(
         let Some((step_cost, step_grows)) = resolved else {
             continue;
         };
+        let recipe_pp = customize_recipe_cost(master, id, up, opt_idx);
         let mutation = if existing_count == 0 && existing_grows.is_empty() {
             Mutation::Customize {
                 deck_index,
@@ -1057,9 +1082,33 @@ fn enumerate_master_customize_options(
                 customize_grow_effect_ids: combined,
             }
         };
-        out.push((opt_idx, mutation));
+        out.push((opt_idx, recipe_pp, mutation));
     }
     out
+}
+
+fn customize_pp_penalty(
+    objective: &Objective,
+    future_spend_days: usize,
+    allow_skip: bool,
+    explicit_pp_penalty: Option<f64>,
+    projected_mean_permil: f64,
+) -> f64 {
+    if let Some(p) = explicit_pp_penalty {
+        return p.max(0.0);
+    }
+    if !allow_skip {
+        return 0.0;
+    }
+    let base = default_pp_penalty(objective, projected_mean_permil);
+    if future_spend_days == 0 {
+        // Inside an optional Interval customize overlay, leftover PP can still
+        // buy drinks, cards, stamina, or PP refreshes; price recipe PP cleanly
+        // so weak 70-PP Block customizes lose to Skip.
+        base * 0.6
+    } else {
+        base
+    }
 }
 
 fn run_customize_mutation(
@@ -1070,12 +1119,23 @@ fn run_customize_mutation(
     let req: CustomizeMutationRequest = serde_json::from_value(req_val)
         .map_err(|e| PilotError::Solver(format!("invalid customize mutation request: {e}")))?;
     let prepared = prepare_state(&master, req.state).map_err(PilotError::Solver)?;
+    let solve_cfg = req
+        .options
+        .into_config_for_future(&prepared.produce_id, &prepared.future);
+    let pp_weight = customize_pp_penalty(
+        &solve_cfg.objective,
+        prepared.future_spend_days,
+        req.allow_skip,
+        req.pp_penalty_per_point,
+        prepared.projected_mean_permil,
+    );
 
     struct CustomizeArm {
         card_number: u32,
         card_id: String,
         upgrade_count: u32,
         customize_index: usize,
+        cost: i32,
         mutation: Mutation,
     }
 
@@ -1110,6 +1170,24 @@ fn run_customize_mutation(
         let held = &prepared.deck_meta[deck_index];
         if !req.customize_options.is_empty() {
             for opt in req.customize_options {
+                if opt.locked == Some(true) || opt.available == Some(false) {
+                    continue;
+                }
+                let opt_path = opt.customize_path.unwrap_or(opt.index as u32) as usize;
+                let cost = opt
+                    .cost
+                    .unwrap_or_else(|| {
+                        customize_recipe_cost(
+                            &master,
+                            &held.form.id,
+                            held.form.upgrade_count as i32,
+                            opt_path,
+                        )
+                    })
+                    .max(0);
+                if req.available_pp.is_some_and(|pp| cost > pp) {
+                    continue;
+                }
                 let count = opt
                     .customize_count
                     .unwrap_or(held.form.customize_count + 1);
@@ -1124,7 +1202,7 @@ fn run_customize_mutation(
                     Mutation::Customize {
                         deck_index,
                         customize_count: count,
-                        customize_path: Some(opt.customize_path.unwrap_or(opt.index as u32)),
+                        customize_path: Some(opt_path as u32),
                         customize_grow_effect_ids: Vec::new(),
                     }
                 };
@@ -1133,22 +1211,44 @@ fn run_customize_mutation(
                     card_id: held.form.id.clone(),
                     upgrade_count: held.form.upgrade_count,
                     customize_index: opt.index,
+                    cost,
                     mutation: m,
                 });
             }
         } else {
-            for (opt_idx, m) in enumerate_master_customize_options(&master, deck_index, held) {
+            for (opt_idx, cost, m) in enumerate_master_customize_options(&master, deck_index, held) {
+                if req.available_pp.is_some_and(|pp| cost > pp) {
+                    continue;
+                }
                 arms.push(CustomizeArm {
                     card_number: held.number,
                     card_id: held.form.id.clone(),
                     upgrade_count: held.form.upgrade_count,
                     customize_index: opt_idx,
+                    cost,
                     mutation: m,
                 });
             }
         }
 
         if arms.is_empty() {
+            if req.allow_skip {
+                return Ok(json!({
+                    "kind": "customize",
+                    "action": "skip",
+                    "customizeIndex": -1,
+                    "cardNumber": 0,
+                    "cardId": "",
+                    "upgradeCount": 0,
+                    "ppPenaltyPerPoint": pp_weight,
+                    "rankings": [],
+                    "skip": Value::Null,
+                    "samples": 0,
+                    "earlyStopped": false,
+                    "eliminatedArms": 0,
+                    "elapsedMs": start.elapsed().as_millis(),
+                }));
+            }
             return Err(PilotError::Solver(format!(
                 "no legal customize recipes for {}#{}",
                 held.form.id, held.form.upgrade_count
@@ -1193,12 +1293,16 @@ fn run_customize_mutation(
         });
         let max_arms = if req.allow_skip { 62 } else { 63 };
         'outer: for (_, _, di, held) in card_targets {
-            for (opt_idx, m) in enumerate_master_customize_options(&master, di, held) {
+            for (opt_idx, cost, m) in enumerate_master_customize_options(&master, di, held) {
+                if req.available_pp.is_some_and(|pp| cost > pp) {
+                    continue;
+                }
                 arms.push(CustomizeArm {
                     card_number: held.number,
                     card_id: held.form.id.clone(),
                     upgrade_count: held.form.upgrade_count,
                     customize_index: opt_idx,
+                    cost,
                     mutation: m,
                 });
                 if arms.len() >= max_arms {
@@ -1207,6 +1311,23 @@ fn run_customize_mutation(
             }
         }
         if arms.is_empty() {
+            if req.allow_skip {
+                return Ok(json!({
+                    "kind": "customize",
+                    "action": "skip",
+                    "customizeIndex": -1,
+                    "cardNumber": 0,
+                    "cardId": "",
+                    "upgradeCount": 0,
+                    "ppPenaltyPerPoint": pp_weight,
+                    "rankings": [],
+                    "skip": Value::Null,
+                    "samples": 0,
+                    "earlyStopped": false,
+                    "eliminatedArms": 0,
+                    "elapsedMs": start.elapsed().as_millis(),
+                }));
+            }
             return Err(PilotError::Solver(
                 "no legal customize cards or recipes in deck".into(),
             ));
@@ -1215,7 +1336,10 @@ fn run_customize_mutation(
 
     let mut candidates: Vec<Candidate> = arms
         .iter()
-        .map(|a| Candidate::new(a.mutation.clone()))
+        .map(|a| {
+            let offset = -(f64::from(a.cost.max(0)) * pp_weight);
+            Candidate::with_offset(a.mutation.clone(), offset)
+        })
         .collect();
     let skip_arm_idx = if req.allow_skip {
         let idx = candidates.len();
@@ -1225,9 +1349,6 @@ fn run_customize_mutation(
         None
     };
 
-    let solve_cfg = req
-        .options
-        .into_config_for_future(&prepared.produce_id, &prepared.future);
     let dec_req = DecisionRequest {
         produce_id: prepared.produce_id,
         exam: prepared.exam,
@@ -1267,6 +1388,7 @@ fn run_customize_mutation(
             row["cardId"] = json!(arm.card_id);
             row["upgradeCount"] = json!(arm.upgrade_count);
             row["customizeIndex"] = json!(arm.customize_index);
+            row["cost"] = json!(arm.cost);
             row
         })
         .collect();
@@ -1279,6 +1401,7 @@ fn run_customize_mutation(
         "cardNumber": if skip_won { 0 } else { best.card_number },
         "cardId": if skip_won { "" } else { best.card_id.as_str() },
         "upgradeCount": if skip_won { 0 } else { best.upgrade_count },
+        "ppPenaltyPerPoint": pp_weight,
         "rankings": rankings,
         "skip": skip_arm_idx.map(|i| arm_score_json(&decision.arms[i])),
         "samples": decision.samples,
@@ -1383,16 +1506,6 @@ fn evaluate_shop_refresh(
         .map(|p| p.clamp(40, 100))
         .unwrap_or(60);
 
-    let has_free_customize = shop.items.iter().any(|it| {
-        !it.purchased
-            && !it.locked
-            && !it.is_exclude
-            && it.can_buy != Some(false)
-            && it.remain_count != Some(0)
-            && it.price == 0
-            && it.resource_type.contains("Customize")
-    });
-
     let (recommend, reason) = if !shop.refresh_enabled || shop.refresh_ready == Some(false) {
         (false, "refresh_disabled")
     } else if !uses_pp || refresh_price <= 0 {
@@ -1401,7 +1514,7 @@ fn evaluate_shop_refresh(
         (false, "no_refresh_remaining")
     } else if refresh_count >= max_refreshes {
         (false, "max_refreshes_reached")
-    } else if shelf_has_positive_buy || has_free_customize {
+    } else if shelf_has_positive_buy {
         (false, "buy_current_shelf_first")
     } else if shop.produce_point < refresh_price
         || pp_after < effective_reserve.saturating_add(min_target_price)
@@ -1677,7 +1790,19 @@ fn run_shop_mutation(master: Arc<Master>, req_val: Value, start: Instant) -> Pil
                 });
             }
         } else if req.include_services && rt.contains("Customize") {
-            // Evaluate top customizable cards (including 0 PP free Interval CardCustomize!).
+            // Evaluate top customizable cards using real per-recipe PP costs from
+            // ProduceCardCustomize (Interval #9 has 0-PP entry, but recipes cost 40-70+ PP!).
+            let is_interval_entry = item.price == 0;
+            if is_interval_entry && budget < INTERVAL_CUSTOMIZE_MIN_COST_PP {
+                continue;
+            }
+            let cust_pp_weight = if is_interval_entry {
+                pp_weight.max(
+                    default_pp_penalty(&solve_cfg.objective, prepared.projected_mean_permil) * 0.6,
+                )
+            } else {
+                pp_weight
+            };
             let mut seen = HashSet::new();
             let mut targets: Vec<(u8, u32, usize, &Held)> = Vec::new();
             for (di, c) in prepared.deck_meta.iter().enumerate() {
@@ -1702,17 +1827,30 @@ fn run_shop_mutation(master: Arc<Master>, req_val: Value, start: Instant) -> Pil
             });
             let mut added_cust = 0usize;
             for (_, _, di, c) in targets {
-                for (opt_idx, m) in enumerate_master_customize_options(&master, di, c) {
+                for (opt_idx, recipe_cost, m) in enumerate_master_customize_options(&master, di, c) {
+                    let effective_price = if is_interval_entry {
+                        if recipe_cost > 0 {
+                            recipe_cost
+                        } else {
+                            INTERVAL_CUSTOMIZE_MIN_COST_PP
+                        }
+                    } else {
+                        item.price.saturating_add(recipe_cost)
+                    };
+                    if effective_price > budget {
+                        continue;
+                    }
+                    let cust_offset = -(f64::from(effective_price) * cust_pp_weight);
                     shop_cands.push(ShopCand {
                         shop_index: item.index,
                         resource_type: item.resource_type.clone(),
                         resource_id: c.form.id.clone(),
                         upgrade_count: c.form.upgrade_count,
-                        price: item.price,
+                        price: effective_price,
                         target_deck_index: Some(di),
                         target_card_number: Some(c.number),
                         customize_index: Some(opt_idx),
-                        candidate: Candidate::with_offset(m, offset),
+                        candidate: Candidate::with_offset(m, cust_offset),
                     });
                     added_cust += 1;
                     if added_cust >= 12 {

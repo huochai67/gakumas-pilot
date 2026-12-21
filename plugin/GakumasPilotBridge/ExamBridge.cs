@@ -897,6 +897,13 @@ namespace GakumasPilotBridge
 
         private static Dictionary<string, object> MapCard(ExamCardData c)
         {
+            // ExamCardData.UpgradeCountRaw includes in-exam temporary upgrades (_tmpUpgradeCount)
+            // while excluding temporary support-card upgrades (SupportUpgradeIdList).
+            // Subtract _tmpUpgradeCount so baseUpgradeCount + effectUpgradeLevels == UpgradeCountRaw
+            // without double-counting in-exam temporary upgrades (e.g. 初星ブーストエナジー).
+            int rawUpgrade = Math.Max(0, c.UpgradeCountRaw);
+            int tmpUpgrade = Math.Clamp(SafeTmpUpgradeCount(c), 0, rawUpgrade);
+            int baseUpgrade = rawUpgrade - tmpUpgrade;
             var d = new Dictionary<string, object>
             {
                 ["id"] = c.Id ?? "",
@@ -904,8 +911,8 @@ namespace GakumasPilotBridge
                 ["name"] = c.Name ?? "",
                 ["rarity"] = c.Rarity.ToString(),
                 ["upgradeCount"] = c.UpgradeCount,
-                ["baseUpgradeCount"] = c.UpgradeCountRaw,
-                ["effectUpgradeLevels"] = SafeTmpUpgradeCount(c),
+                ["baseUpgradeCount"] = baseUpgrade,
+                ["effectUpgradeLevels"] = tmpUpgrade,
                 ["isMoveEffectUsedInTurn"] = SafeMoveEffectUsed(c),
                 ["customizeCount"] = c.CustomizeCount,
                 ["evaluation"] = c.Evaluation,

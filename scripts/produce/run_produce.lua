@@ -209,6 +209,7 @@ local function advance_hif_round(trace, sent)
     local scoreRoot = root .. "AuditionResultHifScoreAnimation/"
     local go = root .. "ResultRoot/ButtonRoot/GoButton"
     local reason
+    local nextClickAt = 0
     local done = ui.wait_until(function()
         local st = pilot.state()
         if st.loading then return end
@@ -227,13 +228,29 @@ local function advance_hif_round(trace, sent)
         local function number(path) return tonumber((label(scoreRoot .. path):gsub(",", ""))) end
         local score = number("ExamScoreRoot/ExamScore/ExamScoreValue")
         local points = number("EvaluationPointsRoot/ScoreValueRoot/ScoreValue")
+        local goNode = nodes[go]
         if label(scoreRoot.."Title/Title") ~= "H.I.F本戦" or not score or not points
-            or not nodes[go] or not nodes[go].interactable or label(go.."/ButtonRoot/Main/Text") ~= "次へ" then return end
+            or not goNode or not goNode.interactable or goNode.canvasReady == false
+            or label(go.."/ButtonRoot/Main/Text") ~= "次へ" then return end
+        local now = pilot.time.monotonic_ms()
+        if now < nextClickAt then return end
         local ok, reply = ui.click(go, "(none)")
         if ok then
             sent[ps.stepNumber] = true
-            trace:checkpoint("hif_round", {score=score, points=points, title=label(scoreRoot.."Title/SubTitle")})
-        elseif not ui.path_not_ready(reply) then
+            local title = label(scoreRoot.."Title/SubTitle")
+            trace:exam_result({
+                active = true,
+                isComplete = true,
+                score = score,
+                rankingPoints = points,
+                title = title,
+                source = "hif_round",
+            })
+            trace:checkpoint("hif_round", {score=score, points=points, title=title})
+        elseif ui.path_not_ready(reply) then
+            -- Back off while ResultRoot/ButtonRoot fade-in completes to avoid blocked-click spam.
+            nextClickAt = now + 1000
+        else
             reason = reply.message or reply.status
             return true
         end
