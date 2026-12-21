@@ -225,7 +225,7 @@ namespace GakumasPilotBridge
                 case "produce_outing_choose": return Msg(ProduceBridge.ProduceOutingChoose(Str(p, "businessType"), Int(p, "index", 1)));
                 case "produce_customize_choose": return Msg(ProduceBridge.ProduceCustomizeChoose(
                     Int(p, "customizeIndex"), Str(p, "phase"), Int(p, "cardNumber"), Int(p, "remaining", -1),
-                    Int(p, "cardCount", -1)));
+                    Int(p, "cardCount", -1), Int(p, "targetCardNumber", 0)));
                 case "produce_drink_max_discard": return Msg(ProduceBridge.ProduceDrinkMaxDiscard(IntList(p, "indices"), Int(p, "index", 0), IntList(p, "keepIndices")));
                 case "exam_start": return Msg(ExamBridge.ExamStart());
                 case "exam_play": return Msg(ExamBridge.ExamPlay(Int(p, "index", -1)));

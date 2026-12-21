@@ -1364,10 +1364,15 @@ namespace GakumasPilotBridge
                 bool rerollEnabled = IsButtonReady(reroll);
                 var exclude = PresenterUtil.Member(view, "_excludeButton");
                 bool excludeEnabled = IsButtonReady(exclude);
+                // ProduceSelectRewardView.SetReward activates _skipButton ONLY when
+                // UserProduceProgress.IsDrinkMax && _resourceType == ProduceDrink; card offers
+                // are mandatory and hide _skipButton. ClearSelect() does not reset _skipCheckBox,
+                // so ignore a stale checked flag when _skipButton is hidden and status is not Skip.
                 var skipBtn = PresenterUtil.Member(view, "_skipButton");
                 bool skipVisible = IsActiveObj(skipBtn);
                 bool skipReady = IsButtonReady(skipBtn);
-                bool skipChecked = BoolMember(PresenterUtil.Member(view, "_skipCheckBox"), "IsOn", false);
+                bool skipChecked = (skipVisible || selectStatus == "Skip")
+                    && BoolMember(PresenterUtil.Member(view, "_skipCheckBox"), "IsOn", false);
                 bool drinkLimitWarning = IsVisibleCanvasGroup(PresenterUtil.Member(view, "_drinkMaxAleart"));
 
                 var rows = ReadInteropList<ProduceRewardData>(PresenterUtil.Member(view, "_rewardList"), 8);
@@ -2098,9 +2103,12 @@ namespace GakumasPilotBridge
                 int selectedCustomizeCount = 0;
                 string selectedCustomizeId = "";
                 int affordableCardCount = 0;
-                bool customizeListReady = overlayOpen;
+                bool customizeListReady = false;
                 int selectableOptionCount = 0;
                 bool executeReady = false;
+                bool overlayDidCustomized = false;
+                var eligibleCardNumbers = new List<int>();
+                var customizeOptions = new List<object>();
                 if (screenReady)
                 {
                     var model = custPresenter._model;
@@ -2117,11 +2125,65 @@ namespace GakumasPilotBridge
                     var grid = custPresenter._cardList;
                     customizeListReady = CustomizeGridReady(grid);
                     if (customizeListReady && customizePhase == "select_card")
-                        BestCustomizeCard(grid, selectedCardNumber, remainingCustomizeCount, out _, out affordableCardCount);
+                        ResolveCustomizeCard(grid, selectedCardNumber, remainingCustomizeCount, 0,
+                            out _, out affordableCardCount, out eligibleCardNumbers, out _);
                     if (customizePhase == "select_option")
                     {
-                        FindCustomizeOption(custView, -1, out selectableOptionCount, out _);
+                        int? availablePP = null;
+                        try
+                        {
+                            var prog = Campus.Common.User.UserDataManager.UserProduceProgress;
+                            if (prog != null) availablePP = prog.ProducePoint;
+                        }
+                        catch { }
+                        FindCustomizeOption(CollectCustomizeOptionViews(custView.CustomizeInfoButtonViews), -1,
+                            model?.SelectCard, availablePP, null,
+                            out selectableOptionCount, out _, out customizeOptions);
                         executeReady = CustomizeButtonReady(custView.ExecuteButton);
+                    }
+                }
+                else if (overlayOpen)
+                {
+                    var ovModel = activeOverlay._model;
+                    var ovView = PresenterUtil.Member(activeOverlay, "_view") as Campus.InGame.Schedule.ProduceCustomizeCardSelectorOverlayView;
+                    try { overlayDidCustomized = activeOverlay.DidCustomized; } catch { }
+                    if (ovModel != null)
+                    {
+                        try { remainingCustomizeCount = ovModel._remainCustomizeCardCount?.Value ?? ovModel.RemainCustomizeCardCount?.Value ?? -1; } catch { }
+                        var selCard = ovModel._selectedCard?.Value ?? ovModel.SelectedCard?.Value;
+                        if (selCard != null)
+                        {
+                            try { selectedCardNumber = selCard.Number; } catch { }
+                            try { selectedCustomizeCount = selCard.CurrentCustomizeCount; } catch { }
+                        }
+                        try { selectedCustomizeId = (ovModel._selectedCustomize?.Value ?? ovModel.SelectedCustomize?.Value)?.Id ?? ""; } catch { }
+                    }
+                    customizePhase = OverlayCustomizePhase(activeOverlay, ovModel, ovView);
+                    var ovGrid = activeOverlay._cardList;
+                    customizeListReady = CustomizeGridReady(ovGrid);
+                    if (customizeListReady && customizePhase == "select_card")
+                        ResolveCustomizeCard(ovGrid, selectedCardNumber, remainingCustomizeCount, 0,
+                            out _, out affordableCardCount, out eligibleCardNumbers, out _);
+                    if (customizePhase == "select_option" && ovView != null)
+                    {
+                        var ovOpts = CollectCustomizeOptionViews(ovView._customizeInfoButtons);
+                        int? ovAvailablePP = null;
+                        try { if (ovModel != null) ovAvailablePP = ovModel.GetUserProducePoint(); } catch { }
+                        var ovSelCard = ovModel != null ? (ovModel._selectedCard?.Value ?? ovModel.SelectedCard?.Value) : null;
+                        FindCustomizeOption(ovOpts, -1, ovSelCard?.UserCard, ovAvailablePP, ovModel,
+                            out selectableOptionCount, out _, out customizeOptions);
+                        if (!string.IsNullOrEmpty(selectedCustomizeId))
+                        {
+                            for (int oi = 0; oi < ovOpts.Count; oi++)
+                            {
+                                if (string.Equals(ovOpts[oi]?.Customize?.Id, selectedCustomizeId, StringComparison.Ordinal))
+                                {
+                                    selectCustomizeIndex = oi;
+                                    break;
+                                }
+                            }
+                        }
+                        executeReady = CustomizeButtonReady(ovView.ExecuteCustomizeButton);
                     }
                 }
 
@@ -2174,6 +2236,9 @@ namespace GakumasPilotBridge
                     affordableCardCount,
                     customizeListReady,
                     selectableOptionCount,
+                    overlayDidCustomized,
+                    eligibleCardNumbers,
+                    customizeOptions,
                     cards,
                     error = cards.Count == 0 ? "no produce cards" : ""
                 };
@@ -2209,24 +2274,115 @@ namespace GakumasPilotBridge
             return "transition";
         }
 
-        private static int FindCustomizeOption(ScheduleCustomizeScreenView view, int preferred,
-            out int available, out bool exhausted)
+        private static string OverlayCustomizePhase(
+            Campus.InGame.Schedule.ProduceCustomizeCardSelectorOverlayPresenter overlay,
+            Campus.InGame.Schedule.ProduceCustomizeCardSelectorOverlayModel model,
+            Campus.InGame.Schedule.ProduceCustomizeCardSelectorOverlayView view)
         {
-            var options = view.CustomizeInfoButtonViews;
+            if (overlay == null || model == null || view == null) return "transition";
+            var state = Campus.InGame.Schedule.CustomizeViewState.None;
+            try { state = model._viewState?.Value ?? model.ViewState?.Value ?? Campus.InGame.Schedule.CustomizeViewState.None; } catch { }
+            switch (state)
+            {
+                case Campus.InGame.Schedule.CustomizeViewState.SelectCard:
+                    if ((overlay._cardList != null && IsCanvasChainReady(overlay._cardList.transform))
+                        || CustomizeButtonReady(view.SelectCardButton)
+                        || CustomizeButtonReady(view.CancelButton)
+                        || CustomizeButtonReady(view.EndButton))
+                        return "select_card";
+                    break;
+                case Campus.InGame.Schedule.CustomizeViewState.SelectCustomize:
+                    if (IsCanvasChainReady(view._customizeInfoButtonCanvasGroup?.transform)
+                        || CustomizeButtonReady(view.ExecuteCustomizeButton)
+                        || CustomizeButtonReady(view.BackButton))
+                        return "select_option";
+                    break;
+            }
+            return "transition";
+        }
+
+        private static List<ScheduleCustomizeInfoButtonView> CollectCustomizeOptionViews(
+            Il2CppSystem.Collections.Generic.List<ScheduleCustomizeInfoButtonView> list)
+        {
+            var res = new List<ScheduleCustomizeInfoButtonView>();
+            if (list == null) return res;
+            for (int i = 0, count = list.Count; i < count; i++) res.Add(list[i]);
+            return res;
+        }
+
+        private static List<ScheduleCustomizeInfoButtonView> CollectCustomizeOptionViews(
+            Il2CppInterop.Runtime.InteropTypes.Arrays.Il2CppReferenceArray<ScheduleCustomizeInfoButtonView> arr)
+        {
+            var res = new List<ScheduleCustomizeInfoButtonView>();
+            if (arr == null) return res;
+            for (int i = 0, count = arr.Length; i < count; i++) res.Add(arr[i]);
+            return res;
+        }
+
+        private static int GetCustomizeOptionCost(
+            Campus.InGame.IUserProgressCustomizeProduceCard card,
+            Campus.Common.Proto.Client.Master.ProduceCardCustomize customize,
+            Campus.InGame.Schedule.ProduceCustomizeCardSelectorOverlayModel ovModel)
+        {
+            if (customize == null) return 0;
+            if (ovModel != null && card != null)
+            {
+                try { return ovModel.GetCustomizeCost(card, customize); } catch { }
+            }
+            if (card != null)
+            {
+                try
+                {
+                    var free = card.FreeCustomizes;
+                    if (free != null && !string.IsNullOrEmpty(customize.Id))
+                    {
+                        int freeCount = PvpBridge.Count(free);
+                        for (int i = 0; i < freeCount; i++)
+                        {
+                            if (string.Equals(free[i]?.Id, customize.Id, StringComparison.Ordinal))
+                                return 0;
+                        }
+                    }
+                }
+                catch { }
+            }
+            try { return customize.GetAffectedConsumptionPoint(); } catch { }
+            try { return customize.ProducePoint; } catch { }
+            return 0;
+        }
+
+        private static int FindCustomizeOption(List<ScheduleCustomizeInfoButtonView> options, int preferred,
+            Campus.InGame.IUserProgressCustomizeProduceCard card, int? availablePP,
+            Campus.InGame.Schedule.ProduceCustomizeCardSelectorOverlayModel ovModel,
+            out int available, out bool exhausted, out List<object> optionInfos)
+        {
             int selected = -1;
             bool hasRecipe = false, allLocked = true;
             available = 0;
+            optionInfos = new List<object>();
             for (int i = 0, count = options?.Count ?? 0; i < count; i++)
             {
                 var opt = options[i];
                 if (opt == null || opt.Customize == null) continue;
                 hasRecipe = true;
                 float mask = opt._disbaleMaskCanvasGroup?.alpha ?? 0f;
-                if (opt.IsLimitCustomizeCountPerCard || opt.IsLimitCustomizeSlotPerCustomize || mask >= 0.99f)
-                    continue;
+                int cost = GetCustomizeOptionCost(card, opt.Customize, ovModel);
+                bool lackCost = availablePP.HasValue && cost > availablePP.Value;
+                bool locked = opt.IsLimitCustomizeCountPerCard || opt.IsLimitCustomizeSlotPerCustomize || mask >= 0.99f || lackCost;
+                bool ready = !locked && mask <= 0.2f && CustomizeButtonReady(opt.Button);
+                optionInfos.Add(new
+                {
+                    index = i,
+                    customizeId = opt.Customize.Id ?? "",
+                    cost,
+                    lackCost,
+                    available = ready,
+                    locked
+                });
+                if (locked) continue;
                 // A fading or obstructed button is not evidence of a price/level limit.
                 allLocked = false;
-                if (mask > 0.2f || !CustomizeButtonReady(opt.Button)) continue;
+                if (!ready) continue;
                 available++;
                 if (selected < 0 || i == preferred) selected = i;
             }
@@ -2239,28 +2395,71 @@ namespace GakumasPilotBridge
 
         // Use the same eligibility for the observation and for the live click.
         // RemainCount alone includes unupgraded skills and trouble cards.
-        private static ProduceCardCustomizeGridListItemModel BestCustomizeCard(
-            ProduceCardCustomizeGridListPresenter grid, int selectedNumber, int remaining, out int index, out int affordable)
+        private static bool IsCustomizeItemEligible(ProduceCardCustomizeGridListItemModel item, int remaining)
+        {
+            if (item == null || item.IsLackCost || item.RemainCount <= 0) return false;
+            var card = item.Card;
+            // RemainingCustomizeCount counts new target cards, not recipe purchases.
+            if (card == null || (remaining == 0 && !card.Customizing)
+                || !card.CanCustomize() || card.IsLockedCustomizeIdolSkillCard()) return false;
+            return true;
+        }
+
+        private static ProduceCardCustomizeGridListItemModel ResolveCustomizeCard(
+            ProduceCardCustomizeGridListPresenter grid,
+            int selectedNumber,
+            int remaining,
+            int targetCardNumber,
+            out int index,
+            out int affordable,
+            out List<int> eligibleCardNumbers,
+            out string targetError)
         {
             index = -1;
             affordable = 0;
+            eligibleCardNumbers = new List<int>();
+            targetError = "";
             var items = grid.ItemModels;
             int bestScore = int.MinValue;
             ProduceCardCustomizeGridListItemModel best = null;
+            ProduceCardCustomizeGridListItemModel foundTarget = null;
+            int foundTargetIndex = -1;
             for (int i = 0, count = items.Count; i < count; i++)
             {
                 var item = items[i];
-                if (item == null || item.IsLackCost || item.RemainCount <= 0) continue;
+                if (item == null) continue;
                 var card = item.Card;
-                // RemainingCustomizeCount counts new target cards, not recipe purchases.
-                if (card == null || (remaining == 0 && !card.Customizing)
-                    || !card.CanCustomize() || card.IsLockedCustomizeIdolSkillCard()) continue;
+                if (targetCardNumber > 0 && card != null && card.Number == targetCardNumber)
+                {
+                    foundTarget = item;
+                    foundTargetIndex = i;
+                }
+                if (!IsCustomizeItemEligible(item, remaining)) continue;
                 affordable++;
-                int score = card.Number == selectedNumber ? int.MaxValue : item.RemainCount * 5 + card.UpgradeCount * 20;
-                if (score <= bestScore) continue;
-                bestScore = score;
-                best = item;
-                index = i;
+                eligibleCardNumbers.Add(card.Number);
+                if (targetCardNumber <= 0)
+                {
+                    int score = card.Number == selectedNumber ? int.MaxValue : item.RemainCount * 5 + card.UpgradeCount * 20;
+                    if (score <= bestScore) continue;
+                    bestScore = score;
+                    best = item;
+                    index = i;
+                }
+            }
+            if (targetCardNumber > 0)
+            {
+                if (foundTarget == null)
+                {
+                    targetError = $"customize blocked: target card {targetCardNumber} not found";
+                    return null;
+                }
+                if (!IsCustomizeItemEligible(foundTarget, remaining))
+                {
+                    targetError = $"customize blocked: target card {targetCardNumber} not eligible (lackCost={foundTarget.IsLackCost}, remain={foundTarget.RemainCount}, remainingSlots={remaining})";
+                    return null;
+                }
+                index = foundTargetIndex;
+                return foundTarget;
             }
             return best;
         }
@@ -3448,43 +3647,49 @@ namespace GakumasPilotBridge
             var entry = entries[index0];
             var prod = entry.Product;
             if (prod == null) return $"SHOP_SLOT_EMPTY: {index0}";
-            if (prod.Purchased) return $"SHOP_ALREADY_PURCHASED: {prod.Name}";
-            if (prod.IsExclude) return $"SHOP_BUY_DISABLED: excluded index={index0} pos={prod.PositionNumber} name={prod.Name}";
+            string prodName = "";
+            try { prodName = prod.Name ?? ""; } catch { }
+            if (prod.Purchased) return $"SHOP_ALREADY_PURCHASED: {prodName}";
+            if (prod.IsExclude) return $"SHOP_BUY_DISABLED: excluded index={index0} pos={prod.PositionNumber} name={prodName}";
 
             var edit = prod.TryCast<Campus.InGame.Schedule.ScheduleIntervalCardEditProduct>();
             if (edit != null && edit.RemainCount <= 0)
-                return $"SHOP_BUY_DISABLED: no remaining count index={index0} pos={prod.PositionNumber} name={prod.Name}";
+                return $"SHOP_BUY_DISABLED: no remaining count index={index0} pos={prod.PositionNumber} name={prodName}";
             if (!prod.CanBuy)
-                return $"SHOP_BUY_DISABLED: interval product unavailable (canBuy=false) index={index0} pos={prod.PositionNumber} name={prod.Name}";
+                return $"SHOP_BUY_DISABLED: interval product unavailable (canBuy=false) index={index0} pos={prod.PositionNumber} name={prodName}";
 
             int price = prod.Price;
             var prog = Campus.Common.User.UserDataManager.UserProduceProgress;
             int pp = prog != null ? prog.ProducePoint : 0;
             if (price > pp)
-                return $"SHOP_BUY_DISABLED: insufficient PP (price={price}, pp={pp}) index={index0} pos={prod.PositionNumber} name={prod.Name}";
+                return $"SHOP_BUY_DISABLED: insufficient PP (price={price}, pp={pp}) index={index0} pos={prod.PositionNumber} name={prodName}";
+            if (prod.ResourceType == ProduceResourceType.Stamina && (model.IsStaminaMax() || (prog != null && prog.IsStaminaMax)))
+                return $"SHOP_BUY_DISABLED: stamina already max index={index0} pos={prod.PositionNumber} name={prodName}";
 
             var prodBtn = ResolveIntervalProductButton(view, entry);
             if (prodBtn != null)
             {
-                if (prodBtn._isSoldout) return $"SHOP_ALREADY_PURCHASED: {prod.Name}";
+                if (prodBtn._isSoldout) return $"SHOP_ALREADY_PURCHASED: {prodName}";
                 if (prodBtn._isEmpty) return $"SHOP_SLOT_EMPTY: {index0}";
             }
 
-            // CardUpgrade / CardCustomize / CardDelete buttons on ScheduleInterval directly open
-            // their card selector overlay on click without updating model.SelectedProduct or using
-            // view.ExecuteButton (same direct-service pattern as ScheduleShop).
+            // CardUpgrade / CardCustomize / CardDelete / Stamina buttons on ScheduleInterval directly
+            // invoke TryBuyProductAsync on click (opening their card selector overlay or
+            // ProduceStaminaRecoverSheetPresenter) without updating model.SelectedProduct or using
+            // view.ExecuteButton.
             bool isDirectService = prod.ResourceType == ProduceResourceType.CardUpgrade
                 || prod.ResourceType == ProduceResourceType.CardCustomize
-                || prod.ResourceType == ProduceResourceType.CardDelete;
+                || prod.ResourceType == ProduceResourceType.CardDelete
+                || prod.ResourceType == ProduceResourceType.Stamina;
             if (isDirectService)
             {
                 var svcBtn = prodBtn?.Button;
                 if (svcBtn == null || !svcBtn.gameObject.activeInHierarchy || !svcBtn.IsEnabled || svcBtn.IsDisabled
                     || !IsCanvasChainReady(svcBtn.transform))
-                    return $"SHOP_BUY_DISABLED: interval service button not ready index={index0} pos={prod.PositionNumber} name={prod.Name}";
+                    return $"SHOP_BUY_DISABLED: interval service button not ready index={index0} pos={prod.PositionNumber} name={prodName}";
                 if (PresenterUtil.InvokeCampusButton(svcBtn, out var svcDetail))
-                    return $"produce shop buy clicked (interval, service={prod.ResourceType}, slot={entry.SlotCategory}, index={index0}, pos={prod.PositionNumber}, name={prod.Name}, via={svcDetail})";
-                return $"SHOP_BUY_DISABLED: interval service button blocked ({svcDetail}) index={index0} pos={prod.PositionNumber} name={prod.Name}";
+                    return $"produce shop buy clicked (interval, service={prod.ResourceType}, slot={entry.SlotCategory}, index={index0}, pos={prod.PositionNumber}, name={prodName}, via={svcDetail})";
+                return $"SHOP_BUY_DISABLED: interval service button blocked ({svcDetail}) index={index0} pos={prod.PositionNumber} name={prodName}";
             }
 
             bool selected = false;
@@ -3498,29 +3703,29 @@ namespace GakumasPilotBridge
             if (!selected)
             {
                 if (selectDetail.StartsWith("blocked:", StringComparison.Ordinal))
-                    return $"SHOP_BUY_DISABLED: interval product button {selectDetail} index={index0} pos={prod.PositionNumber} name={prod.Name}";
+                    return $"SHOP_BUY_DISABLED: interval product button {selectDetail} index={index0} pos={prod.PositionNumber} name={prodName}";
                 p.OnSelectProduct(prod.ResourceType, entry.CategoryIndex);
                 selectDetail = $"OnSelectProduct({prod.ResourceType},{entry.CategoryIndex})";
             }
 
             if (prod.ResourceType == ProduceResourceType.CardChange
                 && Campus.Common.ScreenLayerManager.Instance?.HasActive == true)
-                return $"produce shop buy clicked (interval, service={prod.ResourceType}, slot={entry.SlotCategory}, index={index0}, pos={prod.PositionNumber}, name={prod.Name}, via={selectDetail})";
+                return $"produce shop buy clicked (interval, service={prod.ResourceType}, slot={entry.SlotCategory}, index={index0}, pos={prod.PositionNumber}, name={prodName}, via={selectDetail})";
 
             var selProd = model.SelectedProduct?.Value;
             if (selProd == null || selProd.PositionNumber != prod.PositionNumber)
-                return $"SHOP_BUY_DISABLED: interval selection mismatch index={index0} pos={prod.PositionNumber} name={prod.Name}";
+                return $"SHOP_BUY_DISABLED: interval selection mismatch index={index0} pos={prod.PositionNumber} name={prodName}";
 
             var execModel = model.ExecuteButtonModel?.Value;
             if (execModel != null && execModel.IsDisabled)
-                return $"SHOP_BUY_DISABLED: execute disabled ({execModel.DisabledStatus}) index={index0} pos={prod.PositionNumber} name={prod.Name}";
+                return $"SHOP_BUY_DISABLED: execute disabled ({execModel.DisabledStatus}) index={index0} pos={prod.PositionNumber} name={prodName}";
 
             var execBtn = view.ExecuteButton;
             if (execBtn == null || execBtn.IsDisabled || !execBtn.IsEnabled || !IsCanvasChainReady(execBtn.transform))
-                return $"SHOP_BUY_DISABLED: execute button not ready index={index0} pos={prod.PositionNumber} name={prod.Name} via={selectDetail}";
+                return $"SHOP_BUY_DISABLED: execute button not ready index={index0} pos={prod.PositionNumber} name={prodName} via={selectDetail}";
 
             if (PresenterUtil.InvokeCampusButton(execBtn, out var detail))
-                return $"produce shop buy clicked (interval, slot={entry.SlotCategory}, index={index0}, pos={prod.PositionNumber}, name={prod.Name}, sel={selectDetail}, exec={detail})";
+                return $"produce shop buy clicked (interval, slot={entry.SlotCategory}, index={index0}, pos={prod.PositionNumber}, name={prodName}, sel={selectDetail}, exec={detail})";
 
             return $"SHOP_BUY_BUTTON_UNWIRED: index={index0} pos={prod.PositionNumber}";
         }
@@ -3848,25 +4053,110 @@ namespace GakumasPilotBridge
             return "customize blocked: exit button not ready";
         }
 
-        internal static string ProduceCustomizeChoose(int customizeIndex0, string phase, int cardNumber, int remaining, int cardCount)
+        private static string FinishCustomizeOverlay(Campus.InGame.Schedule.ProduceCustomizeCardSelectorOverlayView view)
+        {
+            if (CustomizeButtonReady(view.EndButton) && PresenterUtil.InvokeCampusButton(view.EndButton, out var end))
+                return "customize go_next clicked (overlay): " + end;
+            if (CustomizeButtonReady(view.CancelButton) && PresenterUtil.InvokeCampusButton(view.CancelButton, out var cancel))
+                return "customize go_next clicked (overlay): " + cancel;
+            return "customize blocked: overlay exit button not ready";
+        }
+
+        private static string ProduceCustomizeOverlayChoose(
+            Campus.InGame.Schedule.ProduceCustomizeCardSelectorOverlayPresenter ov,
+            int customizeIndex0, string phase, int cardNumber, int remaining, int cardCount, int targetCardNumber)
+        {
+            var ovModel = ov._model;
+            var ovView = PresenterUtil.Member(ov, "_view") as Campus.InGame.Schedule.ProduceCustomizeCardSelectorOverlayView;
+            if (ovModel == null || ovView == null) return "customize blocked: overlay view unavailable";
+
+            string actualPhase = OverlayCustomizePhase(ov, ovModel, ovView);
+            if (actualPhase == "transition") return "customize transitioning";
+
+            bool legacyOverlayPhase = string.Equals(phase, "overlay", StringComparison.Ordinal);
+            if (!legacyOverlayPhase && phase != actualPhase)
+                return "customize blocked: selection changed";
+
+            int actualRemaining = ovModel._remainCustomizeCardCount?.Value ?? ovModel.RemainCustomizeCardCount?.Value ?? -1;
+            var selCard = ovModel._selectedCard?.Value ?? ovModel.SelectedCard?.Value;
+            int actualCardNumber = selCard?.Number ?? 0;
+            int actualCardCount = selCard?.CurrentCustomizeCount ?? 0;
+            if (remaining >= 0 && remaining != actualRemaining)
+                return "customize blocked: selection changed";
+            if ((!legacyOverlayPhase || cardNumber > 0) && cardNumber != actualCardNumber)
+                return "customize blocked: selection changed";
+            if (cardCount >= 0 && cardCount != actualCardCount)
+                return "customize blocked: selection changed";
+
+            if (actualPhase == "select_card")
+            {
+                var grid = ov._cardList;
+                if (!CustomizeGridReady(grid)) return "customize blocked: card list not ready";
+                if (customizeIndex0 < 0)
+                    return FinishCustomizeOverlay(ovView);
+                var choice = ResolveCustomizeCard(grid, actualCardNumber, actualRemaining, targetCardNumber,
+                    out var index, out _, out _, out var targetError);
+                if (choice == null)
+                    return !string.IsNullOrEmpty(targetError) ? targetError : "customize blocked: no eligible card";
+                int number = choice.Card.Number;
+                if (number == actualCardNumber)
+                {
+                    if (CustomizeButtonReady(ovView.SelectCardButton)
+                        && PresenterUtil.InvokeCampusButton(ovView.SelectCardButton, out var proceed))
+                        return $"customize proceed clicked (overlay, card={number}): {proceed}";
+                    return "customize blocked: proceed button not ready";
+                }
+                var cell = PresenterUtil.BoundCell(grid, choice);
+                if (cell == null)
+                {
+                    grid.MoveScrollByHeadIndex(index);
+                    return $"customize scrolling (overlay, index={index}, card={number})";
+                }
+                if (PresenterUtil.InvokeCampusButton(cell.View?.Button, out var detail))
+                    return $"customize card selected (overlay, index={index}, card={number}): {detail}";
+                return "customize blocked: card button unavailable: " + detail;
+            }
+
+            if (actualPhase != "select_option" || selCard == null || selCard.UserCard == null)
+                return "customize blocked: recipe not ready";
+            var ovOpts = CollectCustomizeOptionViews(ovView._customizeInfoButtons);
+            int? ovAvailablePP = null;
+            try { ovAvailablePP = ovModel.GetUserProducePoint(); } catch { }
+            int selected = FindCustomizeOption(ovOpts, customizeIndex0, selCard.UserCard, ovAvailablePP, ovModel,
+                out _, out _, out _);
+            if (customizeIndex0 < 0)
+            {
+                if (CustomizeButtonReady(ovView.BackButton)
+                    && PresenterUtil.InvokeCampusButton(ovView.BackButton, out var back))
+                    return $"customize back clicked (overlay, card={actualCardNumber}): {back}";
+                return "customize blocked: back button not ready";
+            }
+            if (selected < 0 || !selCard.UserCard.CanCustomize() || (actualRemaining == 0 && !selCard.Customizing))
+                return "customize blocked: no selectable recipe";
+            var option = ovOpts[selected];
+            string curCustomizeId = (ovModel._selectedCustomize?.Value ?? ovModel.SelectedCustomize?.Value)?.Id ?? "";
+            if (string.Equals(curCustomizeId, option.Customize.Id, StringComparison.Ordinal))
+            {
+                if (CustomizeButtonReady(ovView.ExecuteCustomizeButton)
+                    && PresenterUtil.InvokeCampusButton(ovView.ExecuteCustomizeButton, out var execute))
+                    return $"customize execute clicked (overlay, card={actualCardNumber}, idx={selected}): {execute}";
+                return "customize blocked: execute button not ready";
+            }
+            if (PresenterUtil.InvokeCampusButton(option.Button, out var select))
+                return $"customize option selected (overlay, card={actualCardNumber}, idx={selected}): {select}";
+            return "customize blocked: recipe button unavailable: " + select;
+        }
+
+        internal static string ProduceCustomizeChoose(int customizeIndex0, string phase, int cardNumber, int remaining, int cardCount, int targetCardNumber = 0)
         {
             try
             {
                 if (GameReaders.DetectLoading()) return "BUSY_LOADING";
 
                 if (!CustomizeForeground(out var ov)) return "customize blocked: another layer owns input";
-                if ((phase == "overlay") != (ov != null)) return "customize blocked: overlay changed";
                 if (ov != null)
-                {
-                    if (customizeIndex0 < 0)
-                    {
-                        ov.OnBackButtonClicked();
-                        return "customize overlay back clicked";
-                    }
-                    ov.OnCustomizeInfoButtonClicked(customizeIndex0);
-                    ov.TryExecuteCustomizeAsync(PresenterUtil.GetCt(ov));
-                    return $"customize overlay execute requested (idx={customizeIndex0})";
-                }
+                    return ProduceCustomizeOverlayChoose(ov, customizeIndex0, phase, cardNumber, remaining, cardCount, targetCardNumber);
+                if (phase == "overlay") return "customize blocked: overlay changed";
 
                 ScheduleCustomizeScreenPresenter p = null;
                 var ps = UnityEngine.Object.FindObjectsOfType<ScheduleCustomizeScreenPresenter>();
@@ -3901,10 +4191,15 @@ namespace GakumasPilotBridge
                 {
                     var grid = p._cardList;
                     if (!CustomizeGridReady(grid)) return "customize blocked: card list not ready";
-                    var choice = BestCustomizeCard(grid, cardNumber, remaining, out var index, out _);
                     if (customizeIndex0 < 0)
-                        return choice == null ? FinishCustomize(view) : "customize blocked: eligible card remains";
-                    if (choice == null) return "customize blocked: no eligible card";
+                    {
+                        ResolveCustomizeCard(grid, cardNumber, remaining, 0, out _, out int affordable, out _, out _);
+                        return affordable == 0 ? FinishCustomize(view) : "customize blocked: eligible card remains";
+                    }
+                    var choice = ResolveCustomizeCard(grid, cardNumber, remaining, targetCardNumber,
+                        out var index, out _, out _, out var targetError);
+                    if (choice == null)
+                        return !string.IsNullOrEmpty(targetError) ? targetError : "customize blocked: no eligible card";
                     int number = choice.Card.Number;
                     if (number == cardNumber)
                     {
@@ -3927,7 +4222,16 @@ namespace GakumasPilotBridge
 
                 if (phase != "select_option" || card == null)
                     return "customize blocked: recipe not ready";
-                int selected = FindCustomizeOption(view, customizeIndex0, out _, out bool exhausted);
+                var opts = CollectCustomizeOptionViews(view.CustomizeInfoButtonViews);
+                int? availablePP = null;
+                try
+                {
+                    var prog = Campus.Common.User.UserDataManager.UserProduceProgress;
+                    if (prog != null) availablePP = prog.ProducePoint;
+                }
+                catch { }
+                int selected = FindCustomizeOption(opts, customizeIndex0, card, availablePP, null,
+                    out _, out bool exhausted, out _);
                 if (customizeIndex0 < 0)
                 {
                     if (selected >= 0 || (card.CanCustomize() && !exhausted))
@@ -3942,7 +4246,7 @@ namespace GakumasPilotBridge
                 }
                 if (selected < 0 || !card.CanCustomize() || (remaining == 0 && !card.Customizing))
                     return "customize blocked: no selectable recipe";
-                var option = view.CustomizeInfoButtonViews[selected];
+                var option = opts[selected];
                 if (model.SelectCustomizeIndex == selected && model.CurrentCustomizeId == option.Customize.Id)
                 {
                     if (CustomizeButtonReady(view.ExecuteButton) && PresenterUtil.InvokeCampusButton(view.ExecuteButton, out var execute))
@@ -4550,7 +4854,15 @@ namespace GakumasPilotBridge
                 }
 
                 if (GameActions.FindTarget("ProduceCardDifferenceView(Clone)/ScreenButton") != null)
+                {
+                    if (GameActions.FindTarget("ProduceDialogOverlay/FullScreen/OverlayButton") != null)
+                    {
+                        var overlayRes = GameActions.InvokeButtonCallback("ProduceDialogOverlay/FullScreen/OverlayButton");
+                        if (overlayRes.status == "requested")
+                            return "card change: " + overlayRes.message;
+                    }
                     return "card change: " + GameActions.InvokeButtonCallback("ProduceCardDifferenceView(Clone)/ScreenButton").message;
+                }
 
                 // An outing can still be showing its last line after progress
                 // has moved to a support or idol card event. Advance only the

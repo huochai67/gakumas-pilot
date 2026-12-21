@@ -218,8 +218,12 @@ namespace GakumasPilotBridge
             var error = InputLayer(expectedLayer, out var layer);
             if (error != null) return error;
             // Common button names also exist on the covered screen. Never
-            // search outside a requested overlay or use partial name matches.
-            var target = layer != null && !string.IsNullOrEmpty(expectedLayer)
+            // search outside a requested overlay or use partial name matches,
+            // except for ProduceDialogOverlay / ProduceCardDifferenceView receipts
+            // which render on their own root Canvas above an overlay layer.
+            bool rootReceiptPath = path.StartsWith("ProduceDialogOverlay/", StringComparison.Ordinal)
+                || path.StartsWith("ProduceCardDifferenceView(Clone)/", StringComparison.Ordinal);
+            var target = layer != null && !string.IsNullOrEmpty(expectedLayer) && !rootReceiptPath
                 ? FindByName(layer.transform, path, true, "", true) : FindTarget(path);
             if (target == null) return Unavailable("not found: " + path);
             if (!target.activeInHierarchy) return Unavailable("inactive: " + path);
@@ -300,7 +304,8 @@ namespace GakumasPilotBridge
             }
             if (actual == nameof(Campus.InGame.ScheduleIntervalRerollConfirmSheetPresenter))
             {
-                var rerollModel = PresenterUtil.ReadModel<Campus.InGame.ScheduleIntervalRerollConfirmSheetModel>(sheet);
+                var rerollSheet = sheet.TryCast<Campus.InGame.ScheduleIntervalRerollConfirmSheetPresenter>();
+                var rerollModel = PresenterUtil.ReadModel<Campus.InGame.ScheduleIntervalRerollConfirmSheetModel>(rerollSheet);
                 if (expected != actual || rerollModel == null)
                     return Blocked("interval reroll confirmation requires matching expectedLayer and model");
                 bool hasExpectedPrice = p.ValueKind == JsonValueKind.Object
@@ -323,6 +328,67 @@ namespace GakumasPilotBridge
                 }
                 if (rerollModel.ProducePoint < rerollModel.RerollPrice)
                     return Blocked($"interval reroll insufficient PP: price={rerollModel.RerollPrice}, pp={rerollModel.ProducePoint}");
+            }
+            if (actual == nameof(Campus.InGame.ProduceStaminaRecoverSheetPresenter))
+            {
+                var staminaSheet = sheet.TryCast<Campus.InGame.ProduceStaminaRecoverSheetPresenter>();
+                var staminaModel = PresenterUtil.ReadModel<Campus.InGame.ProduceStaminaRecoverSheetModel>(staminaSheet);
+                if (expected != actual || staminaModel == null)
+                    return Blocked("stamina recover confirmation requires matching expectedLayer and model");
+                int maxCount = staminaModel.GetMaxStaminaRecoverCount();
+                if (staminaModel.Stamina >= staminaModel.MaxStamina || maxCount <= 0)
+                    return Blocked($"stamina recover unavailable: stamina={staminaModel.Stamina}/{staminaModel.MaxStamina}, maxCount={maxCount}");
+
+                // Never trust the game's preset slider/count or stale quote: require explicit count, expectedPrice, and expectedPP.
+                if (p.ValueKind != JsonValueKind.Object
+                    || !p.TryGetProperty("count", out var countEl)
+                    || countEl.ValueKind != JsonValueKind.Number
+                    || !countEl.TryGetInt32(out int wantCount))
+                    return Blocked("stamina recover confirmation requires explicit integer count");
+                if (wantCount < 1 || wantCount > maxCount)
+                    return Blocked($"stamina recover count out of range: requested={wantCount}, max={maxCount}");
+
+                if (!p.TryGetProperty("expectedPrice", out var priceEl)
+                    || priceEl.ValueKind != JsonValueKind.Number
+                    || !priceEl.TryGetInt32(out int expPrice)
+                    || expPrice < 0)
+                    return Blocked("stamina recover confirmation requires explicit expectedPrice");
+                if (staminaModel.StaminaRecoverPrice != expPrice)
+                    return Blocked($"stamina recover price mismatch: expected={expPrice}, actual={staminaModel.StaminaRecoverPrice}");
+
+                if (!p.TryGetProperty("expectedPP", out var ppEl)
+                    || ppEl.ValueKind != JsonValueKind.Number
+                    || !ppEl.TryGetInt32(out int expPP)
+                    || expPP < 0)
+                    return Blocked("stamina recover confirmation requires explicit expectedPP");
+                if (staminaModel.ProducePoint != expPP)
+                    return Blocked($"stamina recover PP mismatch: expected={expPP}, actual={staminaModel.ProducePoint}");
+
+                var staminaView = PresenterUtil.Member(staminaSheet, "_view") as Campus.InGame.ProduceStaminaRecoverSheetView;
+                var slider = staminaView?.CountSlider;
+                int curCount = staminaModel._currentStaminaRecoverCount?.Value ?? staminaModel.CurrentStaminaRecoverCount?.Value ?? 0;
+                if (curCount != wantCount)
+                {
+                    if (slider != null && slider.gameObject.activeInHierarchy)
+                        slider.SetCount(wantCount);
+                    else
+                        staminaModel.SetCurrentStaminaRecoverCount(wantCount);
+                }
+                // Read back both the bound sheet model and the slider model (when active).
+                int modelCount = staminaModel._currentStaminaRecoverCount?.Value ?? staminaModel.CurrentStaminaRecoverCount?.Value ?? 0;
+                if (modelCount != wantCount)
+                    return Blocked($"stamina recover count mismatch: expected={wantCount}, model={modelCount}");
+                if (slider != null && slider.gameObject.activeInHierarchy)
+                {
+                    var sliderProp = slider.Model?._count;
+                    int sliderCount = sliderProp != null ? sliderProp.Value : (slider.Model?.Count?.Value ?? -1);
+                    if (sliderCount != wantCount)
+                        return Blocked($"stamina recover slider mismatch: expected={wantCount}, slider={sliderCount}");
+                }
+
+                int totalCost = staminaModel.GetConsumeProducePoint(modelCount);
+                if (staminaModel.ProducePoint < totalCost)
+                    return Blocked($"stamina recover insufficient PP: totalCost={totalCost}, pp={staminaModel.ProducePoint}");
             }
             if (actual == nameof(ShopProductConfirmSheetPresenter))
             {
