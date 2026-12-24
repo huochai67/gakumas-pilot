@@ -294,12 +294,12 @@ local function resolve_exam_targets(ps, schedule, dangerStamina)
     return ctx
 end
 
-local function secondary_gap(ctx, vo, da, vi)
+local function baseline_gap(ctx, vo, da, vi)
     local floor = ctx.baseline
     if floor == 0 then return 0 end
-    return (ctx.primary == "Vocal" and 0 or math.max(0, floor - vo))
-        + (ctx.primary == "Dance" and 0 or math.max(0, floor - da))
-        + (ctx.primary == "Visual" and 0 or math.max(0, floor - vi))
+    return math.max(0, floor - vo)
+        + math.max(0, floor - da)
+        + math.max(0, floor - vi)
 end
 
 -- Older bridge or an unrevealed lesson: estimate only when no actual row exists.
@@ -422,19 +422,16 @@ local function apply_bonuses(action, spent, vo, da, vi, hp, maxHp)
     return vo + bv, da + bd, vi + bi, nextSpent
 end
 
-local GAP_WEIGHT_NEAR = 0.95
-local GAP_WEIGHT_FAR = 0.65
-local GAP_KNEE = 300
+local GAP_WEIGHT = 1.55
 
 local function gap_penalty(gap)
     if gap <= 0 then return 0 end
-    if gap <= GAP_KNEE then return gap * GAP_WEIGHT_NEAR end
-    return GAP_KNEE * GAP_WEIGHT_NEAR + (gap - GAP_KNEE) * GAP_WEIGHT_FAR
+    return gap * GAP_WEIGHT
 end
 
 -- Use the true scenario rating curve when available (zero extra primary bias on
 -- equal-weight scenarios like produce-007; only a tiny tie-break elsewhere).
--- Secondary-floor gaps apply a smooth, bounded penalty instead of a hard override.
+-- Strongly penalize any shortfall below parameterBaseLine across all three attributes.
 local function stat_utility(vo, da, vi, ctx, votes, star, hp)
     local value = vo + da + vi
     local bias = 0
@@ -456,7 +453,7 @@ local function stat_utility(vo, da, vi, ctx, votes, star, hp)
             bias = 0.02 * main
         end
     end
-    local gap = secondary_gap(ctx, vo, da, vi)
+    local gap = baseline_gap(ctx, vo, da, vi)
     return value + bias - gap_penalty(gap), gap
 end
 
@@ -465,24 +462,34 @@ local function inspect_deck_customization(ps)
     if type(dc) ~= "table" or type(dc.cards) ~= "table" then
         return nil
     end
-    local uncustomized, customized = 0, 0
+    local customizable, uncustomized, customized = 0, 0, 0
     for _, c in ipairs(dc.cards) do
         if type(c) == "table" and not c.deleted then
             local cc = tonumber(c.customizeCount) or 0
-            local cat = tostring(c.category or "")
-            local isTrouble = cat == "Trouble"
-            local isStarter = tostring(c.originType or "") == "Produce"
-                and (tonumber(c.upgradeCount) or 0) == 0
-                and cc == 0
-                and (c.rarity == "N" or tostring(c.id or ""):find("%-0_", 1, false) ~= nil)
             if cc > 0 then
                 customized = customized + 1
-            elseif not isTrouble and not isStarter then
-                uncustomized = uncustomized + 1
+            end
+            local eligible
+            if type(c.canCustomize) == "boolean" then
+                eligible = c.canCustomize
+            else
+                local cat = tostring(c.category or "")
+                local origin = tostring(c.originType or "")
+                local isTrouble = cat == "Trouble"
+                local isIdolCard = origin == "IdolCard"
+                local isStarter = origin == "Produce"
+                    and (c.rarity == "N" or tostring(c.id or ""):find("%-0_", 1, false) ~= nil)
+                eligible = not isTrouble and not isIdolCard and not isStarter
+            end
+            if eligible then
+                customizable = customizable + 1
+                if cc == 0 then
+                    uncustomized = uncustomized + 1
+                end
             end
         end
     end
-    return { uncustomized = uncustomized, customized = customized }
+    return { customizable = customizable, uncustomized = uncustomized, customized = customized }
 end
 
 local function resolve_run_progress(ps, schedule, pendingStep)
@@ -528,13 +535,16 @@ local function action_value(action, pp, cfg, t, examTomorrow, S_max, s, rec, eff
         end
         return val
     elseif kind == "customize" then
+        local deck = econ and econ.deck
+        if t == 0 and deck and deck.customizable == 0 then
+            return 0
+        end
         local custMinPP = cfg.customizeMinPP or 100
         if pp < custMinPP then
             return 18
         end
-        local deck = econ and econ.deck
         if deck and deck.uncustomized == 0 then
-            return 30
+            return t > 0 and 25.5 or 30
         end
         local pid = (econ and econ.produceId) or ""
         local highValueScenario = (pid == "produce-006" or pid == "produce-007"
@@ -1047,10 +1057,12 @@ function M.plan_dp(ps, opts, schedule, cfg)
             next_pp = math.max(reserve, pp - spend)
             next_pp = math.min(pp, next_pp)
         elseif kind == "customize" and not reward and pp >= (cfg.customizeMinPP or 100) then
-            local custMin = cfg.customizeMinPP or 100
-            local spend = math.min(pp, math.max(custMin, math.min(200, math.floor(pp * 0.55))))
-            next_pp = pp - spend
-            next_cust = next_cust + 1
+            if not (t == 0 and deckCust and deckCust.customizable == 0) then
+                local custMin = cfg.customizeMinPP or 100
+                local spend = math.min(pp, math.max(custMin, math.min(200, math.floor(pp * 0.55))))
+                next_pp = pp - spend
+                next_cust = next_cust + 1
+            end
         elseif kind == "present" then
             next_s = math.min(S_max, s + dp.presentGain)
         elseif kind == "exam" then
@@ -1096,16 +1108,19 @@ function M.plan_dp(ps, opts, schedule, cfg)
 
     -- States with the same stamina but different stats are not equivalent.
     -- Merge exact matches only, then bound the entire layer per first action.
-    -- Secondary-floor gaps are priced smoothly inside stat_utility rather than
-    -- via a hard lexicographic override that can discard large SP/rating gains.
-    local function prefer(_gap, score, _otherGap, otherScore)
+    -- When the upcoming exam is in view, strictly prioritize minimizing total
+    -- shortfall below parameterBaseLine across all three attributes before score.
+    local function prefer(gap, score, otherGap, otherScore)
+        if endsWithExam and gap ~= otherGap then
+            return gap < otherGap
+        end
         return score > otherScore
     end
     local function better(a, b)
-        if a.priority == b.priority then
+        if a.priority == b.priority and (not endsWithExam or a.minGap == b.minGap) then
             return a.order < b.order
         end
-        return a.priority > b.priority
+        return prefer(a.minGap, a.priority, b.minGap, b.priority)
     end
     local function solve_from_day0(a0, actionIdx)
         local first = step_transition(a0, 0, initial)
@@ -1142,7 +1157,7 @@ function M.plan_dp(ps, opts, schedule, cfg)
                 end
                 local future = remaining and remaining[t]
                 for _, n in ipairs(nextLayer) do
-                    n.minGap = future and secondary_gap(statCtx, n.vo + future[1], n.da + future[2], n.vi + future[3]) or n.gap
+                    n.minGap = future and baseline_gap(statCtx, n.vo + future[1], n.da + future[2], n.vi + future[3]) or n.gap
                     n.priority = n.val + V_terminal(n.s) + (gap_penalty(n.gap) - gap_penalty(n.minGap))
                 end
                 table.sort(nextLayer, better)
@@ -1328,8 +1343,8 @@ function M.plan_dp(ps, opts, schedule, cfg)
         end
     end
     table.sort(candidates, function(a, b)
-        if a.q ~= b.q then
-            return a.q > b.q
+        if a.q ~= b.q or (endsWithExam and a.secondaryGap ~= b.secondaryGap) then
+            return prefer(a.secondaryGap, a.q, b.secondaryGap, b.q)
         end
         if a.chosen ~= b.chosen then return a.chosen == true end
         return (a._actionIndex or 0) < (b._actionIndex or 0)

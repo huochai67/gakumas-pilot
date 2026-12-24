@@ -2,7 +2,6 @@
 -- Can be run standalone via `gkpilot run produce/exam_loop.lua` or invoked from `run_produce.lua`.
 
 local config = require("produce.config")
-local handlers = require("produce.handlers")
 local observations = require("produce.observations")
 local ui = require("lib.ui")
 
@@ -17,49 +16,7 @@ local function format_action(action)
     return op
 end
 
---- Select the top `reserveCount` (default 2) usable drink slots (0-based) to conserve
---- for H.I.F Round 2 using `handlers.score_drink` mechanical role ranking.
---- Returns `usableCount`, `reservedSlots` (sorted ascending 0-based slot array).
-function M.select_reserved_drink_slots(ex, cfg, drinkMetaById, reserveCount)
-    local keep = math.max(0, math.floor(tonumber(reserveCount) or 2))
-    local usable = {}
-    local seenByKey = {}
-    for i, d in ipairs((ex and ex.drinks) or {}) do
-        if type(d) == "table" and tostring(d.id or "") ~= "" and d.canUse ~= false then
-            local slot = i - 1
-            local meta = (type(drinkMetaById) == "table") and drinkMetaById[d.id] or nil
-            local enriched = {
-                id = d.id,
-                name = (d.name and d.name ~= "") and d.name or (meta and meta.name) or "",
-                rarity = (d.rarity and d.rarity ~= "") and d.rarity or (meta and meta.rarity) or "",
-                planType = (d.planType and d.planType ~= "") and d.planType or (meta and meta.planType) or "",
-                description = (d.description and d.description ~= "") and d.description or (meta and meta.description) or "",
-            }
-            local sc = handlers.score_drink(enriched, cfg)
-            local key = tostring(enriched.id or enriched.name or "")
-            if key ~= "" then
-                local prev = seenByKey[key] or 0
-                if prev == 1 then sc = sc - 35
-                elseif prev == 2 then sc = sc - 110
-                elseif prev >= 3 then sc = sc - 180 end
-                seenByKey[key] = prev + 1
-            end
-            usable[#usable + 1] = { slot = slot, score = sc, id = d.id }
-        end
-    end
-    table.sort(usable, function(a, b)
-        if a.score ~= b.score then return a.score > b.score end
-        return a.slot < b.slot
-    end)
-    local reserved = {}
-    for i = 1, math.min(keep, #usable) do
-        reserved[#reserved + 1] = usable[i].slot
-    end
-    table.sort(reserved)
-    return #usable, reserved
-end
-
-function M.build_solve_opts(ex, cfg, args, drinkMetaById)
+function M.build_solve_opts(ex, cfg, args)
     ex = ex or {}
     cfg = cfg or {}
     args = args or {}
@@ -70,7 +27,6 @@ function M.build_solve_opts(ex, cfg, args, drinkMetaById)
     local step_type = tostring(ex.stepType or "")
     local phase = "midterm"
     local use_drinks = true
-    local excluded_drink_slots = nil
     local target_score = nil
 
     if is_lesson then
@@ -88,21 +44,6 @@ function M.build_solve_opts(ex, cfg, args, drinkMetaById)
         if (tonumber(cfg.midtermTargetScore) or 0) > 0 then
             target_score = tonumber(cfg.midtermTargetScore)
         end
-        -- H.I.F Main (`produce-008`) Round 1 -> Round 2 drink conservation:
-        -- Hard 2-drink reserve floor across ALL turns of Round 1 (never unlock on T8-T9).
-        -- When >2 drinks are usable and score < 700k, mask out the top-2 highest-value
-        -- drinks via `excludedDrinkSlots` so Turn 1 plans cleanly around only the surplus
-        -- drink(s) with zero T1->T2 plan whiplash.
-        if use_drinks and ex.produceId == "produce-008"
-            and cfg.hifRound1ConserveDrinks ~= false and args.useDrinks == nil then
-            local usableCount, reservedSlots = M.select_reserved_drink_slots(ex, cfg, drinkMetaById, 2)
-            local score = tonumber(ex.score) or 0
-            if score >= 700000 or usableCount <= 2 then
-                use_drinks = false
-            elseif #reservedSlots > 0 then
-                excluded_drink_slots = reservedSlots
-            end
-        end
     end
 
     if args.targetScore ~= nil then
@@ -111,7 +52,6 @@ function M.build_solve_opts(ex, cfg, args, drinkMetaById)
     end
     if args.useDrinks ~= nil then
         use_drinks = args.useDrinks == true
-        excluded_drink_slots = nil
     end
 
     local opts = {
@@ -119,9 +59,6 @@ function M.build_solve_opts(ex, cfg, args, drinkMetaById)
         budgetMs = tonumber(cfg.solverBudgetMs) or 350,
         useDrinks = use_drinks,
     }
-    if use_drinks and excluded_drink_slots and #excluded_drink_slots > 0 then
-        opts.excludedDrinkSlots = excluded_drink_slots
-    end
     if target_score then
         opts.targetScore = target_score
     end
@@ -276,8 +213,6 @@ function M.run(ctx)
     local lastTurn = -1
     local finalResult = nil
     local opened = false
-    local drinkMetaLoaded = false
-    local drinkMetaById = nil
     local lastResult
     local pending, lastOp, lastReply
     local unchanged = 0
@@ -376,25 +311,8 @@ function M.run(ctx)
                 ))
             end
 
-            -- Enrich drink descriptions/planTypes once on H.I.F Main so role-based
-            -- Round 1 drink conservation ranks drinks accurately (exam_state omits descriptions).
-            if not drinkMetaLoaded and ex.produceId == "produce-008" then
-                drinkMetaLoaded = true
-                if pilot.read and type(pilot.read.produce_state) == "function" then
-                    local okPs, psDrinks = pcall(pilot.read.produce_state)
-                    if okPs and type(psDrinks) == "table" and type(psDrinks.drinks) == "table" then
-                        drinkMetaById = {}
-                        for _, d in ipairs(psDrinks.drinks) do
-                            if type(d) == "table" and type(d.id) == "string" and d.id ~= "" then
-                                drinkMetaById[d.id] = d
-                            end
-                        end
-                    end
-                end
-            end
-
-            -- Determine objective (`targetScore`) and drink policy (`useDrinks` / `excludedDrinkSlots`)
-            local step_opts, meta = M.build_solve_opts(ex, cfg, args, drinkMetaById)
+            -- Determine objective (`targetScore`) and drink policy (`useDrinks`)
+            local step_opts, meta = M.build_solve_opts(ex, cfg, args)
             if not opened then
                 trace:exam_start(ex, meta, step_opts)
                 opened = true

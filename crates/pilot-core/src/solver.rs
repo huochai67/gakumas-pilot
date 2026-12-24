@@ -58,10 +58,6 @@ pub struct LiveExamStepOptions {
     /// Whether to include drinks in the open-information search (`Some(false)` omits drinks for drink-free planning).
     #[serde(default)]
     pub use_drinks: Option<bool>,
-    /// Optional 0-based live drink slot indices to reserve/exclude from solver search and execution
-    /// (e.g., conserving the top-2 drinks during H.I.F Round 1 while planning cleanly around surplus slots).
-    #[serde(default)]
-    pub excluded_drink_slots: Vec<usize>,
 }
 
 impl Default for LiveExamStepOptions {
@@ -73,7 +69,6 @@ impl Default for LiveExamStepOptions {
             reset_session: false,
             target_score: None,
             use_drinks: None,
-            excluded_drink_slots: Vec::new(),
         }
     }
 }
@@ -131,7 +126,6 @@ struct ExamSessionState {
     tracker: ObsTracker,
     loadout: Option<Value>,
     last_use_drinks: Option<bool>,
-    last_excluded_drink_slots: Vec<usize>,
     /// Upstream full-information Open-GNRPA session (one-shot solve + 0ms replay + drift auto-replan).
     open_session: OpenGnrpaSession,
     // Passive replay of the last solution, indexed by the upstream queue length.
@@ -158,22 +152,14 @@ impl ExamSessionState {
         };
     }
 
-    /// Syncs cached blind-solver `loadout` and `tracker` against the current `use_drinks` flag
-    /// and reserved `excluded_slots`. Changing either invalidates `tracker` (clearing stale drinks
-    /// inside `seed_tracker.locked_engine`) and refreshes `loadout` from `fresh_loadout`.
-    fn sync_blind_loadout(
-        &mut self,
-        fresh_loadout: Value,
-        use_drinks: bool,
-        excluded_slots: &[usize],
-    ) -> Value {
-        if self.last_use_drinks != Some(use_drinks)
-            || self.last_excluded_drink_slots.as_slice() != excluded_slots
-        {
+    /// Syncs cached blind-solver `loadout` and `tracker` against the current `use_drinks` flag.
+    /// Toggling `use_drinks` invalidates `tracker` (clearing any stale drinks inside
+    /// `seed_tracker.locked_engine`) and refreshes `loadout` from `fresh_loadout`.
+    fn sync_blind_loadout(&mut self, fresh_loadout: Value, use_drinks: bool) -> Value {
+        if self.last_use_drinks != Some(use_drinks) {
             self.tracker = ObsTracker::default();
             self.loadout = Some(fresh_loadout);
             self.last_use_drinks = Some(use_drinks);
-            self.last_excluded_drink_slots = excluded_slots.to_vec();
         } else if self.loadout.is_none() {
             self.loadout = Some(fresh_loadout);
         }
@@ -608,9 +594,8 @@ fn step_live_exam_blocking(
     }
 
     // 1b) Normal open-information turn step via upstream `OpenGnrpaSession`.
-    let excluded_slots = &opts.excluded_drink_slots;
     if open_gnrpa_enabled && !select_active {
-        let snap = live_exam_to_open_snapshot_with_exclusions(&exam_state, use_drinks, excluded_slots);
+        let snap = live_exam_to_open_snapshot(&exam_state, use_drinks);
         let solve_opts = SolveOptions {
             budget_ms: opts.budget_ms.max(50),
             threads: opts.threads.max(1),
@@ -622,12 +607,7 @@ fn step_live_exam_blocking(
         match sess.open_session.step(&idx.master, &snap, &solve_opts) {
             Ok(mut dec) => {
                 let wire_action = dec.action.to_wire_json();
-                match validate_action_against_live_with_exclusions(
-                    &wire_action,
-                    &exam_state,
-                    use_drinks,
-                    excluded_slots,
-                ) {
+                match validate_action_against_live(&wire_action, &exam_state, use_drinks) {
                     Ok(action) => {
                         if dec.raw["actions"].is_array() {
                             let forecast = std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
@@ -684,8 +664,8 @@ fn step_live_exam_blocking(
     }
 
     let (obs, fresh_loadout, drink_slot_map) =
-        build_uobs_and_loadout_from_live_with_exclusions(&exam_state, sess.step_count, use_drinks, excluded_slots);
-    let loadout = sess.sync_blind_loadout(fresh_loadout, use_drinks, excluded_slots);
+        build_uobs_and_loadout_from_live(&exam_state, sess.step_count, use_drinks);
+    let loadout = sess.sync_blind_loadout(fresh_loadout, use_drinks);
 
     let mode = match opts.mode.as_str() {
         "ismcts" => "ismcts".to_string(),
@@ -714,12 +694,7 @@ fn step_live_exam_blocking(
     sess.rng = rng;
 
     let mapped_action = map_obs_action_to_live(&decision.action, &drink_slot_map)?;
-    let action = validate_action_against_live_with_exclusions(
-        &mapped_action,
-        &exam_state,
-        use_drinks,
-        excluded_slots,
-    )?;
+    let action = validate_action_against_live(&mapped_action, &exam_state, use_drinks)?;
     sess.tracker.record_action(&obs, &decision.action);
 
     let expected_score = extract_expected_score(&decision.meta);
@@ -1037,17 +1012,6 @@ fn live_turn_limit(exam: &Value) -> i32 {
 /// [`engine_core::OpenBoardSnapshot`]. When `use_drinks` is `false`, `drinks` is left empty so
 /// the solver plans drink-free with zero drink branching overhead.
 pub fn live_exam_to_open_snapshot(exam: &Value, use_drinks: bool) -> OpenBoardSnapshot {
-    live_exam_to_open_snapshot_with_exclusions(exam, use_drinks, &[])
-}
-
-/// Converts live `exam_state` into [`engine_core::OpenBoardSnapshot`] while masking any
-/// 0-based `excluded_drink_slots` as empty/unusable slots so slot indices stay aligned and
-/// Turn 1's plan never depends on reserved drinks.
-pub fn live_exam_to_open_snapshot_with_exclusions(
-    exam: &Value,
-    use_drinks: bool,
-    excluded_drink_slots: &[usize],
-) -> OpenBoardSnapshot {
     let str_field = |k: &str| -> String {
         exam.get(k)
             .and_then(Value::as_str)
@@ -1087,10 +1051,9 @@ pub fn live_exam_to_open_snapshot_with_exclusions(
             .and_then(Value::as_array)
             .map(|arr| {
                 arr.iter()
-                    .enumerate()
-                    .map(|(slot_idx, d)| {
+                    .map(|d| {
                         let id = d.get("id").and_then(Value::as_str).unwrap_or("");
-                        if id.is_empty() || excluded_drink_slots.contains(&slot_idx) {
+                        if id.is_empty() {
                             OpenDrink {
                                 id: String::new(),
                                 can_use: false,
@@ -1316,15 +1279,6 @@ pub fn build_uobs_and_loadout_from_live(
     step_index: usize,
     use_drinks: bool,
 ) -> (Value, Value, Vec<usize>) {
-    build_uobs_and_loadout_from_live_with_exclusions(exam, step_index, use_drinks, &[])
-}
-
-pub fn build_uobs_and_loadout_from_live_with_exclusions(
-    exam: &Value,
-    step_index: usize,
-    use_drinks: bool,
-    excluded_drink_slots: &[usize],
-) -> (Value, Value, Vec<usize>) {
     let prod_id = exam
         .get("produceId")
         .and_then(Value::as_str)
@@ -1423,9 +1377,6 @@ pub fn build_uobs_and_loadout_from_live_with_exclusions(
     let mut drink_can_use: Vec<bool> = Vec::new();
     if use_drinks {
         for (live_slot, d) in drinks_raw.iter().enumerate() {
-            if excluded_drink_slots.contains(&live_slot) {
-                continue;
-            }
             if let Some(id) = d.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
                 drink_ids.push(Value::String(id.to_string()));
                 drink_slot_map.push(live_slot);
@@ -1663,15 +1614,6 @@ pub fn validate_action_against_live(
     exam: &Value,
     use_drinks: bool,
 ) -> PilotResult<Value> {
-    validate_action_against_live_with_exclusions(action, exam, use_drinks, &[])
-}
-
-pub fn validate_action_against_live_with_exclusions(
-    action: &Value,
-    exam: &Value,
-    use_drinks: bool,
-    excluded_drink_slots: &[usize],
-) -> PilotResult<Value> {
     let Some(arr) = action.as_array() else {
         return Err(PilotError::Solver(format!("invalid solver action format: {action}")));
     };
@@ -1709,11 +1651,6 @@ pub fn validate_action_against_live_with_exclusions(
                 .and_then(Value::as_u64)
                 .ok_or_else(|| PilotError::Solver("drink action missing slot index".into()))?
                 as usize;
-            if excluded_drink_slots.contains(&idx) {
-                return Err(PilotError::Solver(format!(
-                    "solver chose reserved drink slot #{idx}"
-                )));
-            }
             let drinks = exam
                 .get("drinks")
                 .and_then(Value::as_array)
@@ -2055,7 +1992,7 @@ mod tests {
 
         // Step 1: start with `use_drinks = false`.
         let (_, fresh_off, _) = build_uobs_and_loadout_from_live(&live, 0, false);
-        let lo_off = sess.sync_blind_loadout(fresh_off, false, &[]);
+        let lo_off = sess.sync_blind_loadout(fresh_off, false);
         assert_eq!(lo_off["drink_ids"], json!([]));
         assert_eq!(sess.last_use_drinks, Some(false));
 
@@ -2065,14 +2002,14 @@ mod tests {
 
         // Step 2: unchanged `use_drinks = false` preserves tracker and cached loadout.
         let (_, fresh_off_2, _) = build_uobs_and_loadout_from_live(&live, 1, false);
-        let lo_off_2 = sess.sync_blind_loadout(fresh_off_2, false, &[]);
+        let lo_off_2 = sess.sync_blind_loadout(fresh_off_2, false);
         assert_eq!(lo_off_2["drink_ids"], json!([]));
         assert_eq!(sess.tracker.total_consume_stamina, 7);
         assert!(sess.tracker.seed_tracker.failed);
 
         // Step 3: toggle `false -> true` must reset tracker and restore `drink_ids`.
         let (_, fresh_on, _) = build_uobs_and_loadout_from_live(&live, 2, true);
-        let lo_on = sess.sync_blind_loadout(fresh_on, true, &[]);
+        let lo_on = sess.sync_blind_loadout(fresh_on, true);
         assert_eq!(lo_on["drink_ids"], json!(["p_drink_01"]));
         assert_eq!(sess.last_use_drinks, Some(true));
         assert_eq!(sess.tracker.total_consume_stamina, 0);
@@ -2082,54 +2019,11 @@ mod tests {
         sess.tracker.total_consume_stamina = 11;
         sess.tracker.seed_tracker.failed = true;
         let (_, fresh_off_3, _) = build_uobs_and_loadout_from_live(&live, 3, false);
-        let lo_off_3 = sess.sync_blind_loadout(fresh_off_3, false, &[]);
+        let lo_off_3 = sess.sync_blind_loadout(fresh_off_3, false);
         assert_eq!(lo_off_3["drink_ids"], json!([]));
         assert_eq!(sess.last_use_drinks, Some(false));
         assert_eq!(sess.tracker.total_consume_stamina, 0);
         assert!(!sess.tracker.seed_tracker.failed);
-    }
-
-    #[test]
-    fn excluded_drink_slots_mask_reserved_drinks_and_block_execution() {
-        let mut live = sample_live_exam();
-        live["drinks"] = json!([
-            { "index": 0, "id": "pdrink_top1", "canUse": true },
-            { "index": 1, "id": "pdrink_surplus", "canUse": true },
-            { "index": 2, "id": "pdrink_top2", "canUse": true }
-        ]);
-        let excluded = [0usize, 2usize];
-
-        // Open snapshot masks slots 0 and 2 while preserving slot 1's live index!
-        let snap = live_exam_to_open_snapshot_with_exclusions(&live, true, &excluded);
-        assert_eq!(snap.drinks.len(), 3);
-        assert_eq!(snap.drinks[0].id, "");
-        assert!(!snap.drinks[0].can_use);
-        assert_eq!(snap.drinks[1].id, "pdrink_surplus");
-        assert!(snap.drinks[1].can_use);
-        assert_eq!(snap.drinks[2].id, "");
-        assert!(!snap.drinks[2].can_use);
-
-        // Blind uobs/loadout only exposes surplus slot 1 and maps back to live slot 1!
-        let (obs, loadout, slot_map) =
-            build_uobs_and_loadout_from_live_with_exclusions(&live, 0, true, &excluded);
-        assert_eq!(obs["drinks"], json!(["pdrink_surplus"]));
-        assert_eq!(loadout["drink_ids"], json!(["pdrink_surplus"]));
-        assert_eq!(slot_map, vec![1]);
-
-        // Validator strictly rejects reserved slots 0 and 2 and accepts surplus slot 1!
-        assert!(
-            validate_action_against_live_with_exclusions(&json!(["drink", 0]), &live, true, &excluded)
-                .is_err()
-        );
-        assert!(
-            validate_action_against_live_with_exclusions(&json!(["drink", 2]), &live, true, &excluded)
-                .is_err()
-        );
-        assert_eq!(
-            validate_action_against_live_with_exclusions(&json!(["drink", 1]), &live, true, &excluded)
-                .unwrap(),
-            json!(["drink", 1])
-        );
     }
 
     #[test]
@@ -2207,7 +2101,6 @@ mod tests {
                 reset_session: true,
                 target_score: None,
                 use_drinks: Some(false),
-                excluded_drink_slots: Vec::new(),
             },
         )
         .unwrap();
@@ -2251,7 +2144,6 @@ mod tests {
                     reset_session: false,
                     target_score: None,
                     use_drinks: Some(false),
-                    excluded_drink_slots: Vec::new(),
                 },
             )
             .unwrap();
@@ -2281,7 +2173,6 @@ mod tests {
                     reset_session: false,
                     target_score: None,
                     use_drinks: Some(false),
-                    excluded_drink_slots: Vec::new(),
                 },
             )
             .unwrap();
@@ -2303,7 +2194,6 @@ mod tests {
                 reset_session: true,
                 target_score: Some(25),
                 use_drinks: Some(false),
-                excluded_drink_slots: Vec::new(),
             },
         )
         .unwrap();
@@ -2324,7 +2214,6 @@ mod tests {
                 reset_session: true,
                 target_score: None,
                 use_drinks: None,
-                excluded_drink_slots: Vec::new(),
             },
         )
         .unwrap();

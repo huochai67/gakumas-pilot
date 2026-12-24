@@ -673,7 +673,7 @@
 ---@field solve_exam fun(req: { mode?: string, budgetMs?: integer, threads?: integer, openingJson?: table, obs?: table, loadout?: table }): table
 ---@field exam_session_reset fun()
 ---@field exam_session_info fun(): table
----@field exam_session_step fun(examState: table, opts?: { mode?: string, budgetMs?: integer, threads?: integer, resetSession?: boolean, useDrinks?: boolean, excludedDrinkSlots?: integer[], targetScore?: integer }): table
+---@field exam_session_step fun(examState: table, opts?: { mode?: string, budgetMs?: integer, threads?: integer, resetSession?: boolean, useDrinks?: boolean, targetScore?: integer }): table
 ---@field solve_live_exam fun(opts?: { mode?: string, budgetMs?: integer, threads?: integer, resetSession?: boolean }): table
 
 ---@class PilotTime

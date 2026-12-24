@@ -127,11 +127,18 @@ namespace GakumasPilotBridge
                     catch (Exception ex) { errors.Add($"card {number} customizeCount: {ex.Message}"); }
                 }
             }
+            bool? canCustomize = null;
+            try
+            {
+                canCustomize = !card.Deleted && card.CanCustomize() && !card.IsLockedCustomizeIdolSkillCard();
+            }
+            catch { }
             return new
             {
                 number, id = card.ProduceCardId, upgradeCount = card.UpgradeCount,
                 originType = card.OriginType.ToString(),
                 customizing = card.Customizing, deleted = card.Deleted,
+                canCustomize,
                 customizeCount, customizeGrowEffectIds, customizes
             };
         }

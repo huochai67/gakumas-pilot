@@ -113,14 +113,6 @@ M.schema = {
         default = false,
     },
     {
-        key = "hifRound1ConserveDrinks",
-        label = "H.I.F 本战一轮留饮策略",
-        type = "boolean",
-        section = "考试求解器",
-        description = "开启时，即使允许期中使用饮料，H.I.F 本战第 1 轮在达安全分或剩余饮料不足 3 瓶时也会保留饮料至第 2 轮。",
-        default = true,
-    },
-    {
         key = "finalTargetScore",
         label = "期末目标分 (0=冲最高分)",
         type = "integer",
@@ -314,7 +306,6 @@ M.defaults = {
     lessonUseDrinks = false,
     midtermTargetScore = 0,
     midtermUseDrinks = false,
-    hifRound1ConserveDrinks = true,
     finalTargetScore = 0,
     maxExamActions = 160,
     maxProduceTicks = 600,
