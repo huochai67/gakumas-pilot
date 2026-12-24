@@ -54,6 +54,9 @@ interface Plan {
   primary?: string;
   baseline?: number;
   secondaryGap?: number;
+  preExamAutoRecoveryPermil?: number;
+  outingRecoveryPermil?: number;
+  eventSchoolStaminaCost?: number;
 }
 
 export interface PlannerPreview {
@@ -186,7 +189,7 @@ function Candidates({ choices }: { choices: Candidate[] }) {
   );
 }
 
-export function ProducePlan({ preview, settings }: { preview: PlannerPreview; settings: Record<string, unknown> }) {
+export function ProducePlan({ preview }: { preview: PlannerPreview }) {
   const { live, dp } = preview;
   const forecast = dp.projectedExam;
   return (
@@ -194,7 +197,7 @@ export function ProducePlan({ preview, settings }: { preview: PlannerPreview; se
       <CardHeader title="体力动态规划（DP）轨迹可视化"
         subtitle={live
           ? `当前 HP ${dp.currentStamina}/${dp.maxStamina} · 考前自动回体 +${dp.preExamAutoRecovery} · 前瞻 ${dp.horizon} 步`
-          : `模拟 ${dp.horizon} 步轨迹 · 授業 -${settings.eventSchoolStaminaCost} / 外出 +${Number(settings.outingRecoveryPermil) / 10}% / 考前 +${Number(settings.preExamAutoRecoveryPermil) / 10}%`}
+          : `模拟 ${dp.horizon} 步轨迹 · 授業 -${dp.eventSchoolStaminaCost ?? 5} / 外出 +${(dp.outingRecoveryPermil ?? 400) / 10}% / 考前 +${(dp.preExamAutoRecoveryPermil ?? 500) / 10}%`}
         action={<Badge tone={live ? "emerald" : "sky"}>{live ? "实况规划" : "配置预演 · 进局后切换实况"}</Badge>} />
       <div className="space-y-3 p-4 text-[11px]">
         <div className="flex flex-wrap items-center justify-between gap-2 text-zinc-400">

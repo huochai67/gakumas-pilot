@@ -410,6 +410,9 @@ namespace GakumasPilotBridge
                         staminaRecoverDisableTurn = 0,
                         refreshRecoveryPermil = 500,
                         beforeAuditionRefreshRecoveryPermil = 0,
+                        outingRecoveryPermil = (int?)null,
+                        outingFreeRecoveryPermil = (int?)null,
+                        eventSchoolStaminaCost = (int?)null,
                         vocalLimit = 0,
                         danceLimit = 0,
                         visualLimit = 0,
@@ -575,6 +578,8 @@ namespace GakumasPilotBridge
                 catch { }
                 try { var ch = p.GetCharacter(); if (ch != null) characterName = ch.Name ?? ""; } catch { }
                 try { var ic = p.GetIdolCard(); if (ic != null) idolCardName = ic.Name ?? ""; } catch { }
+                EventRewards.ReadScenarioEventDefaults(produceId,
+                    out int? outingRecoveryPermil, out int? outingFreeRecoveryPermil, out int? eventSchoolStaminaCost);
                 var drinks = ReadHeldDrinks(p);
 
                 return new
@@ -625,6 +630,9 @@ namespace GakumasPilotBridge
                     staminaRecoverDisableTurn,
                     refreshRecoveryPermil,
                     beforeAuditionRefreshRecoveryPermil,
+                    outingRecoveryPermil,
+                    outingFreeRecoveryPermil,
+                    eventSchoolStaminaCost,
                     vocalLimit,
                     danceLimit,
                     visualLimit,
@@ -840,6 +848,8 @@ namespace GakumasPilotBridge
 
                 int remainingSteps = totalSteps > 0 && pendingStep > 0 ? Math.Max(0, totalSteps - pendingStep + 1) : 0;
                 var (nextExamTarget, finalExamTarget, auditionTargets) = ReadExamTargets(p, produceId, pendingStep, rawList);
+                EventRewards.ReadScenarioEventDefaults(produceId,
+                    out int? outingRecoveryPermil, out int? outingFreeRecoveryPermil, out int? eventSchoolStaminaCost);
 
                 return new
                 {
@@ -855,6 +865,9 @@ namespace GakumasPilotBridge
                     navigation,
                     refreshRecoveryPermil,
                     beforeAuditionRefreshRecoveryPermil,
+                    outingRecoveryPermil,
+                    outingFreeRecoveryPermil,
+                    eventSchoolStaminaCost,
                     remainingSteps,
                     examStaminaThreshold,
                     nextExamTarget,

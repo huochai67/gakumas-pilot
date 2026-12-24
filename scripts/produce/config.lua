@@ -224,71 +224,6 @@ M.schema = {
         max = 256,
         step = 4,
     },
-    {
-        key = "lessonStaminaCost",
-        label = "普通课程预计体力消耗",
-        description = "优先使用游戏返回的体力费用。仅在普通课程没有固定费用时采用此设置。",
-        type = "integer",
-        section = "体力与经济策略",
-        default = 6,
-        min = 0,
-        max = 20,
-        step = 1,
-    },
-    {
-        key = "spLessonStaminaCost",
-        label = "SP 课程预计体力消耗",
-        description = "优先使用游戏返回的体力费用。仅在 SP 课程没有固定费用时采用此设置。",
-        type = "integer",
-        section = "体力与经济策略",
-        default = 8,
-        min = 0,
-        max = 20,
-        step = 1,
-    },
-    {
-        key = "selfLessonStaminaCost",
-        label = "自主训练(普通)体力消耗",
-        type = "integer",
-        section = "体力与经济策略",
-        default = 6,
-        min = 0,
-        max = 25,
-        step = 1,
-    },
-    {
-        key = "eventSchoolStaminaCost",
-        label = "授業/事件预计体力消耗",
-        type = "integer",
-        section = "体力与经济策略",
-        description = "来自 ProduceStepEventSuggestion（通常 4/5/8，含 0 耗保底项）；用于 DP 扣体预测。",
-        default = 5,
-        min = 0,
-        max = 20,
-        step = 1,
-    },
-    {
-        key = "outingRecoveryPermil",
-        label = "外出(おでかけ)预计回体千分比",
-        type = "integer",
-        section = "体力与经济策略",
-        description = "来自 Activity 事件表（50~100 PP 项通常回 40%~60%，0 PP 项回 20%~30%）；400 = 40% 最大体力。",
-        default = 400,
-        min = 0,
-        max = 1000,
-        step = 50,
-    },
-    {
-        key = "preExamAutoRecoveryPermil",
-        label = "考前自动回体比例 (千分比)",
-        type = "integer",
-        section = "体力与经济策略",
-        description = "考试/试镜前系统自动恢复的体力比例（500 = 50%），DP 据此优先规划全程不休息。",
-        default = 500,
-        min = 0,
-        max = 1000,
-        step = 50,
-    },
 }
 
 M.defaults = {
@@ -311,12 +246,18 @@ M.defaults = {
     maxProduceTicks = 600,
     skipUnreadStory = true,
 
-    -- Stamina management thresholds & zero-refresh DP parameters
+    -- Stamina management thresholds & zero-refresh DP parameters (runtime-derived fallbacks)
     refreshPenalty = 12,
     dpHorizonDays = 10,
     dpBeamWidth = 64,
+    lessonStaminaCost = 6,
+    spLessonStaminaCost = 8,
+    selfLessonStaminaCost = 6,
+    spSelfLessonStaminaCost = 8,
+    eventSchoolStaminaCost = 5,
     outingRecoveryPermil = 400,
     outingFreeRecoveryPermil = 250,
+    preExamAutoRecoveryPermil = 500,
     outingStaminaGain = 0,
     presentStaminaGain = 0,
     -- Economy & shop thresholds
@@ -355,12 +296,10 @@ M.defaults = {
 
 -- Share stamina defaults between the configuration form and offline planning.
 for _, field in ipairs(M.schema) do
-    if field.key:match("StaminaCost$") or field.key == "avoidLessonBelowStamina"
-        or field.key == "preExamAutoRecoveryPermil" then
+    if field.key == "avoidLessonBelowStamina" then
         M.defaults[field.key] = field.default
     end
 end
-M.defaults.spSelfLessonStaminaCost = M.defaults.spLessonStaminaCost
 
 -- An explicit saved snapshot lets callers reproduce decisions without reading disk.
 function M.resolve(args, produceState, saved)

@@ -232,7 +232,7 @@ export function ProduceView({ manifest, connected, busy, onRefreshStatus, onOpen
         <ExamBoard exam={exam} session={session} />
       </div>
       {preview?.overflow && sheet?.active && <OverflowDrinks sheet={sheet} overflow={preview.overflow} disabled={disabled} discard={() => run("discard_drinks")} />}
-      {preview && <ProducePlan preview={preview} settings={settings} />}
+      {preview && <ProducePlan preview={preview} />}
       {!!last?.logs.length && <Card>
         <CardHeader title={`最近操作日志（${actions[last.mode]}）`} icon={<Terminal className="size-4" />} action={<Badge>{last.logs.length} 条</Badge>} />
         <div className="max-h-48 overflow-auto break-words p-3 font-mono text-[11px] leading-relaxed text-zinc-300">

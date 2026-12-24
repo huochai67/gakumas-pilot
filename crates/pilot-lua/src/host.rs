@@ -3003,6 +3003,65 @@ return M
     }
 
     #[test]
+    fn runtime_stamina_defaults_override_config_and_leave_schema() {
+        let lua = Lua::new();
+        configure_package_path(
+            &lua,
+            &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts"),
+        )
+        .unwrap();
+        lua.load(r#"
+            local config = require("produce.config")
+            local planner = require("produce.planner")
+            local removed = {
+                lessonStaminaCost = true,
+                spLessonStaminaCost = true,
+                selfLessonStaminaCost = true,
+                eventSchoolStaminaCost = true,
+                outingRecoveryPermil = true,
+                preExamAutoRecoveryPermil = true,
+            }
+            for _, field in ipairs(config.schema) do
+                assert(not removed[field.key], "runtime-derived field must not be in schema: " .. tostring(field.key))
+            end
+            for key in pairs(removed) do
+                assert(type(config.defaults[key]) == "number", "fallback default missing: " .. key)
+            end
+
+            local cfg = config.resolve({}, nil, {})
+            local ps = {
+                produceId = "produce-007", stamina = 10, maxStamina = 40, producePoint = 80,
+                pendingStepNumber = 1, vocal = 300, dance = 300, visual = 300,
+            }
+            local sched = {
+                outingRecoveryPermil = 600,
+                outingFreeRecoveryPermil = 600,
+                eventSchoolStaminaCost = 8,
+                beforeAuditionRefreshRecoveryPermil = 700,
+                days = {
+                    { stepNumber = 1, stepTypes = { "EventActivity|outing", "EventSchool|event" } },
+                    { stepNumber = 2, stepTypes = { "AuditionMid1|exam" } },
+                },
+            }
+            local opts = { selectableStepTypes = { "EventActivity", "EventSchool" } }
+            local dp = planner.plan_dp(ps, opts, sched, cfg)
+            assert(dp.outingRecoveryPermil == 600, "expected runtime outingRecoveryPermil=600, got " .. tostring(dp.outingRecoveryPermil))
+            assert(dp.eventSchoolStaminaCost == 8, "expected runtime eventSchoolStaminaCost=8, got " .. tostring(dp.eventSchoolStaminaCost))
+            assert(dp.preExamAutoRecoveryPermil == 700, "expected runtime preExamAutoRecoveryPermil=700, got " .. tostring(dp.preExamAutoRecoveryPermil))
+            assert(dp.preExamAutoRecovery == 28, "expected preExamAutoRecovery=28 (40*70%), got " .. tostring(dp.preExamAutoRecovery))
+            for _, c in ipairs(dp.candidates) do
+                if c.stepType == "EventActivity" then
+                    assert(c.deltaStamina == 24, "expected outing +24 HP (40*60%), got " .. tostring(c.deltaStamina))
+                elseif c.stepType == "EventSchool" then
+                    assert(c.deltaStamina == -8, "expected school -8 HP from runtime cost, got " .. tostring(c.deltaStamina))
+                end
+            end
+        "#)
+        .exec()
+        .unwrap();
+    }
+
+    #[test]
     fn drink_scoring_duplicate_decay_and_trouble_filter() {
         let lua = Lua::new();
         configure_package_path(

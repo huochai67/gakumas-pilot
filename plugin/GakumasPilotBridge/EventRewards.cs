@@ -15,6 +15,158 @@ namespace GakumasPilotBridge
     {
         private readonly LessonRewards inventory;
         private readonly Dictionary<int, Position> positions = new();
+        private static readonly Dictionary<(string Version, string ProduceId), (int? Outing, int? OutingFree, int? SchoolCost)> scenarioDefaultsCache = new();
+
+        internal static void ReadScenarioEventDefaults(
+            string produceId,
+            out int? outingRecoveryPermil,
+            out int? outingFreeRecoveryPermil,
+            out int? eventSchoolStaminaCost)
+        {
+            outingRecoveryPermil = null;
+            outingFreeRecoveryPermil = null;
+            eventSchoolStaminaCost = null;
+            string version = "";
+            try { version = MasterManager.MasterVersion ?? ""; } catch { }
+            string keyId = produceId ?? "";
+            if (scenarioDefaultsCache.TryGetValue((version, keyId), out var cached))
+            {
+                outingRecoveryPermil = cached.Outing;
+                outingFreeRecoveryPermil = cached.OutingFree;
+                eventSchoolStaminaCost = cached.SchoolCost;
+                return;
+            }
+            try
+            {
+                var all = MasterManager.ProduceStepEventDetailMaster?
+                    .GetAllWithSortByKey((Campus.Common.Master.ProduceStepEventDetailSortType)0);
+                if (all == null) return;
+                string token = string.IsNullOrEmpty(keyId) ? "" : keyId.Replace('-', '_');
+                var outingScoped = new List<int>();
+                var outingAny = new List<int>();
+                var freeScoped = new List<int>();
+                var freeAny = new List<int>();
+                var schoolScoped = new List<int>();
+                var schoolAny = new List<int>();
+                for (int i = 0; i < all.Count; i++)
+                {
+                    var detail = all[i];
+                    if (detail == null) continue;
+                    try
+                    {
+                        string id = detail.Id ?? "";
+                        bool matched = token.Length > 0 && id.Contains(token, StringComparison.OrdinalIgnoreCase);
+                        var rows = detail.ProduceStepEventSuggestions;
+                        if (rows == null || rows.Count == 0) continue;
+                        if (detail.EventType == ProduceEventType.Activity)
+                        {
+                            double bestPaid = 0, bestFree = 0;
+                            double baseRec = SumRecoverPermil(detail.ProduceEffects, 1.0);
+                            bool baseHasPpCost = HasPointCost(detail.ProduceEffects);
+                            for (int j = 0; j < rows.Count; j++)
+                            {
+                                var row = rows[j];
+                                if (row == null || row.StepType != Step.Unknown) continue;
+                                double rec = baseRec + SuggestionRecoverPermil(row);
+                                if (rec <= 0) continue;
+                                if (rec > bestPaid) bestPaid = rec;
+                                bool isFree = row.ProducePoint <= 0 && !baseHasPpCost
+                                    && !HasPointCost(row.ProduceEffects)
+                                    && !HasPointCost(row.SuccessProduceEffects)
+                                    && !HasPointCost(row.FailProduceEffects);
+                                if (isFree && rec > bestFree) bestFree = rec;
+                            }
+                            if (bestPaid > 0)
+                            {
+                                int rounded = Math.Clamp((int)Math.Round(bestPaid), 0, 1000);
+                                outingAny.Add(rounded);
+                                if (matched) outingScoped.Add(rounded);
+                            }
+                            if (bestFree > 0)
+                            {
+                                int rounded = Math.Clamp((int)Math.Round(bestFree), 0, 1000);
+                                freeAny.Add(rounded);
+                                if (matched) freeScoped.Add(rounded);
+                            }
+                        }
+                        else if (detail.EventType == ProduceEventType.School)
+                        {
+                            for (int j = 0; j < rows.Count; j++)
+                            {
+                                var row = rows[j];
+                                if (row == null || row.StepType != Step.Unknown) continue;
+                                if (row.Stamina > 0)
+                                {
+                                    schoolAny.Add(row.Stamina);
+                                    if (matched) schoolScoped.Add(row.Stamina);
+                                }
+                            }
+                        }
+                    }
+                    catch (Il2CppInterop.Runtime.Il2CppException) { }
+                    catch (Exception) { }
+                }
+                outingRecoveryPermil = Median(outingScoped.Count > 0 ? outingScoped : outingAny);
+                outingFreeRecoveryPermil = Median(freeScoped.Count > 0 ? freeScoped : freeAny);
+                if (outingRecoveryPermil.HasValue && outingFreeRecoveryPermil.HasValue
+                    && outingRecoveryPermil.Value < outingFreeRecoveryPermil.Value)
+                {
+                    outingRecoveryPermil = outingFreeRecoveryPermil;
+                }
+                eventSchoolStaminaCost = Median(schoolScoped.Count > 0 ? schoolScoped : schoolAny);
+                scenarioDefaultsCache[(version, keyId)] = (outingRecoveryPermil, outingFreeRecoveryPermil, eventSchoolStaminaCost);
+            }
+            catch (Il2CppInterop.Runtime.Il2CppException) { }
+            catch (Exception) { }
+        }
+
+        private static int? Median(List<int> values)
+        {
+            if (values == null || values.Count == 0) return null;
+            values.Sort();
+            int mid = values.Count / 2;
+            return values.Count % 2 == 1
+                ? values[mid]
+                : (int)Math.Round((values[mid - 1] + values[mid]) / 2.0);
+        }
+
+        private static double SuggestionRecoverPermil(ProduceStepEventSuggestion row)
+        {
+            double rec = SumRecoverPermil(row.ProduceEffects, 1.0);
+            if (row.AlwaysSuccessful && row.SuccessProduceEffectIds.Count == 0) return rec;
+            double success = row.AlwaysSuccessful ? 1.0 : Math.Clamp(row.SuccessProbabilityPermyriad / 10000.0, 0, 1);
+            if (success > 0) rec += SumRecoverPermil(row.SuccessProduceEffects, success);
+            if (success < 1) rec += SumRecoverPermil(row.FailProduceEffects, 1.0 - success);
+            return rec;
+        }
+
+        private static double SumRecoverPermil(Effects effects, double weight)
+        {
+            double total = 0;
+            if (effects == null) return 0;
+            for (int i = 0; i < effects.Count; i++)
+            {
+                var e = effects[i];
+                if (e == null || e.ProduceEffectType != ProduceEffectType.StaminaRecoverMultiple) continue;
+                total += ((e.EffectValueMin + e.EffectValueMax) / 2.0) * weight;
+            }
+            return total;
+        }
+
+        private static bool HasPointCost(Effects effects)
+        {
+            if (effects == null) return false;
+            for (int i = 0; i < effects.Count; i++)
+            {
+                var e = effects[i];
+                if (e == null) continue;
+                if (e.ProduceEffectType is ProduceEffectType.ProducePointReduceFix or ProduceEffectType.ProducePointReduceMultiple)
+                {
+                    if (e.EffectValueMax > 0 || e.EffectValueMin > 0) return true;
+                }
+            }
+            return false;
+        }
 
         internal EventRewards(List<UserProduceProgressSchedule> days, LessonRewards inventory)
         {

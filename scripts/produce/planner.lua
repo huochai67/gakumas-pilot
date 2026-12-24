@@ -646,6 +646,12 @@ function M.plan_dp(ps, opts, schedule, cfg)
     local refreshPermil = observed("refreshRecoveryPermil") or 500
     local preExamAutoPermil = observed("beforeAuditionRefreshRecoveryPermil")
         or tonumber(cfg.preExamAutoRecoveryPermil) or defaults.preExamAutoRecoveryPermil
+    local outingPermil = observed("outingRecoveryPermil")
+        or tonumber(cfg.outingRecoveryPermil) or defaults.outingRecoveryPermil
+    local outingFreePermil = observed("outingFreeRecoveryPermil")
+        or tonumber(cfg.outingFreeRecoveryPermil) or defaults.outingFreeRecoveryPermil
+    local schoolBaseCost = observed("eventSchoolStaminaCost")
+        or tonumber(cfg.eventSchoolStaminaCost) or defaults.eventSchoolStaminaCost
     local preExamAutoRec = round(S_max * (preExamAutoPermil / 1000) * base_rec_mult)
     local avoidBelow = cfg.avoidLessonBelowStamina or defaults.avoidLessonBelowStamina
 
@@ -663,6 +669,9 @@ function M.plan_dp(ps, opts, schedule, cfg)
             targetStamina = 0,
             dangerStamina = avoidBelow,
             preExamAutoRecovery = preExamAutoRec,
+            preExamAutoRecoveryPermil = preExamAutoPermil,
+            outingRecoveryPermil = outingPermil,
+            eventSchoolStaminaCost = schoolBaseCost,
             plannedRefreshes = 0,
             remainRefreshCount = schedule.remainRefreshCount,
             refreshLimitReached = schedule.refreshLimitReached == true,
@@ -843,6 +852,9 @@ function M.plan_dp(ps, opts, schedule, cfg)
             targetStamina = 0,
             dangerStamina = avoidBelow,
             preExamAutoRecovery = preExamAutoRec,
+            preExamAutoRecoveryPermil = preExamAutoPermil,
+            outingRecoveryPermil = outingPermil,
+            eventSchoolStaminaCost = schoolBaseCost,
             plannedRefreshes = 0,
             remainRefreshCount = schedule.remainRefreshCount,
             refreshLimitReached = schedule.refreshLimitReached == true,
@@ -970,14 +982,14 @@ function M.plan_dp(ps, opts, schedule, cfg)
         dayParams[t] = {
             examTomorrow = examTomorrow,
             refreshRec = refreshRec,
-            outingGain = outing_gain(cfg.outingRecoveryPermil or 400),
-            freeOutingGain = outing_gain(cfg.outingFreeRecoveryPermil or 250),
+            outingGain = outing_gain(outingPermil),
+            freeOutingGain = outing_gain(outingFreePermil),
             presentGain = round((cfg.presentStaminaGain or 0) * rec_mult),
             lessonNormalCost = round((cfg.lessonStaminaCost or defaults.lessonStaminaCost) * cost_mult),
             lessonSpCost = round((cfg.spLessonStaminaCost or defaults.spLessonStaminaCost) * cost_mult),
             lessonSelfNormalCost = round((cfg.selfLessonStaminaCost or defaults.selfLessonStaminaCost) * cost_mult),
             lessonSelfSpCost = round((cfg.spSelfLessonStaminaCost or defaults.spSelfLessonStaminaCost) * cost_mult),
-            eventSchoolCost = round((cfg.eventSchoolStaminaCost or defaults.eventSchoolStaminaCost) * cost_mult * schoolMult),
+            eventSchoolCost = round(schoolBaseCost * cost_mult * schoolMult),
             examRec = (t < disableTurn) and 0 or preExamAutoRec,
         }
     end
@@ -1261,6 +1273,9 @@ function M.plan_dp(ps, opts, schedule, cfg)
             targetStamina = 0,
             dangerStamina = avoidBelow,
             preExamAutoRecovery = preExamAutoRec,
+            preExamAutoRecoveryPermil = preExamAutoPermil,
+            outingRecoveryPermil = outingPermil,
+            eventSchoolStaminaCost = schoolBaseCost,
             plannedRefreshes = 0,
             remainRefreshCount = schedule.remainRefreshCount,
             refreshLimitReached = schedule.refreshLimitReached == true,
@@ -1369,6 +1384,9 @@ function M.plan_dp(ps, opts, schedule, cfg)
         targetStamina = 0,
         dangerStamina = avoidBelow,
         preExamAutoRecovery = preExamAutoRec,
+        preExamAutoRecoveryPermil = preExamAutoPermil,
+        outingRecoveryPermil = outingPermil,
+        eventSchoolStaminaCost = schoolBaseCost,
         plannedRefreshes = plannedRefreshes,
         remainRefreshCount = schedule.remainRefreshCount,
         refreshLimitReached = schedule.refreshLimitReached == true,
