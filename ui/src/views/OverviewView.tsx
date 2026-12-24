@@ -1,463 +1,261 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
-  Camera,
-  CheckCircle2,
-  Coins,
-  Database,
-  Download,
-  Gift,
-  HeartHandshake,
-  Layers3,
-  Play,
-  RefreshCw,
-  Shield,
-  ShoppingBag,
-  SlidersHorizontal,
-  Sparkles,
-  Swords,
-  Terminal,
-  Ticket,
-  TrendingUp,
-  Briefcase,
-  X,
+  AlertTriangle, Briefcase, CalendarDays, Camera, ChevronDown, ChevronRight, ClipboardCheck, Code2, Coins,
+  Database, Gift, HeartHandshake, Monitor, Play, RefreshCw, SlidersHorizontal,
+  Ticket, TrendingUp, X, type LucideIcon,
 } from "lucide-react";
-import {
-  api,
-  LuaRunOutput,
-  RunStatusDto,
-  ScreenshotDto,
-  ScriptManifest,
-} from "../api";
-import { Badge, Card, CardHeader, MetricTile } from "../components/ui";
+import { api, type RunStatusDto, type ScreenshotDto, type ScriptManifest } from "../api";
+import type { TaskResult } from "../taskResult";
+import { Card, CardHeader } from "../components/ui";
 
 interface OverviewViewProps {
   status: RunStatusDto | null;
   manifests: ScriptManifest[];
   busy: boolean;
-  luaOutput: LuaRunOutput | null;
-  luaError: string | null;
+  lastResult?: TaskResult;
   onRefresh: () => Promise<void>;
-  onRunScript: (relPath: string, args?: unknown) => Promise<void>;
+  onRunScript: (relPath: string) => Promise<void>;
   onOpenLua?: (relPath: string) => void;
   onOpenConfig: (task: ScriptManifest) => void;
   notify: (msg: string, level?: "info" | "success" | "error") => void;
 }
 
-const DAILY_META: Record<
-  string,
-  { title: string; desc: string; icon: React.ReactNode; accent: string }
-> = {
-  "daily/run_all.lua": {
-    title: "全套日常闭环",
-    desc: "按 KAA 顺序一键跑完所有每日必做",
-    icon: <Sparkles className="h-4 w-4" />,
-    accent: "text-rose-300 bg-rose-500/15 border-rose-500/25",
-  },
-  "daily/activity_fee.lua": {
-    title: "收取活动费",
-    desc: "领取主页累积活动费",
-    icon: <Coins className="h-4 w-4" />,
-    accent: "text-amber-300 bg-amber-500/15 border-amber-500/25",
-  },
-  "daily/work.lua": {
-    title: "お仕事外出",
-    desc: "收取并重新派遣每日外出",
-    icon: <Briefcase className="h-4 w-4" />,
-    accent: "text-sky-300 bg-sky-500/15 border-sky-500/25",
-  },
-  "daily/gifts.lua": {
-    title: "领取礼物箱",
-    desc: "一键收取邮件/礼物奖励",
-    icon: <Gift className="h-4 w-4" />,
-    accent: "text-pink-300 bg-pink-500/15 border-pink-500/25",
-  },
-  "daily/shop.lua": {
-    title: "日常商店采购",
-    desc: "金币/AP 兑换笔记与免费周礼包",
-    icon: <ShoppingBag className="h-4 w-4" />,
-    accent: "text-emerald-300 bg-emerald-500/15 border-emerald-500/25",
-  },
-  "daily/contest.lua": {
-    title: "竞技场 PvP",
-    desc: "按已保存的策略自动挑战并核对结果",
-    icon: <Swords className="h-4 w-4" />,
-    accent: "text-violet-300 bg-violet-500/15 border-violet-500/25",
-  },
-  "daily/club.lua": {
-    title: "社团每日",
-    desc: "收笔记、发新请求、捐赠成员",
-    icon: <HeartHandshake className="h-4 w-4" />,
-    accent: "text-teal-300 bg-teal-500/15 border-teal-500/25",
-  },
-  "daily/capsule.lua": {
-    title: "硬币扭蛋",
-    desc: "抽取友情 / 感性 / 逻辑 / 异常扭蛋",
-    icon: <Ticket className="h-4 w-4" />,
-    accent: "text-indigo-300 bg-indigo-500/15 border-indigo-500/25",
-  },
-  "daily/support.lua": {
-    title: "支援卡升级",
-    desc: "升级最低等级支援卡完成日常",
-    icon: <TrendingUp className="h-4 w-4" />,
-    accent: "text-orange-300 bg-orange-500/15 border-orange-500/25",
-  },
-  "daily/missions.lua": {
-    title: "领取每日/周任务",
-    desc: "收取已达成的日常与周常奖励",
-    icon: <CheckCircle2 className="h-4 w-4" />,
-    accent: "text-lime-300 bg-lime-500/15 border-lime-500/25",
-  },
+const icons: Record<string, LucideIcon> = {
+  "daily.activity_fee": Coins,
+  "daily.work": Briefcase,
+  "daily.gifts": Gift,
+  "daily.club": HeartHandshake,
+  "daily.capsule": Ticket,
+  "daily.support": TrendingUp,
+  "daily.missions": ClipboardCheck,
 };
-
-function taskMeta(task: ScriptManifest) {
-  const tower = task.id === "events.tower";
-  const Icon = tower ? Layers3 : Play;
-  return DAILY_META[task.relPath] ?? {
-    title: task.name,
-    desc: task.description || task.relPath,
-    icon: <Icon className="h-4 w-4" />,
-    accent: tower
-      ? "text-rose-300 bg-rose-500/15 border-rose-500/25"
-      : "text-zinc-300 bg-white/[0.06] border-white/10",
-  };
-}
+const button = "inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.035] px-3 py-2 text-xs font-medium text-zinc-200 enabled:hover:bg-white/[0.08] disabled:opacity-45";
+const iconButton = "rounded-lg p-2 text-zinc-400 transition enabled:hover:bg-white/[0.06] enabled:hover:text-white disabled:opacity-45";
 
 export function OverviewView({
-  status,
-  manifests,
-  busy,
-  luaOutput,
-  luaError,
-  onRefresh,
-  onRunScript,
-  onOpenLua,
-  onOpenConfig,
-  notify,
+  status, manifests, busy, lastResult, onRefresh, onRunScript, onOpenLua, onOpenConfig, notify,
 }: OverviewViewProps) {
-  const [screenshot, setScreenshot] = useState<ScreenshotDto | null>(null);
-  const [zoomed, setZoomed] = useState(false);
-  const [capturing, setCapturing] = useState(false);
-  const [syncing, setSyncing] = useState(false);
+  const [screenshot, setScreenshot] = useState<ScreenshotDto>();
+  const preview = useRef<HTMLDialogElement>(null);
+  const [pending, setPending] = useState<"capture" | "sync" | "refresh">();
+  const [plan, setPlan] = useState<string[]>();
+  const [expanded, setExpanded] = useState(false);
+  const routine = manifests.find(m => m.id === "daily.run_all");
+  const options = routine?.configSchema.find(field => field.key === "enabledSteps")?.options ?? [];
+  const tasks = manifests.filter(m => m !== routine && m.category !== "produce");
+  const order = new Map(options.map((step, i) => [step.value, i]));
+  const daily = tasks.filter(m => m.category !== "events").sort((a, b) =>
+    (order.get(a.id) ?? Infinity) - (order.get(b.id) ?? Infinity));
+  const events = tasks.filter(m => m.category === "events");
+  const state = status?.connected ? status.state : undefined;
+  const blocked = busy || !state || !!pending;
 
-  const tasks = manifests.filter((m) => m.id !== "daily.run_all" && m.category !== "produce");
-
-  const handleCapture = async () => {
-    if (!status?.connected) {
-      notify("请先连接游戏桥后再截图", "error");
-      return;
+  useEffect(() => {
+    setPlan(undefined);
+    if (!routine) return;
+    let revision = 0;
+    // The read-only Lua VM uses the same settings and order as the actual routine.
+    async function loadPlan() {
+      const request = ++revision;
+      try {
+        const { result } = await api.evalOffline(`
+          local daily = require("daily.run_all")
+          if daily.plan then
+            return daily.plan(pilot.config.from_schema(daily.id, daily.configSchema))
+          end`, {});
+        if (request === revision) {
+          setPlan(Array.isArray(result) && result.every(id => typeof id === "string") ? result : undefined);
+        }
+      } catch (e) {
+        if (request === revision) {
+          setPlan(undefined);
+          notify(`无法读取日常步骤，${e}`, "error");
+        }
+      }
     }
-    setCapturing(true);
+    void loadPlan();
+    window.addEventListener("focus", loadPlan);
+    return () => { revision++; window.removeEventListener("focus", loadPlan); };
+  }, [routine, notify]);
+
+  async function capture() {
+    setPending("capture");
     try {
-      const shot = await api.captureScreenshot();
-      setScreenshot(shot);
-      notify(`已捕获游戏画面 (${shot.width}×${shot.height})`, "success");
+      setScreenshot(await api.captureScreenshot());
+      preview.current?.showModal();
     } catch (e) {
-      notify(`截图失败: ${e}`, "error");
+      notify(`截图失败，${e}`, "error");
     } finally {
-      setCapturing(false);
+      setPending(undefined);
     }
-  };
+  }
 
-  const handleSyncMaster = async () => {
-    setSyncing(true);
+  async function syncRules() {
+    setPending("sync");
     try {
       await api.syncMasterPack(false);
       await onRefresh();
-      notify(".gkmp MasterPack 同步完成", "success");
+      notify("游戏规则已同步", "success");
     } catch (e) {
-      notify(`同步失败: ${e}`, "error");
+      notify(`同步失败，${e}`, "error");
     } finally {
-      setSyncing(false);
+      setPending(undefined);
     }
-  };
+  }
 
-  const handleExport = async () => {
-    try {
-      const p = await api.exportBundle();
-      notify(`排障包已导出至: ${p}`, "success");
-    } catch (e) {
-      notify(`导出失败: ${e}`, "error");
-    }
-  };
+  function taskList(list: ScriptManifest[], title: string) {
+    if (!list.length) return null;
+    return (
+      <Card>
+        <CardHeader title={title} />
+        <ul className="divide-y divide-white/[0.065] px-4">
+          {list.map(task => {
+            const Icon = icons[task.id] ?? CalendarDays;
+            return (
+              <li key={task.relPath} className="flex items-center gap-3 py-2 xl:py-2.5">
+                <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-white/[0.055] text-zinc-300">
+                  <Icon size={16} />
+                </span>
+                <div className="mr-auto min-w-0">
+                  <div className="break-words text-sm font-medium text-zinc-100" title={task.description || undefined}>{task.name}</div>
+                  {task.category === "events" && task.description &&
+                    <div className="mt-0.5 text-xs leading-relaxed text-zinc-400">{task.description}</div>}
+                </div>
+                <div className="flex shrink-0 items-center gap-1">
+                  {onOpenLua && <button onClick={() => onOpenLua(task.relPath)} title={task.relPath}
+                    aria-label={`编辑${task.name}源码`} className={iconButton}><Code2 size={16} /></button>}
+                  {task.configSchema.length > 0 && <button onClick={() => onOpenConfig(task)}
+                    title={`配置${task.name}`} aria-label={`配置${task.name}`} className={iconButton}>
+                    <SlidersHorizontal size={15} />
+                  </button>}
+                  <button onClick={() => onRunScript(task.relPath)} className={`${button} ml-1`}
+                    disabled={blocked} aria-label={`运行${task.name}`}>
+                    <Play size={12} />运行
+                  </button>
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      </Card>
+    );
+  }
 
   return (
-    <div className="space-y-5">
-      {/* Hero Control Banner */}
-      <div className="relative overflow-hidden rounded-2xl border border-white/[0.08] bg-gradient-to-br from-[#191524] via-[#121622] to-[#0f131d] p-5 shadow-xl">
-        <div className="pointer-events-none absolute -right-12 -top-12 h-44 w-44 rounded-full bg-rose-500/15 blur-3xl" />
-        <div className="pointer-events-none absolute -bottom-16 left-1/3 h-40 w-40 rounded-full bg-indigo-500/10 blur-3xl" />
-
-        <div className="relative flex flex-wrap items-center justify-between gap-4">
-          <div>
-            <div className="flex items-center gap-2.5">
-              <h2 className="text-lg font-bold tracking-tight text-white">
-                0-LLM 自动化控制台
-              </h2>
-              <Badge tone="rose">Open-GNRPA</Badge>
-              <Badge tone="emerald" dot>
-                安全护栏已启用
-              </Badge>
-            </div>
-            <p className="mt-1 text-xs text-zinc-400">
-              进程内 BepInEx 桥接直读内存状态 · Lua 5.4 策略热重载 · 全信息 Rust 考试求解引擎
-            </p>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              disabled={busy || !status?.connected}
-              onClick={() => onRunScript("daily/run_all.lua")}
-              className="inline-flex items-center gap-2 rounded-xl bg-gradient-to-r from-rose-600 to-pink-600 px-4 py-2.5 text-xs font-semibold text-white shadow-lg shadow-rose-950/50 transition hover:from-rose-500 hover:to-pink-500 disabled:opacity-40"
-            >
-              <Play className="h-3.5 w-3.5 fill-current" />
-              一键运行全套日常
-            </button>
-            <button
-              disabled={busy || !status?.connected}
-              onClick={() => onRunScript("produce/run_produce.lua")}
-              className="inline-flex items-center gap-2 rounded-xl border border-indigo-400/30 bg-indigo-500/15 px-4 py-2.5 text-xs font-semibold text-indigo-200 transition hover:bg-indigo-500/25 disabled:opacity-40"
-            >
-              <Sparkles className="h-3.5 w-3.5" />
-              启动培育闭环
-            </button>
-          </div>
-        </div>
-
-        {/* Live Telemetry Metric Strip */}
-        <div className="relative mt-5 grid grid-cols-2 gap-3 sm:grid-cols-4">
-          <MetricTile
-            label="当前画面"
-            value={status?.state.screen || "未连接"}
-            sub={status?.state.screenState || "等待桥接快照"}
-            accent={status?.connected ? "text-emerald-300" : "text-zinc-400"}
-          />
-          <MetricTile
-            label="当前玩家"
-            value={status?.state.userName || "-"}
-            sub={status?.state.userId ? `ID ${status.state.userId.slice(0, 8)}…` : "未登录"}
-          />
-          <MetricTile
-            label="顶层弹窗 / 加载"
-            value={status?.state.layersActive ? status.state.topLayer || "Modal" : "无遮挡"}
-            sub={
-              status?.state.errorSheetActive
-                ? "⚠ ErrorSheet 激活"
-                : status?.state.loading
-                  ? "加载动画中…"
-                  : `Frame #${status?.state.frameCount ?? 0}`
-            }
-            accent={
-              status?.state.errorSheetActive
-                ? "text-rose-400"
-                : status?.state.layersActive
-                  ? "text-amber-300"
-                  : "text-zinc-100"
-            }
-          />
-          <MetricTile
-            label="MasterPack (.gkmp)"
-            value={status?.masterLoaded ? "已就绪" : "未加载"}
-            sub={
-              status?.masterHash
-                ? `SHA ${status.masterHash.slice(0, 10)}…`
-                : "点击下方同步内存数据"
-            }
-            accent={status?.masterLoaded ? "text-sky-300" : "text-amber-300"}
-          />
-        </div>
-      </div>
-
-      {/* Main 12-col Content */}
-      <div className="grid grid-cols-1 gap-5 xl:grid-cols-12">
-        {/* Daily Modules Grid */}
-        <Card className="xl:col-span-8">
-          <CardHeader
-            title="日常与限时活动"
-            subtitle="活动单独运行，不随一键日常自动执行"
-            icon={<Sparkles className="h-4 w-4 text-rose-400" />}
-            action={
-              <button
-                onClick={onRefresh}
-                className="inline-flex items-center gap-1 rounded-lg border border-white/[0.08] bg-white/[0.03] px-2.5 py-1 text-[11px] text-zinc-300 hover:bg-white/[0.08]"
-              >
-                <RefreshCw className="h-3 w-3" /> 刷新
-              </button>
-            }
-          />
-          <div className="p-4">
-            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
-              {tasks.map((sc) => {
-                const meta = taskMeta(sc);
-                return (
-                  <div
-                    key={sc.relPath}
-                    className="group flex flex-col justify-between rounded-xl border border-white/[0.07] bg-white/[0.02] p-3 transition hover:border-rose-500/35 hover:bg-white/[0.045]"
-                  >
-                    <div className="flex items-start gap-2.5">
-                      <div
-                        className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border ${meta.accent}`}
-                      >
-                        {meta.icon}
-                      </div>
-                      <div className="min-w-0 flex-1">
-                        <div className="truncate text-xs font-semibold text-zinc-100">
-                          {sc.category === "events" && <span className="mr-1.5 text-amber-300">活动</span>}
-                          {meta.title}
-                        </div>
-                        <div className="mt-0.5 line-clamp-1 text-[11px] text-zinc-400">
-                          {meta.desc}
-                        </div>
-                      </div>
-                      {sc.configSchema.length > 0 && (
-                        <button
-                          onClick={() => onOpenConfig(sc)}
-                          title="配置任务策略"
-                          className="rounded-lg border border-white/[0.08] bg-white/[0.03] p-1.5 text-zinc-400 transition hover:border-rose-500/40 hover:bg-rose-500/15 hover:text-rose-200"
-                        >
-                          <SlidersHorizontal className="h-3 w-3" />
-                        </button>
-                      )}
-                    </div>
-                    <div className="mt-3 flex items-center justify-between gap-2 border-t border-white/[0.05] pt-2">
-                      {onOpenLua ? (
-                        <button
-                          onClick={() => onOpenLua(sc.relPath)}
-                          className="truncate font-mono text-[10px] text-zinc-500 hover:text-zinc-300"
-                        >
-                          {sc.relPath}
-                        </button>
-                      ) : (
-                        <span className="truncate font-mono text-[10px] text-zinc-500">
-                          {sc.relPath}
-                        </span>
-                      )}
-                      <button
-                        disabled={busy || !status?.connected}
-                        onClick={() => onRunScript(sc.relPath)}
-                        className="inline-flex shrink-0 items-center gap-1 rounded-md bg-white/[0.07] px-2 py-1 text-[11px] font-medium text-zinc-200 transition group-hover:bg-rose-600 group-hover:text-white disabled:opacity-40"
-                      >
-                        <Play className="h-2.5 w-2.5 fill-current" /> 运行
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        </Card>
-
-        {/* Quick Utilities & Live Preview */}
-        <div className="space-y-5 xl:col-span-4">
-          <Card>
-            <CardHeader
-              title="维护与诊断工具"
-              subtitle="Master 数据同步、画面捕获与一键排障导出"
-              icon={<Shield className="h-4 w-4 text-emerald-400" />}
-            />
-            <div className="grid grid-cols-1 gap-2 p-4">
-              <button
-                disabled={syncing || !status?.connected}
-                onClick={handleSyncMaster}
-                className="flex items-center justify-between rounded-xl border border-white/[0.07] bg-white/[0.025] px-3.5 py-2.5 text-left text-xs transition hover:border-sky-500/35 hover:bg-sky-500/10 disabled:opacity-40"
-              >
-                <span className="flex items-center gap-2.5 font-medium text-zinc-200">
-                  <Database className="h-4 w-4 text-sky-400" />
-                  同步 .gkmp 静态数据包
-                </span>
-                <span className="text-[11px] text-zinc-400">
-                  {syncing ? "同步中…" : "增量校验"}
-                </span>
-              </button>
-
-              <button
-                disabled={capturing || !status?.connected}
-                onClick={handleCapture}
-                className="flex items-center justify-between rounded-xl border border-white/[0.07] bg-white/[0.025] px-3.5 py-2.5 text-left text-xs transition hover:border-rose-500/35 hover:bg-rose-500/10 disabled:opacity-40"
-              >
-                <span className="flex items-center gap-2.5 font-medium text-zinc-200">
-                  <Camera className="h-4 w-4 text-rose-400" />
-                  捕获游戏实时画面
-                </span>
-                <span className="text-[11px] text-zinc-400">
-                  {capturing ? "截图中…" : "PNG 预览"}
-                </span>
-              </button>
-
-              <button
-                onClick={handleExport}
-                className="flex items-center justify-between rounded-xl border border-white/[0.07] bg-white/[0.025] px-3.5 py-2.5 text-left text-xs transition hover:border-emerald-500/35 hover:bg-emerald-500/10"
-              >
-                <span className="flex items-center gap-2.5 font-medium text-zinc-200">
-                  <Download className="h-4 w-4 text-emerald-400" />
-                  导出运行排障包
-                </span>
-                <span className="text-[11px] text-zinc-400">JSON Bundle</span>
-              </button>
-            </div>
-          </Card>
-
-          {screenshot && (
-            <Card>
-              <CardHeader
-                title={`实时游戏截图 (${screenshot.width}×${screenshot.height})`}
-                subtitle={`纯内存直出 · ${(screenshot.bytes / 1024).toFixed(1)} KB PNG（不落盘）`}
-                icon={<Camera className="h-4 w-4 text-rose-400" />}
-                action={
-                  <button
-                    onClick={() => setScreenshot(null)}
-                    className="rounded p-1 text-zinc-400 hover:bg-white/10 hover:text-zinc-100"
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
-                }
-              />
-              <div className="p-3">
-                <img
-                  src={screenshot.dataUrl}
-                  alt="Game preview"
-                  onClick={() => setZoomed(true)}
-                  title="点击查看大图"
-                  className="max-h-64 w-full cursor-zoom-in rounded-lg border border-white/10 bg-black object-contain transition hover:opacity-95"
-                />
+    <div className="mx-auto max-w-7xl space-y-3 xl:space-y-4">
+      <section className="rounded-2xl border border-rose-300/15 bg-gradient-to-r from-rose-400/10 to-[#131824] p-5">
+        <div className="flex flex-wrap items-center gap-4">
+          <div className="mr-auto flex items-center gap-3.5">
+            <div className="rounded-xl bg-rose-400/10 p-3 text-rose-300"><CalendarDays size={23} /></div>
+            <div>
+              <div className="flex items-center gap-3">
+                <h2 className="font-semibold text-white">日常任务</h2>
+                {!!plan?.length && <button className="flex items-center gap-1 text-[13px] text-rose-200 hover:text-white"
+                  aria-expanded={expanded} aria-controls="daily-plan" onClick={() => setExpanded(!expanded)}>
+                  已选 {plan.length} 项 <ChevronDown className={expanded ? "rotate-180" : ""} size={14} />
+                </button>}
               </div>
-            </Card>
-          )}
+              <p className="mt-1 text-[13px] text-zinc-300">
+                {!routine ? "未找到一键日常，请检查脚本目录。" : plan?.length === 0 ? "请先选择要运行的步骤。" : state
+                  ? "按已保存的步骤执行，可能消耗游戏资源和挑战次数。"
+                  : "连接游戏后即可运行，离线时可调整任务设置。"}
+              </p>
+            </div>
+          </div>
+          {routine && <>
+            {routine.configSchema.length > 0 && <button className={button} onClick={() => onOpenConfig(routine)}>
+              <SlidersHorizontal size={14} />选择步骤
+            </button>}
+            <button disabled={blocked || plan?.length === 0} onClick={() => onRunScript(routine.relPath)}
+              className="inline-flex items-center gap-2 rounded-lg bg-rose-600 px-5 py-2.5 text-[13px] font-semibold text-white enabled:hover:bg-rose-500 disabled:opacity-45">
+              <Play className="size-3.5 fill-current" />一键日常
+            </button>
+          </>}
+        </div>
+        {!!plan?.length && <ol id="daily-plan" hidden={!expanded}
+          className="mt-4 flex flex-wrap gap-x-3 gap-y-2 border-t border-white/10 pt-4 text-[13px] text-zinc-200">
+          {plan.map((id, i) => <li key={id} className="flex items-center gap-3">
+            {i > 0 && <ChevronRight size={13} className="text-zinc-500" />}
+            {options.find(o => o.value === id)?.label ?? id}
+          </li>)}
+        </ol>}
+      </section>
+
+      {lastResult && <details key={lastResult.message} className="group rounded-xl border border-white/[0.08] bg-[#131822] text-[13px]">
+        <summary className="flex list-none items-center gap-2 px-4 py-3 text-zinc-300">
+          {lastResult.level === "error" && <AlertTriangle className="size-4 shrink-0 text-amber-300" />}
+          <span role="status" className={lastResult.level === "error" ? "text-amber-200" : ""}>{lastResult.message}</span>
+          <span className="ml-auto shrink-0 text-xs text-zinc-400">上次结果</span>
+          <ChevronDown className="size-4 transition group-open:rotate-180" />
+        </summary>
+        <pre className="max-h-56 overflow-auto whitespace-pre-wrap break-words border-t border-white/[0.06] bg-black/20 p-4 text-xs leading-relaxed text-zinc-300">
+          {lastResult.error || lastResult.output?.logs.join("\n")}
+          {lastResult.output && "\n" + JSON.stringify(lastResult.output.result, null, 2)}
+        </pre>
+      </details>}
+
+      <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(270px,30%)]">
+        <div className="min-w-0 space-y-4">
+          {taskList(daily, "单项任务")}
+          {taskList(events, "限时活动")}
+        </div>
+        <div className="min-w-0 space-y-4">
+          {state && <Card>
+            <CardHeader title="游戏状态" icon={<Monitor className="size-4 text-sky-300" />}
+              action={<button title="刷新游戏状态" aria-label="刷新游戏状态" className={iconButton} disabled={!!pending}
+                onClick={async () => {
+                  setPending("refresh");
+                  try { await onRefresh(); } finally { setPending(undefined); }
+                }}>
+                <RefreshCw size={14} className={pending === "refresh" ? "animate-spin" : ""} />
+              </button>} />
+            <div className="space-y-3 px-5 py-4 text-[13px] text-zinc-400">
+              <dl className="space-y-2.5">
+                <div className="flex justify-between gap-3">
+                  <dt className="shrink-0">玩家</dt>
+                  <dd className="truncate text-zinc-100" title={state.userId || undefined}>{state.userName || "未获取"}</dd>
+                </div>
+                <div className="flex justify-between gap-3">
+                  <dt className="shrink-0">当前画面</dt>
+                  <dd className="truncate text-zinc-100" title={state.screenState || undefined}>{state.screen || state.screenState || "未获取"}</dd>
+                </div>
+              </dl>
+              {state.errorSheetActive ? <p className="break-words text-amber-200">游戏出现错误提示，请检查游戏画面。</p>
+                : state.layersActive ? <p className="break-words text-amber-200">弹窗 · {state.topLayer || "等待处理"}</p>
+                : state.loading ? <p>画面加载中…</p> : null}
+              <button onClick={capture} disabled={!!pending} className={`${button} w-full`}>
+                <Camera size={14} />{pending === "capture" ? "正在截图…" : "查看游戏截图"}
+              </button>
+            </div>
+          </Card>}
+          {status && <Card className="px-5 py-4">
+            <div className="flex items-center justify-between gap-2">
+              <span title={status.masterHash || undefined} className="flex items-center gap-2 text-[13px] text-zinc-200">
+                <Database className={`size-4 ${status.masterLoaded ? "text-emerald-300" : "text-amber-300"}`} />
+                {status.masterLoaded ? "规则已加载" : "规则未加载"}
+              </span>
+              {state && <button disabled={blocked} onClick={syncRules} className={button}>
+                <RefreshCw size={14} className={pending === "sync" ? "animate-spin" : ""} />
+                {pending === "sync" ? "同步中…" : "同步规则"}
+              </button>}
+            </div>
+            {!status.masterLoaded && <p className="mt-3 text-xs leading-relaxed text-zinc-400">
+              培育、爬塔和竞技场估算需要先连接游戏并同步规则。
+            </p>}
+          </Card>}
         </div>
       </div>
 
-      {zoomed && screenshot && (
-        <div
-          onClick={() => setZoomed(false)}
-          className="fixed inset-0 z-50 flex cursor-zoom-out items-center justify-center bg-black/85 p-6 backdrop-blur-sm"
-        >
-          <img
-            src={screenshot.dataUrl}
-            alt="Game preview full"
-            className="max-h-full max-w-full rounded-xl border border-white/15 shadow-2xl"
-          />
-        </div>
-      )}
-
-      {/* Console Output Card */}
-      {luaError && (
-        <pre className="whitespace-pre-wrap break-words rounded-xl bg-rose-950/30 p-4 text-xs text-rose-200">{luaError}</pre>
-      )}
-      {luaOutput && (
-        <Card>
-          <CardHeader
-            title={`最近任务输出 · ${luaOutput.script}`}
-            subtitle={`共 ${luaOutput.logs.length} 条日志`}
-            icon={<Terminal className="h-4 w-4 text-emerald-400" />}
-          />
-          <div className="p-4">
-            <pre className="max-h-56 overflow-auto rounded-xl border border-white/[0.06] bg-[#080a0f] p-3.5 font-mono text-[11.5px] leading-relaxed text-zinc-300">
-              {luaOutput.logs.length > 0 ? luaOutput.logs.join("\n") : "(无日志输出)"}
-              {"\n\n// Return Value\n"}
-              {JSON.stringify(luaOutput.result, null, 2)}
-            </pre>
+      <dialog ref={preview} className="m-auto rounded-xl border border-white/10 bg-[#11151f] p-3 backdrop:bg-black/75"
+        aria-label="游戏截图" onClose={() => setScreenshot(undefined)}>
+        {screenshot && <>
+          <div className="mb-2 flex items-center justify-between gap-4 pl-2 text-xs text-zinc-300">
+            游戏截图 · {screenshot.width} × {screenshot.height}
+            <button className={iconButton} aria-label="关闭截图" onClick={() => preview.current?.close()}><X size={16} /></button>
           </div>
-        </Card>
-      )}
+          <img src={screenshot.dataUrl} alt="游戏画面" className="max-h-[80vh] max-w-[90vw] rounded-lg object-contain" />
+        </>}
+      </dialog>
     </div>
   );
 }

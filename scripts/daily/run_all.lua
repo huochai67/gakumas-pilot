@@ -3,14 +3,14 @@ local nav = require("lib.nav")
 
 local ALL_STEPS = {
   { value = "daily.activity_fee", label = "收取活动费" },
-  { value = "daily.work", label = "外出工作收发" },
+  { value = "daily.work", label = "外出工作" },
   { value = "daily.gifts", label = "领取礼物箱" },
-  { value = "daily.shop", label = "每日兑换所与免费周礼包" },
-  { value = "daily.contest", label = "竞技场 (Contest)" },
+  { value = "daily.shop", label = "商店采购" },
+  { value = "daily.contest", label = "竞技场" },
   { value = "daily.club", label = "社团求助与捐赠" },
-  { value = "daily.support", label = "支援卡升级" },
+  { value = "daily.support", label = "支援卡强化" },
   { value = "daily.capsule", label = "硬币扭蛋机" },
-  { value = "daily.missions", label = "领取每日/周任务" },
+  { value = "daily.missions", label = "领取任务奖励" },
 }
 
 local DEFAULT_STEPS = {
@@ -26,24 +26,24 @@ local DEFAULT_STEPS = {
 
 local M = {
   id = "daily.run_all",
-  name = "全套 0-LLM 日常闭环",
+  name = "一键日常",
   description = "按顺序执行日常模块；普通异常会尝试恢复，竞技场未核实或需人工处理时停止",
   configSchema = {
     {
       key = "enabledSteps",
-      label = "启用的日常模块",
+      label = "日常步骤",
       type = "multiselect",
       section = "步骤编排",
-      description = "勾选需要在一键日常中自动执行的子模块（按标准 KAA 顺序运行）。",
+      description = "按列表顺序运行选中的任务。",
       default = DEFAULT_STEPS,
       options = ALL_STEPS,
     },
     {
       key = "runCapsule",
-      label = "同时抽取硬币扭蛋机",
+      label = "始终抽取硬币扭蛋（旧设置）",
       type = "boolean",
       section = "步骤编排",
-      description = "开启后会自动在任务结算前执行 daily.capsule（兼容旧参数 runCapsule）。",
+      description = "开启时会忽略上方的扭蛋选项。关闭并保存后，只按上方选择执行。",
       default = false,
     },
     {
@@ -74,13 +74,10 @@ local function stop(summary, name, result)
   return summary
 end
 
-M.run = function(ctx)
-  local cfg = pilot.config.from_schema(M.id, M.configSchema, ctx and ctx.args)
-  local _, pending = nav.prepare_daily()
-  if pending then return stop({}, "daily.contest", pending) end
-
+-- The desktop preview and execution must agree, including older saved settings.
+function M.plan(cfg)
   local enabled = cfg.enabledSteps or DEFAULT_STEPS
-  local steps = {}
+  local steps = pilot.config.array()
   for _, s in ipairs(ALL_STEPS) do
     local want = list_has(enabled, s.value)
     if s.value == "daily.capsule" and cfg.runCapsule == true then
@@ -90,9 +87,16 @@ M.run = function(ctx)
       table.insert(steps, s.value)
     end
   end
+  return steps
+end
+
+M.run = function(ctx)
+  local cfg = pilot.config.from_schema(M.id, M.configSchema, ctx and ctx.args)
+  local _, pending = nav.prepare_daily()
+  if pending then return stop({}, "daily.contest", pending) end
 
   local summary = {}
-  for _, mod_name in ipairs(steps) do
+  for _, mod_name in ipairs(M.plan(cfg)) do
     local mod = require(mod_name)
     pilot.log("=== Running " .. (mod.name or mod_name) .. " ===")
     local ok, res = pcall(mod.run, { args = {}, script = mod_name })

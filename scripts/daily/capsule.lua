@@ -15,10 +15,10 @@ local M = {
       section = "扭蛋设置",
       default = { "friend", "sense", "logic", "anomaly" },
       options = {
-        { value = "friend", label = "友情 (friend)" },
-        { value = "sense", label = "感性 (sense)" },
-        { value = "logic", label = "逻辑 (logic)" },
-        { value = "anomaly", label = "异常 (anomaly)" },
+        { value = "friend", label = "友情" },
+        { value = "sense", label = "感性" },
+        { value = "logic", label = "逻辑" },
+        { value = "anomaly", label = "异常" },
       },
     },
     {

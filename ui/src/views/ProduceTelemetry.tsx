@@ -1,5 +1,5 @@
 import { Flame } from "lucide-react";
-import type { ExamSessionSummary, ScriptEntry, TaskViewProps } from "../api";
+import type { ExamSessionSummary } from "../api";
 import { Badge, Card, CardHeader, MetricTile, StatProgressBar } from "../components/ui";
 import type { PlannerPreview } from "./ProducePlan";
 
@@ -89,7 +89,7 @@ function DrinkInventory({ items, scores, discardSlots }: {
   scores?: number[];
   discardSlots?: number[];
 }) {
-  if (!items.length) return <p className="py-4 text-center text-zinc-500">当前未持有 P 饮料</p>;
+
   return (
     <div className={`grid grid-cols-2 gap-2 ${discardSlots ? "lg:grid-cols-4" : "sm:grid-cols-3"}`}>
       {items.map((drink, index) => {
@@ -122,13 +122,12 @@ export function OverflowDrinks({ sheet, overflow, disabled, discard }: {
 }) {
   return (
     <Card>
-      <CardHeader title="饮料超限智能丢弃预览（DrinkMax）"
-        subtitle={`上限 ${sheet.drinkLimitCount} 瓶 · 需丢弃 ${overflow.discardSlots.length} 瓶 · 按稀有度与效用评分保留最优组合`}
-        action={<Badge tone="rose">超限待处理</Badge>} />
+      <CardHeader title="饮料超出上限"
+        subtitle={`最多持有 ${sheet.drinkLimitCount} 瓶，按稀有度和评分选择要丢弃的饮料。`} />
       <div className="space-y-3 p-4 text-[11px]">
         <DrinkInventory items={sheet.items} scores={overflow.scores} discardSlots={overflow.discardSlots} />
-        <button disabled={disabled || sheet.ready === false} onClick={discard}
-          className="rounded-lg bg-rose-600 px-4 py-2 text-xs font-medium text-white hover:bg-rose-500 disabled:opacity-40">按品质执行丢弃</button>
+        <button disabled={disabled || !sheet.ready || !overflow.discardSlots.length} onClick={discard}
+          className="rounded-lg bg-rose-600 px-4 py-2 text-xs font-medium text-white hover:bg-rose-500 disabled:opacity-40">丢弃 {overflow.discardSlots.length} 瓶</button>
       </div>
     </Card>
   );
@@ -136,82 +135,59 @@ export function OverflowDrinks({ sheet, overflow, disabled, discard }: {
 
 const growth = (permil?: number) => permil && permil > 0 ? `+${(permil / 10).toFixed(1)}%` : undefined;
 
-export function ProduceStats({ state, scores, scripts, onOpenLua }: {
-  state?: ProduceState;
-  scores?: number[];
-  scripts: ScriptEntry[];
-  onOpenLua?: TaskViewProps["onOpenLua"];
-}) {
-  const vo = state?.vocal ?? 0, da = state?.dance ?? 0, vi = state?.visual ?? 0;
+export function ProduceStats({ state, scores }: { state: ProduceState; scores?: number[] }) {
+  const vo = state.vocal ?? 0, da = state.dance ?? 0, vi = state.visual ?? 0;
   const max = Math.max(1000, vo, da, vi);
-  const drinks = state?.drinks ?? [];
+  const drinks = state.drinks ?? [];
   return (
-    <Card className="min-w-0 xl:col-span-5">
-      <CardHeader title="培育实况面板"
-        subtitle={state?.idolCardName ? `${state.characterName} · [${state.idolCardName}]` : "连接游戏后自动同步培育数据"}
-        action={<Badge tone={state?.inProgress ? "emerald" : "neutral"}>{state?.inProgress ? "进行中" : state?.status || "未在培育"}</Badge>} />
-      <div className="space-y-3.5 p-4 text-[11px] text-zinc-400">
+    <Card>
+      <CardHeader title="培育进度" subtitle={[state.characterName, state.idolCardName, state.produceName].filter(Boolean).join(" · ")}
+        action={<Badge tone="emerald">第 {state.stepNumber} 步</Badge>} />
+      <div className="space-y-3.5 p-4 text-xs text-zinc-400">
         <div className="grid grid-cols-3 gap-2">
-          <MetricTile label="剧本 / 进度" value={state?.inProgress ? `W${state.week} D${state.day}` : state?.produceName || "-"} sub={`Step ${state?.stepNumber ?? 0} · ${state?.produceName || "-"}`} />
-          <MetricTile label="P 点数" value={state?.producePoint ?? "-"} sub={state?.produceScore ? `评价分 ${state.produceScore}` : "商店 / 强化货币"} accent="text-amber-300" />
-          <MetricTile label="体力" value={state?.maxStamina ? `${state.stamina}/${state.maxStamina}` : "-"} sub={state?.stepType || "-"} accent="text-emerald-300" />
+          <MetricTile label="日程" value={`第 ${state.week} 周`} sub={`第 ${state.day} 天`} />
+          <MetricTile label="P 点数" value={state.producePoint} sub={`评价分 ${state.produceScore}`} accent="text-amber-300" />
+          <MetricTile label="体力" value={`${state.stamina}/${state.maxStamina}`} sub={state.stepType} accent="text-emerald-300" />
         </div>
         <div className="space-y-3 rounded-xl border border-white/[0.06] p-3">
-          <div className="flex items-center justify-between"><h4 className="text-xs font-semibold text-zinc-200">三维属性与成长倍率</h4><Badge>SUM {vo + da + vi}</Badge></div>
-          <StatProgressBar label="Vocal" value={vo} max={state?.vocalLimit || max} colorClass="bg-gradient-to-r from-rose-500 to-pink-400" badge={growth(state?.vocalGrowthRatePermil)} />
-          <StatProgressBar label="Dance" value={da} max={state?.danceLimit || max} colorClass="bg-gradient-to-r from-sky-500 to-cyan-400" badge={growth(state?.danceGrowthRatePermil)} />
-          <StatProgressBar label="Visual" value={vi} max={state?.visualLimit || max} colorClass="bg-gradient-to-r from-amber-500 to-yellow-400" badge={growth(state?.visualGrowthRatePermil)} />
+          <div className="flex items-center justify-between"><h4 className="text-xs font-semibold text-zinc-200">属性与成长率</h4><Badge>合计 {vo + da + vi}</Badge></div>
+          <StatProgressBar label="Vocal" value={vo} max={state.vocalLimit || max} colorClass="bg-gradient-to-r from-rose-500 to-pink-400" badge={growth(state.vocalGrowthRatePermil)} />
+          <StatProgressBar label="Dance" value={da} max={state.danceLimit || max} colorClass="bg-gradient-to-r from-sky-500 to-cyan-400" badge={growth(state.danceGrowthRatePermil)} />
+          <StatProgressBar label="Visual" value={vi} max={state.visualLimit || max} colorClass="bg-gradient-to-r from-amber-500 to-yellow-400" badge={growth(state.visualGrowthRatePermil)} />
         </div>
-        {!!state?.selectableOptions?.length && <div className="space-y-2">
+        {!!state.selectableOptions?.length && <div className="space-y-2">
           <h4>今日可选日程</h4>
           <div className="flex flex-wrap gap-1.5">{state.selectableOptions.map((choice, i) => <Badge key={i}>{choice}</Badge>)}</div>
         </div>}
-        {state?.inProgress && <div className="space-y-2">
-          <h4 className="flex flex-wrap justify-between gap-1">持有 P 饮料 & 品质评分（{drinks.length}/{state.drinkLimit}）
-            <span>{state.isDrinkMax ? "已满 · 超限时丢弃最低分" : "SSR > SR > R > N"}</span>
-          </h4>
+        {drinks.length > 0 && <div className="space-y-2">
+          <h4>P 饮料（{drinks.length}/{state.drinkLimit}）{state.isDrinkMax && " · 已满"}</h4>
           <DrinkInventory items={drinks} scores={scores} />
-        </div>}
-        {scripts.length > 0 && <div className="space-y-2 border-t border-white/[0.07] pt-3">
-          <h4>培育 Lua 热重载策略模块{onOpenLua && "（点击跳转源码）"}</h4>
-          <div className="flex flex-wrap gap-1.5">
-            {scripts.map(({ relPath }) => (
-              <button key={relPath} disabled={!onOpenLua} onClick={() => onOpenLua?.(relPath)}
-                className="rounded-lg border border-white/10 bg-white/[0.04] px-2 py-1 font-mono text-zinc-200 enabled:hover:border-rose-400/50 enabled:hover:text-rose-200">
-                {relPath.replace(/^produce\//, "")}
-              </button>
-            ))}
-          </div>
         </div>}
       </div>
     </Card>
   );
 }
 
-export function ExamBoard({ exam, session }: { exam?: ExamState; session?: ExamSessionSummary }) {
-  const active = exam?.active;
-  const border = exam?.clearBorder || exam?.limitBorder || 0;
-  const hand = exam?.hand ?? [];
-  const source = session?.lastSource || "Open-GNRPA";
-  const memory = source.startsWith("open-gnrpa:plan-cache") ? "Plan Cache (0ms)" : source.startsWith("open-gnrpa") ? "Full-Info Memory" : "Seed Locked";
+export function ExamBoard({ exam, session }: { exam: ExamState; session?: ExamSessionSummary }) {
+  const border = exam.clearBorder || exam.limitBorder || 0;
+  const hand = exam.hand ?? [];
   const action = session?.lastAction;
-  const [op, index] = active && session?.lastTurn === exam.currentTurn && Array.isArray(action) ? action : [];
+  const [op, index] = session?.lastTurn === exam.currentTurn && Array.isArray(action) ? action : [];
   return (
-    <Card className="min-w-0 xl:col-span-7">
-      <CardHeader title="实时考试战术板 & 求解器遥测"
-        subtitle={active ? `${exam.stepType} · Seed ${exam.seed}` : "进入课程或审查后自动展示手牌、饮料与回合属性"}
-        action={<Badge tone={active ? "rose" : "neutral"}>{active ? `Turn ${exam.currentTurn}/${exam.limitTurn}` : "未在考试"}</Badge>} />
-      <div className="space-y-3.5 p-4 text-[11px] text-zinc-400">
-        <div className="grid grid-cols-2 gap-2 lg:grid-cols-4">
-          <MetricTile label="当前分数" value={active ? exam.score : "-"} sub={border > 0 ? `目标线 ${border}` : "无上限目标"} accent="text-rose-300" />
-          <MetricTile label="体力 / 元气" value={active ? `${exam.stamina}/${exam.maxStamina}` : "-"} sub={active ? `元气 Block ${exam.block}` : "-"} accent="text-emerald-300" />
-          <MetricTile label="指针 / 全力值" value={active ? exam.stanceType || "None" : "-"} sub={active ? `FPP ${exam.fullPowerPoint}` : "-"} accent="text-sky-300" />
-          <MetricTile label="预期终分" value={session?.expectedScore != null ? Math.round(session.expectedScore) : "-"}
-            sub={session?.stepCount ? `${session.lastElapsedMs.toFixed(1)}ms · ${session.lastRollouts} rollouts` : "等待求解"} accent="text-indigo-300" />
+    <Card>
+      <CardHeader title="考试实况" subtitle={exam.stepType}
+        action={<Badge tone="rose">回合 {exam.currentTurn}/{exam.limitTurn}</Badge>} />
+      <div className="space-y-3.5 p-4 text-xs text-zinc-400">
+        <div className="grid gap-2 [grid-template-columns:repeat(auto-fit,minmax(122px,1fr))]">
+          <MetricTile label="当前分数" value={exam.score} sub={border > 0 ? `目标 ${border}` : undefined} accent="text-rose-300" />
+          <MetricTile label="体力" value={`${exam.stamina}/${exam.maxStamina}`} sub={`元气 ${exam.block}`} accent="text-emerald-300" />
+          <MetricTile label="指针" value={exam.stanceType || "—"} sub={`全力值 ${exam.fullPowerPoint}`} accent="text-sky-300" />
+          <MetricTile label="预计终分" value={session?.expectedScore != null ? Math.round(session.expectedScore) : "—"}
+            sub={session?.stepCount ? `求解 ${session.lastElapsedMs.toFixed(1)} ms` : "等待求解"} accent="text-indigo-300" />
         </div>
-        {active && border > 0 && <StatProgressBar label="通关进度" value={exam.score} max={border} badge={`${(exam.score * 100 / border).toFixed(1)}%`} colorClass="bg-gradient-to-r from-rose-500 via-pink-500 to-indigo-500" />}
-        {!!exam?.turnTargets?.length && <div className="space-y-2">
-          <h4>回合审查流行顺序（当前高亮）</h4>
+        {border > 0 && <StatProgressBar label="通关进度" value={exam.score} max={border} badge={`${(exam.score * 100 / border).toFixed(1)}%`} colorClass="bg-gradient-to-r from-rose-500 via-pink-500 to-indigo-500" />}
+        {!!exam.turnTargets?.length && <div className="space-y-2">
+          <h4>审查顺序</h4>
           <div className="flex flex-wrap gap-1.5">
             {exam.turnTargets.map(({ turn, type, permil }) => {
               const vo = /vocal|^vo$/i.test(type), da = /dance|^da$/i.test(type), vi = /visual|^vi$/i.test(type);
@@ -225,9 +201,9 @@ export function ExamBoard({ exam, session }: { exam?: ExamState; session?: ExamS
         </div>}
         <div className="space-y-2">
           <h4 className="flex flex-wrap justify-between gap-1">当前手牌（{hand.length}）
-            {active && <span>牌库 {exam.deck.length} · 弃牌 {exam.grave.length} · 除外 {exam.lost.length}</span>}
+            <span>牌库 {exam.deck.length} · 弃牌 {exam.grave.length} · 除外 {exam.lost.length}</span>
           </h4>
-          {!hand.length ? <p className="rounded-xl border border-dashed border-white/10 py-6 text-center">{active ? "手牌为空或正在抽牌动画中…" : "当前未在考试中"}</p> : (
+          {!hand.length ? <p className="rounded-xl border border-dashed border-white/10 py-6 text-center">暂无手牌</p> : (
             <div className="grid grid-cols-3 gap-2">
               {hand.map((card, i) => {
                 const recommended = op === "play" && index === i;
@@ -244,8 +220,8 @@ export function ExamBoard({ exam, session }: { exam?: ExamState; session?: ExamS
             </div>
           )}
         </div>
-        {!!exam?.drinks?.length && <div className="space-y-2">
-          <h4>P 饮料栏</h4>
+        {!!exam.drinks?.length && <div className="space-y-2">
+          <h4>P 饮料</h4>
           <div className="grid grid-cols-3 gap-2">
             {exam.drinks.map((drink, i) => {
               const recommended = op === "drink" && index === i;
@@ -260,10 +236,14 @@ export function ExamBoard({ exam, session }: { exam?: ExamState; session?: ExamS
         </div>}
         <div className="space-y-2 rounded-xl border border-white/[0.07] bg-[#0b0e15] p-3">
           <div className="flex flex-wrap items-center gap-2 text-xs">
-            <Flame className="size-4 text-rose-400" />最近决策：<strong className="mr-auto text-zinc-100">{examAction(action)}</strong>
-            {session?.seedLocked && <Badge tone="indigo">{memory}</Badge>}
+            <Flame className="size-4 text-rose-400" />最近决策 <strong className="mr-auto text-zinc-100">{examAction(action)}</strong>
+            {session?.seedLocked && <Badge tone="indigo">已锁定种子</Badge>}
           </div>
-          <p className="break-all font-mono">{source} · {session?.stepCount ?? 0} 步 · 累计 {Math.round(session?.totalComputeMs ?? 0)}ms</p>
+          <details>
+            <summary className="cursor-pointer">求解详情</summary>
+            <p className="mt-2 break-all font-mono">种子 {exam.seed} · {session?.lastSource || "—"}</p>
+            {!!session?.stepCount && <p>{session.stepCount} 步 · 累计 {Math.round(session.totalComputeMs)} ms · 本步模拟 {session.lastRollouts} 次</p>}
+          </details>
         </div>
       </div>
     </Card>

@@ -170,7 +170,7 @@ export interface TaskViewProps {
   manifest: ScriptManifest;
   connected: boolean;
   busy: boolean;
-  onRefreshStatus: () => Promise<void>;
+  runTask: (args: Record<string, unknown>) => Promise<LuaRunOutput>;
   onOpenConfig: (relPath: string) => void;
   onOpenLua?: (relPath: string) => void;
   notify: (msg: string, level?: "info" | "success" | "error") => void;

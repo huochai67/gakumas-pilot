@@ -61,23 +61,24 @@ function stage(prep?: Preparation) {
   if (prep.idolSelectOpen) {
     const route = prep.selectedProduceName || prep.selectedProduceId || "-";
     const card = prep.selectedIdolCardName || prep.selectedIdolCardId || "-";
-    return `偶像选择画面 · ${route} · 当前选中 [${card}]${prep.selectedIdolDisabled ? `（不可用：${prep.selectedIdolDisableReason || "-"}）` : ""}`;
+    return `选择偶像 · ${route} · ${card}${prep.selectedIdolDisabled ? `（${prep.selectedIdolDisableReason || "不可用"}）` : ""}`;
   }
-  if (prep.topOpen) return `培育首页 ProduceTop · 当前聚焦 ${prep.currentProduceGroupId || "-"}`;
-  if (prep.supportSelectOpen) return "支援卡编成画面（剧本与角色已确认）";
-  if (prep.memorySelectOpen) return "回忆编成画面";
-  if (prep.startConfirmOpen) return "最终培育确认画面";
+  if (prep.topOpen) return "培育首页";
+  if (prep.supportSelectOpen) return "支援卡编成";
+  if (prep.memorySelectOpen) return "回忆卡编成";
+  if (prep.startConfirmOpen) return "确认开局";
 }
 
 const selectClass = "mt-1.5 block w-full rounded-lg border border-white/10 bg-[#0b0e15] px-3 py-2 text-xs text-zinc-100";
-const characterClass = "rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1 text-zinc-200 hover:border-rose-400/60 aria-pressed:border-rose-400 aria-pressed:bg-rose-500/20 aria-pressed:text-rose-200";
+const characterClass = "rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1.5 text-zinc-200 hover:border-rose-400/60 aria-pressed:border-rose-400 aria-pressed:bg-rose-500/20 aria-pressed:text-rose-200";
 const idolClass = "min-w-0 space-y-1.5 rounded-xl border border-white/[0.08] bg-black/25 p-3 text-left hover:border-indigo-400/60 aria-pressed:border-indigo-400 aria-pressed:bg-indigo-500/15";
 
-export function ProduceSetup({ catalog, config, schema, disabled, save }: {
+export function ProduceSetup({ catalog, config, schema, disabled, save, saving }: {
   catalog?: ProduceCatalog;
   config: ProduceSettings;
   schema: ConfigFieldSchema[];
   disabled: boolean;
+  saving: boolean;
   save: (changes: ProduceSettings) => void;
 }) {
   const { groups = [], characters = [], idolCards = [] } = catalog ?? {};
@@ -87,33 +88,31 @@ export function ProduceSetup({ catalog, config, schema, disabled, save }: {
   const idol = idolCards.find((c) => c.idolCardId === config.targetIdolCardId);
   const characterId = config.targetCharacterId || idol?.characterId || "";
   const character = characters.find((c) => c.id === characterId);
-  const characterName = character?.name || idol?.characterName || characterId;
+  const characterName = character?.name || idol?.characterName
+    || schema.find((f) => f.key === "targetCharacterId")?.options.find((o) => o.value === characterId)?.label || characterId;
   const currentStage = stage(catalog?.prepare);
   const automatic = !config.targetIdolCardId;
   const formation = schema.filter(({ key }) => key === "autoSelectSupportCards" || key === "autoSelectMemoryCards");
-  const autoStart = config.autoSelectSupportCards === true && config.autoSelectMemoryCards === true;
-  const scenario = group
-    ? `${group.name || group.id} · ${route?.name || config.produceId || "最高难度"}`
-    : config.produceId || config.produceGroupId;
-  const target = automatic ? (characterName && `${characterName} · 自动最强卡`)
-    : idol ? `${idol.characterName} · ${idol.name}` : config.targetIdolCardId;
+  const noCatalog = !groups.length && !characters.length;
 
   return (
     <Card>
-      <CardHeader title="开局剧本、角色与编成" subtitle="点选即保存，下次开局时生效" />
-      <fieldset disabled={disabled} className="min-w-0 space-y-3.5 p-4 text-[11px] text-zinc-400 disabled:opacity-65">
-        <div className="flex flex-wrap gap-2">
-          <Badge tone={scenario ? "indigo" : "neutral"}>{scenario || "剧本 自动"}</Badge>
-          <Badge tone={target ? "rose" : "neutral"}>{target || "角色 游戏默认"}</Badge>
-        </div>
-        {!groups.length && !characters.length ? (
-          <p className="rounded-xl border border-sky-500/25 bg-sky-500/10 p-3 text-xs text-sky-200">
-            等待同步游戏剧本与角色目录。连接游戏后将加载培育剧本、难度和已拥有的 P 偶像卡，也可在表单配置中填写 ID。
-          </p>
+      <CardHeader title="开局设置" action={<span role="status" className="text-xs text-zinc-400">{saving ? "正在保存…" : "修改自动保存"}</span>} />
+      <fieldset disabled={disabled} className="min-w-0 space-y-4 p-5 text-xs text-zinc-400 disabled:opacity-65">
+        {currentStage && <p className="text-sky-300">游戏进度 · {currentStage}</p>}
+        {noCatalog ? (
+          <>
+            <dl className="grid grid-cols-[auto_1fr] gap-x-5 gap-y-3 break-all">
+              <dt>剧本</dt><dd className="text-zinc-100">{config.produceId || config.produceGroupId || "跟随游戏"}</dd>
+              <dt>角色</dt><dd className="text-zinc-100">{characterName || "游戏默认"}</dd>
+              {config.targetIdolCardId && <><dt>偶像卡</dt><dd className="text-zinc-100">{config.targetIdolCardId}</dd></>}
+            </dl>
+            <p>连接游戏后可选择剧本、角色和已拥有的偶像卡。</p>
+          </>
         ) : (
           <>
             <div className="grid gap-3 sm:grid-cols-2">
-              <label>1. 培育剧本
+              <label>剧本
                 <select className={selectClass} value={group?.id ?? config.produceGroupId ?? ""}
                   onChange={(e) => save({ produceGroupId: e.target.value, produceId: "" })}>
                   <option value="">自动（跟随当前）</option>
@@ -122,7 +121,7 @@ export function ProduceSetup({ catalog, config, schema, disabled, save }: {
                 </select>
               </label>
               {group && group.produces.length > 0 && (
-                <label>2. 难度 / 路线
+                <label>难度 / 路线
                   <select className={selectClass} value={config.produceId || ""}
                     onChange={(e) => save({ produceGroupId: group.id, produceId: e.target.value })}>
                     <option value="">自动（最高已解锁难度）</option>
@@ -135,25 +134,24 @@ export function ProduceSetup({ catalog, config, schema, disabled, save }: {
               )}
             </div>
             <div className="space-y-2 border-t border-white/[0.07] pt-3">
-              <h4>3. 选择培育角色（已拥有 {characters.length} 名角色 · {idolCards.length} 张 P 偶像卡）</h4>
+              <h4>角色</h4>
               <div className="flex flex-wrap gap-1.5">
                 <button aria-pressed={!characterId && automatic} className={characterClass}
-                  onClick={() => save({ targetCharacterId: "", targetIdolCardId: "" })}>不指定（沿用默认）</button>
+                  onClick={() => save({ targetCharacterId: "", targetIdolCardId: "" })}>游戏默认</button>
                 {characters.map((ch) => (
                   <button key={ch.id} className={characterClass} aria-pressed={ch.id === characterId}
                     onClick={() => save({ targetCharacterId: ch.id, targetIdolCardId: ch.id === characterId ? config.targetIdolCardId : "" })}>
-                    {ch.name || ch.id} <span className="ml-1 font-mono opacity-60">{ch.ownedCardCount}</span>
+                    {ch.name || ch.id} <span className="ml-1 font-mono text-zinc-400" title="已拥有的偶像卡">{ch.ownedCardCount}</span>
                   </button>
                 ))}
               </div>
             </div>
             {characterId && <div className="space-y-2">
-              <h4>4. 选择 {characterName} 的 P 偶像卡</h4>
-              <div className="grid grid-cols-2 gap-2 lg:grid-cols-3">
+              <h4>{characterName} 的 P 偶像卡</h4>
+              <div className="grid gap-2 [grid-template-columns:repeat(auto-fit,minmax(min(100%,205px),1fr))]">
                 <button className={idolClass} aria-pressed={automatic} onClick={() => save({ targetCharacterId: characterId, targetIdolCardId: "" })}>
-                  <Badge tone="indigo">AUTO</Badge>
-                  <div className="text-xs font-semibold text-zinc-100">自动选择最强卡</div>
-                  <div>按稀有度 &gt; 特训 &gt; 才能开花自动选取</div>
+                  <div className="font-semibold text-zinc-100">自动选择</div>
+                  <div>依次比较稀有度、特训和才能开花</div>
                 </button>
                 {idolCards.filter((card) => card.characterId === characterId).map((card) => {
                   const selected = config.targetIdolCardId === card.idolCardId;
@@ -185,12 +183,8 @@ export function ProduceSetup({ catalog, config, schema, disabled, save }: {
                 onChange={(value) => save({ [key]: value })} />
             ))}
           </div>
-          <p>使用游戏推荐编成替换对应卡组，不租借回忆卡。「仅准备阵容」不会开始培育。</p>
-          <p className={autoStart ? "mt-1 text-amber-300" : "mt-1"}>
-            {autoStart ? "已开启自动开局，启动培育闭环将直接消耗 AP，无需再次确认。" : "两项都开启时，培育闭环会自动消耗 AP 开局。"}
-          </p>
+          <p className="leading-relaxed">自动编成会替换对应卡组。回忆卡只用自有卡。</p>
         </div>}
-        {currentStage && <p className="rounded-xl border border-white/[0.07] bg-black/30 p-3 text-xs">当前游戏准备进度： <strong className="text-zinc-100">{currentStage}</strong></p>}
       </fieldset>
     </Card>
   );

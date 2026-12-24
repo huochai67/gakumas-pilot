@@ -103,8 +103,7 @@ export function InspectorView({ events, connected, onClearEvents, onUseSnapshot,
     try {
       capture(name, await api.callBridge(name, JSON.parse(text || "{}")));
     } catch (e) {
-      setError(String(e));
-      notify(`调用 ${name} 失败：${e}`, "error");
+      setError(`调用 ${name} 失败，${e}`);
     } finally {
       setSending(false);
     }
@@ -193,8 +192,8 @@ export function InspectorView({ events, connected, onClearEvents, onUseSnapshot,
       </Card>
 
       <Card className="flex min-w-0 flex-col overflow-hidden">
-        <CardHeader title="原语与快照" subtitle="写操作经 SafetyGuard 校验 · 只对比手动采集的结果"
-          icon={<Wrench size={16} className="text-rose-400" />} action={<Badge tone={connected ? "emerald" : "neutral"} dot>{connected ? "已连接" : "离线"}</Badge>} />
+        <CardHeader title="接口与快照" subtitle="写入请求会实际操作游戏，发送前请核对参数。"
+          icon={<Wrench size={16} className="text-rose-400" />} />
         <div className="flex min-h-0 flex-1 flex-col gap-3 p-4">
           <div className="flex flex-wrap gap-1.5">
             {presets.map((name) => <button key={name} className={`${button} font-mono`} disabled={sending} onClick={() => {
@@ -218,7 +217,7 @@ export function InspectorView({ events, connected, onClearEvents, onUseSnapshot,
             <button className={button} disabled={!current} onClick={() => { setBaseline(current); setCompare(false); }}>设为基准</button>
             <button className={button} disabled={!current} onClick={() => current && onUseSnapshot(current.json)}>送入离线调试</button>
           </div>
-          {error && <p className="break-all text-xs text-rose-300">{error}</p>}
+          {error && <p role="alert" className="max-h-24 overflow-auto break-all text-xs text-rose-300">{error}</p>}
           {current && <div className="flex items-center gap-2 text-xs text-zinc-400">
             <span className="flex-1 truncate">{baseline && `基准 ${baseline.method} → `}{current.method}</span>
             {baseline && <><button className={button} onClick={() => setCompare(!compare)}>{compare ? "看原文" : "看差异"}</button>

@@ -324,7 +324,7 @@ end
 
 local M = {
   id = "daily.contest",
-  name = "竞技场 (Contest)",
+  name = "竞技场",
   description = "按战力、固定位置或实验性模拟选择对手，自动挑战并核对结果",
   configSchema = {
     {
@@ -335,9 +335,9 @@ local M = {
       default = "min_power",
       options = {
         { value = "min_power", label = "最低战力优先 (推荐)" },
-        { value = "low", label = "固定下位对手 (low)" },
-        { value = "middle", label = "固定中位对手 (middle)" },
-        { value = "high", label = "固定上位对手 (high)" },
+        { value = "low", label = "固定下位对手" },
+        { value = "middle", label = "固定中位对手" },
+        { value = "high", label = "固定上位对手" },
         { value = "max_win_rate", label = "最高胜率（实验）" },
         { value = "max_expected_points", label = "最高期望获胜积分（实验）" },
         { value = "max_reward_above_threshold", label = "胜率达标后选获胜积分最高的对手（实验）" },

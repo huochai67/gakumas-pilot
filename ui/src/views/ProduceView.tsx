@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { Code2, Loader2, RefreshCw, SlidersHorizontal, Terminal } from "lucide-react";
+import { Code2, Loader2, Play, RefreshCw, SlidersHorizontal, Terminal } from "lucide-react";
 import { api, type ExamSessionSummary, type LuaRunOutput, type ScriptEntry, type TaskViewProps } from "../api";
-import { Badge, Card, CardHeader } from "../components/ui";
+import { Card, CardHeader } from "../components/ui";
 import { ProducePlan, type PlannerPreview } from "./ProducePlan";
 import { ProduceSetup, type ProduceCatalog, type ProduceSettings } from "./ProduceSetup";
 import { ExamBoard, OverflowDrinks, ProduceStats, examAction, type DrinkMax, type ExamState, type ProduceState } from "./ProduceTelemetry";
@@ -51,7 +51,12 @@ async function readSnapshot(connected: boolean, namespace: string): Promise<Prod
         produce_options: options,
         produce_drink_max: sheet,
       });
-      preview = result.result as PlannerPreview;
+      const plan = result.result as PlannerPreview | null;
+      if (plan && (!Array.isArray(plan.dp?.plan) || !Array.isArray(plan.dp?.candidates))) {
+        errors.push("日程预览不完整，请检查培育脚本版本。");
+      } else {
+        preview = plan ?? undefined;
+      }
     } catch (e) {
       errors.push(`规划预览失败：${e}`);
     }
@@ -60,12 +65,12 @@ async function readSnapshot(connected: boolean, namespace: string): Promise<Prod
 }
 
 const actions = {
-  produce: "启动培育闭环",
+  produce: "开始培育",
   prepare: "仅准备阵容",
-  exam: "仅打当前考试",
-  solve: "单步预览",
-  reset_session: "重置求解会话",
-  discard_drinks: "按品质执行丢弃",
+  exam: "只打本场考试",
+  solve: "预览下一步",
+  reset_session: "重置求解器",
+  discard_drinks: "丢弃饮料",
 };
 type Mode = keyof typeof actions;
 
@@ -80,13 +85,13 @@ function report(mode: Mode, output: LuaRunOutput, notify: TaskViewProps["notify"
   }
   switch (mode) {
     case "solve":
-      notify(`求解建议：${examAction(result.action)} · ${result.elapsedMs?.toFixed(1)}ms`, "success");
+      notify(`建议${examAction(result.action)}`, "success");
       break;
     case "reset_session":
-      notify("已重置考试求解会话缓存", "info");
+      notify("已重置考试求解器", "info");
       break;
     case "exam":
-      notify(`当前考试流程已结束 · 执行 ${result.actionsTaken} 个动作`, "info");
+      notify(`本场执行了 ${result.actionsTaken} 个动作`, "info");
       break;
     case "produce":
       if (result.completed) notify("本局培育已完成！", "success");
@@ -101,10 +106,10 @@ function report(mode: Mode, output: LuaRunOutput, notify: TaskViewProps["notify"
   }
 }
 
-const control = "inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.04] px-3 py-2 text-xs text-zinc-200 hover:bg-white/[0.09] disabled:opacity-40";
-const action = "inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-medium transition hover:brightness-125 disabled:opacity-40";
+const control = "inline-flex items-center justify-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.04] px-3 py-2 text-xs text-zinc-200 hover:bg-white/[0.09] disabled:opacity-40";
+const primary = "inline-flex items-center justify-center gap-2 rounded-lg bg-rose-600 px-3.5 py-2.5 text-[13px] font-semibold text-white hover:bg-rose-500 disabled:opacity-45";
 
-export function ProduceView({ manifest, connected, busy, onRefreshStatus, onOpenConfig, onOpenLua, notify }: TaskViewProps) {
+export function ProduceView({ manifest, connected, busy, runTask, onOpenConfig, onOpenLua, notify }: TaskViewProps) {
   const { configNamespace, relPath } = manifest;
   const [data, setData] = useState<ProduceData>({ errors: [] });
   const [scripts, setScripts] = useState<ScriptEntry[]>([]);
@@ -116,10 +121,10 @@ export function ProduceView({ manifest, connected, busy, onRefreshStatus, onOpen
   const [draft, setDraft] = useState<number>();
   const saving = useRef(false);
 
+  const showScripts = Boolean(onOpenLua);
   useEffect(() => {
+    if (!showScripts) return;
     let cancelled = false;
-    let timer: number | undefined;
-    setRefreshing(true);
     api.listScripts().then((entries) => {
       if (cancelled) return;
       setScripts(entries.filter((s) => s.category === "produce"));
@@ -127,6 +132,13 @@ export function ProduceView({ manifest, connected, busy, onRefreshStatus, onOpen
     }, (e) => {
       if (!cancelled) setScriptError(`读取培育脚本列表失败：${e}`);
     });
+    return () => { cancelled = true; };
+  }, [showScripts, revision]);
+
+  useEffect(() => {
+    let cancelled = false;
+    let timer: number | undefined;
+    setRefreshing(true);
     async function poll() {
       const next = await readSnapshot(connected, configNamespace);
       if (cancelled) return;
@@ -143,7 +155,11 @@ export function ProduceView({ manifest, connected, busy, onRefreshStatus, onOpen
   const settings = { ...manifest.configDefaults, ...config };
   const budget = Number(settings.solverBudgetMs);
   const locked = busy || !!pending;
-  const disabled = locked || !connected;
+  const disabled = locked || !connected || !config;
+  const inProgress = connected && state?.inProgress;
+  const inExam = connected && exam?.active;
+  const setup = !inProgress && !inExam;
+  const budgetField = manifest.configSchema.find((field) => field.key === "solverBudgetMs");
 
   async function save(changes: ProduceSettings) {
     if (saving.current || locked || !config) return;
@@ -157,7 +173,6 @@ export function ProduceView({ manifest, connected, busy, onRefreshStatus, onOpen
       await api.saveScriptConfig(configNamespace, updated);
       setData((prev) => ({ ...prev, config: updated }));
       setRevision((n) => n + 1);
-      notify(changes.solverBudgetMs ? `求解预算已更新为 ${changes.solverBudgetMs}ms` : "开局配置已保存", "success");
     } catch (e) {
       notify(`保存培育配置失败：${e}`, "error");
     } finally {
@@ -173,10 +188,10 @@ export function ProduceView({ manifest, connected, busy, onRefreshStatus, onOpen
   }
 
   async function run(mode: Mode) {
-    if (locked || (mode !== "reset_session" && !connected)) return;
+    if (locked || (mode !== "reset_session" && disabled)) return;
     setPending(mode);
     try {
-      const output = await api.runScript(relPath, { mode });
+      const output = await runTask({ mode });
       setLast({ mode, logs: output.logs });
       report(mode, output, notify);
     } catch (e) {
@@ -184,61 +199,104 @@ export function ProduceView({ manifest, connected, busy, onRefreshStatus, onOpen
     } finally {
       setPending(undefined);
       setRevision((n) => n + 1);
-      await onRefreshStatus();
     }
   }
 
+  const preferences = <ProduceSetup catalog={catalog} config={settings} schema={manifest.configSchema}
+    disabled={locked || !config} saving={pending === "save"} save={save} />;
+
   return (
     <div className="space-y-4">
-      <Card className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
-        <div className="flex flex-wrap items-center gap-2">
-          <h2 className="text-sm font-semibold text-white">培育 & 考试</h2>
-          <Badge>{relPath}</Badge>
-          {connected && <Badge tone="emerald" dot pulse>实时轮询</Badge>}
-          {pending && <Badge tone="indigo"><Loader2 className="size-3 animate-spin" />{pending === "save" ? "正在保存" : actions[pending]}</Badge>}
-        </div>
-        <div className="flex flex-wrap gap-2">
-          <button className={control} disabled={pending === "save"} onClick={() => onOpenConfig(relPath)}><SlidersHorizontal className="size-3.5" />表单配置</button>
-          {onOpenLua && <button className={control} onClick={() => onOpenLua(relPath)}><Code2 className="size-3.5" />编辑源码</button>}
-          <button className={control} disabled={refreshing} onClick={() => setRevision((n) => n + 1)}><RefreshCw className={`size-3.5 ${refreshing ? "animate-spin" : ""}`} />刷新</button>
-        </div>
-      </Card>
       {(scriptError || errors.length > 0) && <div role="alert" className="space-y-1 break-words rounded-xl border border-rose-500/35 bg-rose-500/10 p-3 text-xs text-rose-200">
         {scriptError && <p>{scriptError}</p>}
         {errors.map((error, i) => <p key={i}>{error}</p>)}
       </div>}
-      <Card>
-        <CardHeader title="求解器控制台" subtitle={`Open-GNRPA · 时间预算自动保存至 config/${configNamespace}.json`} />
-        <div className="space-y-3 p-4">
-          <label className="flex items-center gap-3 text-xs text-zinc-400">
-            求解预算
-            <input type="range" className="min-w-0 flex-1 accent-rose-500" min={50} max={30000} step={50}
-              disabled={locked || !config} value={draft ?? budget} onChange={(e) => setDraft(e.target.valueAsNumber)}
-              onPointerUp={commitBudget} onKeyUp={commitBudget} onBlur={commitBudget} onPointerCancel={() => setDraft(undefined)} />
-            <span className="w-16 text-right font-mono tabular-nums text-zinc-100">{draft ?? budget}ms</span>
-          </label>
-          <div className="flex flex-wrap gap-2 border-t border-white/[0.06] pt-3">
-            <button disabled={disabled} className={`${action} bg-gradient-to-r from-rose-600 to-pink-600 text-white`} onClick={() => run("produce")}>{actions.produce}</button>
-            <button disabled={disabled} className={`${action} border border-sky-500/35 bg-sky-500/15 text-sky-200`} onClick={() => run("prepare")}>{actions.prepare}</button>
-            <button disabled={disabled} className={`${action} border border-emerald-500/35 bg-emerald-500/15 text-emerald-200`} onClick={() => run("exam")}>{actions.exam}</button>
-            <button disabled={disabled} className={`${action} border border-indigo-400/35 bg-indigo-500/15 text-indigo-200`} onClick={() => run("solve")}>{actions.solve}</button>
-            <button disabled={locked} className={control} onClick={() => run("reset_session")}>{actions.reset_session}</button>
-          </div>
+      {connected && preview?.overflow && sheet?.active && <OverflowDrinks sheet={sheet} overflow={preview.overflow} disabled={disabled} discard={() => run("discard_drinks")} />}
+      <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(300px,32%)]">
+        <div className="min-w-0 space-y-4">
+          {setup && preferences}
+          {inExam && <ExamBoard exam={exam} session={session} />}
+          {inProgress && <ProduceStats state={state} scores={preview?.drinkScores} />}
         </div>
-      </Card>
-      <ProduceSetup catalog={catalog} config={settings} schema={manifest.configSchema} disabled={locked || !config} save={save} />
-      <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
-        <ProduceStats state={state} scores={preview?.drinkScores} scripts={scripts} onOpenLua={onOpenLua} />
-        <ExamBoard exam={exam} session={session} />
+        <div className="min-w-0 space-y-4">
+          <Card>
+            <CardHeader title={inExam ? "考试操作" : "自动培育"} action={
+              <button className="rounded-lg p-1.5 text-zinc-400 hover:bg-white/10 hover:text-white" disabled={refreshing}
+                onClick={() => setRevision((n) => n + 1)} title="刷新培育数据" aria-label="刷新培育数据">
+                <RefreshCw className={`size-4 ${refreshing ? "animate-spin" : ""}`} />
+              </button>
+            } />
+            <div className="space-y-3 p-4 text-xs leading-relaxed text-zinc-400">
+              {inExam && <div className="grid grid-cols-2 gap-2">
+                <button disabled={disabled} className={control} onClick={() => run("solve")}>{actions.solve}</button>
+                <button disabled={disabled} className={inProgress ? control : primary} onClick={() => run("exam")}>{actions.exam}</button>
+              </div>}
+              {(setup || inProgress) && <>
+                <div className="space-y-1.5">
+                  {setup && config && (settings.autoSelectMemoryCards ? (
+                    <p className="text-amber-300">{settings.autoSelectSupportCards
+                      ? "阵容核对后会直接消耗 AP 开局。"
+                      : "H.I.F 本战会直接消耗 AP 开局，其他剧本需手动确认。"}</p>
+                  ) : <p>请在游戏中确认阵容并完成开局。</p>)}
+                  <p>自动结算会保存选中的照片，<span className="text-amber-200">其余未保存的照片将被删除。</span></p>
+                </div>
+                <div className={setup ? "grid grid-cols-2 gap-2" : "grid"}>
+                  {setup && <button disabled={disabled || !state} className={control} onClick={() => run("prepare")}>{actions.prepare}</button>}
+                  <button disabled={disabled || !state} className={primary} onClick={() => run("produce")}>
+                    {pending === "produce" ? <Loader2 className="size-3.5 animate-spin" /> : <Play className="size-3.5 fill-current" />}
+                    {inProgress ? "继续培育" : actions.produce}
+                  </button>
+                </div>
+              </>}
+            </div>
+          </Card>
+          <Card>
+            <CardHeader title="考试策略" action={
+              <button className="inline-flex items-center gap-1.5 text-xs text-zinc-300 hover:text-white disabled:opacity-40"
+                disabled={pending === "save"} onClick={() => onOpenConfig(relPath)}>
+                <SlidersHorizontal className="size-3.5" />更多设置
+              </button>
+            } />
+            <div className="space-y-3 p-4 text-xs text-zinc-400">
+              {budgetField && Number.isFinite(budget) && <label className="block">
+                <span className="flex items-center justify-between">
+                  每步求解时间
+                  <span className="font-mono tabular-nums text-zinc-100">{draft ?? budget} ms</span>
+                </span>
+                <input type="range" className="mt-3 w-full accent-rose-500"
+                  min={budgetField.min ?? undefined} max={budgetField.max ?? undefined} step={budgetField.step ?? undefined}
+                  disabled={locked || !config} value={draft ?? budget} onChange={(e) => setDraft(e.target.valueAsNumber)}
+                  onPointerUp={commitBudget} onKeyUp={commitBudget} onBlur={commitBudget} onPointerCancel={() => setDraft(undefined)} />
+              </label>}
+              {(inExam || session?.active || !!session?.stepCount) &&
+                <button disabled={locked} className={control} onClick={() => run("reset_session")}>{actions.reset_session}</button>}
+            </div>
+          </Card>
+        </div>
       </div>
-      {preview?.overflow && sheet?.active && <OverflowDrinks sheet={sheet} overflow={preview.overflow} disabled={disabled} discard={() => run("discard_drinks")} />}
       {preview && <ProducePlan preview={preview} />}
-      {!!last?.logs.length && <Card>
-        <CardHeader title={`最近操作日志（${actions[last.mode]}）`} icon={<Terminal className="size-4" />} action={<Badge>{last.logs.length} 条</Badge>} />
-        <div className="max-h-48 overflow-auto break-words p-3 font-mono text-[11px] leading-relaxed text-zinc-300">
+      {!setup && <details className="space-y-3">
+        <summary className="cursor-pointer text-[13px] text-zinc-300">下局设置</summary>
+        {preferences}
+      </details>}
+      {!!last?.logs.length && <details className="rounded-xl border border-white/10">
+        <summary className="cursor-pointer px-4 py-3 text-xs text-zinc-300">
+          <Terminal className="mx-2 inline size-4" />上次操作日志 · {actions[last.mode]}（{last.logs.length} 条）
+        </summary>
+        <div className="max-h-48 overflow-auto break-words border-t border-white/10 p-3 font-mono text-[11px] leading-relaxed text-zinc-300">
           {last.logs.map((line, i) => <div key={i}>{line}</div>)}
         </div>
-      </Card>}
+      </details>}
+      {onOpenLua && scripts.length > 0 && <details className="text-xs text-zinc-400">
+        <summary className="cursor-pointer"><Code2 className="mx-2 inline size-4" />编辑培育脚本</summary>
+        <div className="mt-3 flex flex-wrap gap-2">
+          {scripts.map(({ relPath }) => (
+            <button key={relPath} onClick={() => onOpenLua(relPath)} className={control}>
+              {relPath.replace(/^produce\//, "")}
+            </button>
+          ))}
+        </div>
+      </details>}
     </div>
   );
 }

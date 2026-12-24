@@ -1852,6 +1852,18 @@ return M
         assert!(!runner.config_store().exists("daily.shop").unwrap());
 
         let manifests = runner.discover_manifests().unwrap();
+        let routine = manifests.iter().find(|m| m.id == "daily.run_all").unwrap();
+        let preview = runner.eval_offline(r#"
+            local daily = require("daily.run_all")
+            return daily.plan(pilot.config.from_schema(daily.id, daily.configSchema))
+        "#, &json!({})).await.unwrap();
+        assert_eq!(preview.result, routine.config_defaults["enabledSteps"]);
+        let empty = runner.eval_offline(
+            "return require('daily.run_all').plan(snapshot)", &json!({"enabledSteps":[]}),
+        ).await.unwrap();
+        assert_eq!(empty.result, json!([]));
+        assert!(!runner.config_store().exists("daily.run_all").unwrap());
+        assert!(mock.recorded_calls().await.is_empty());
         let tower = manifests.iter().find(|m| m.id == "events.tower").unwrap();
         assert_eq!(tower.config_defaults["characterId"], "");
         assert!(tower.config_schema.iter().any(|f| f.key == "characterId"

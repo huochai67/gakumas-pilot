@@ -31,6 +31,20 @@ async fn scenario(name: &str, code: &str) {
     assert!(backend.recorded_calls().await.is_empty());
 }
 
+#[tokio::test]
+async fn daily_plan_matches_execution_order_without_running_tasks() {
+    scenario("daily_plan", r#"
+        local daily = require("daily.run_all")
+        local selected = { "daily.missions", "daily.activity_fee", "daily.capsule", "daily.capsule" }
+        local plan = daily.plan({ enabledSteps = selected, runCapsule = true })
+        assert(table.concat(plan, ",") == "daily.activity_fee,daily.capsule,daily.missions")
+        assert(#selected == 4 and selected[1] == "daily.missions")
+        assert(#daily.plan({ enabledSteps = {} }) == 0)
+        assert(daily.plan({ enabledSteps = {}, runCapsule = true })[1] == "daily.capsule")
+        assert(not pilot.config.exists(daily.id))
+    "#).await;
+}
+
 const CLUB: &str = r#"
     local club = require('daily.club')
     local picker, confirm = 'GuildRequestItemSelectOverlayPresenter', 'GuildRequestItemConfirmSheetPresenter'

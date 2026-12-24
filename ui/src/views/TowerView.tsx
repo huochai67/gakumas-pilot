@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Check, ChevronDown, Flag, Layers3, Play, RefreshCw, Save, SlidersHorizontal, Square, Star, Users } from "lucide-react";
+import { Check, Crown, Flag, Layers3, Play, RefreshCw, Save, SlidersHorizontal, Star, Users } from "lucide-react";
 import { api, type RunStatusDto, type ScriptManifest, type TaskViewProps } from "../api";
 import { Badge, Card, CardHeader, SwitchRow } from "../components/ui";
 
@@ -15,7 +15,7 @@ export type TowerRun = {
 };
 type Props = Pick<TaskViewProps, "manifest" | "busy" | "notify"> & {
   status: RunStatusDto | null; run?: TowerRun;
-  onRun: (path: string, args: unknown) => Promise<void>; onStop: () => Promise<void>;
+  onRun: (path: string, args: unknown) => Promise<void>;
 };
 
 const labels: Record<string, string> = {
@@ -46,8 +46,9 @@ function Bar({ row, large = false }: { row?: Progress; large?: boolean }) {
   </div>;
 }
 
-export function TowerView({ manifest, status, busy, run, onRun, onStop, notify }: Props) {
+export function TowerView({ manifest, status, busy, run, onRun, notify }: Props) {
   const [form, setForm] = useState<Record<string, unknown>>();
+  const [saved, setSaved] = useState<Record<string, unknown>>();
   const [configError, setConfigError] = useState("");
   const [saving, setSaving] = useState(false);
   const [refresh, setRefresh] = useState(0);
@@ -61,8 +62,8 @@ export function TowerView({ manifest, status, busy, run, onRun, onStop, notify }
   const live = active ? batchOf(status?.taskProgress) : undefined;
   const batch = running ? live : batchOf(local?.result);
   const settings = manifest.configSchema;
-  const choices = settings.find(f => f.key === "characterId")!.options;
-  const characters = choices.filter(c => c.value && c.value !== "all");
+  const choices = settings.find(f => f.key === "characterId")?.options.filter(c => c.value) ?? [];
+  const characters = choices.filter(c => c.value !== "all");
   const selected = String(form?.characterId ?? "");
   const target = running ? batch?.characterId ?? local?.target ?? selected : selected;
   const all = target === "all";
@@ -77,27 +78,33 @@ export function TowerView({ manifest, status, busy, run, onRun, onStop, notify }
     return observed?.total != null && (running || !account || observed.completed! >= account.completed!)
       ? observed : account;
   };
-  const known = characters.map(c => progress(c.value)).filter((r): r is Progress => !!r?.total);
+  const known = characters.map(c => progress(c.value)).filter((r): r is Progress => !!r?.total && r.completed != null);
   const aggregate = known.length ? {
     characterId: "all",
     completed: known.reduce((sum, r) => sum + r.completed!, 0),
     total: known.reduce((sum, r) => sum + r.total!, 0),
-    stars: known.reduce((sum, r) => sum + (r.stars ?? 0), 0),
+    stars: known.every(r => r.stars != null) ? known.reduce((sum, r) => sum + r.stars!, 0) : undefined,
   } : undefined;
   const hero = focus && focus !== "all" ? progress(focus) : aggregate;
   const numbers = settings.filter(f => f.type === "integer");
-  const toggle = settings.find(f => f.key === "autoRetire")!;
-  const invalid = numbers.some(f => {
+  const toggle = settings.find(f => f.key === "autoRetire");
+  const invalid = numbers.find(f => {
     const v = form?.[f.key];
     return typeof v !== "number" || !Number.isSafeInteger(v) || v < (f.min ?? -Infinity)
       || v > (f.max ?? Infinity);
   });
+  const validTarget = choices.some(c => c.value === selected);
+  const changed = settings.some(f => form?.[f.key] !== saved?.[f.key]);
+  const locked = !form || busy || saving || running;
   const update = (key: string, value: unknown) => setForm(prev => ({ ...prev, [key]: value }));
 
   useEffect(() => {
     let closed = false;
     api.getScriptConfig(manifest.configNamespace, manifest.configDefaults).then(value => {
-      if (!closed) setForm(value);
+      if (!closed) {
+        setForm(value);
+        setSaved(value);
+      }
     }, e => { if (!closed) setConfigError(String(e)); });
     return () => { closed = true; };
   }, [manifest.configNamespace]);
@@ -131,87 +138,74 @@ export function TowerView({ manifest, status, busy, run, onRun, onStop, notify }
     setSaving(true);
     try {
       await api.saveScriptConfig(manifest.configNamespace, form);
+      setSaved(form);
       notify("已保存偶像之路配置", "success");
     } catch (e) {
       notify(`保存失败：${e}`, "error");
     } finally { setSaving(false); }
   }
 
-  const last = batch?.results.at(-1);
-  const detail = current ?? outcomes.get(focus);
-  const metrics = detail?.prediction ? [
-    ["当前得分", number(detail.liveScore ?? detail.score)],
-    ["开局预估", number(detail.prediction.expectedScore)],
-    ["一星对手", number(detail.prediction.opponentScore)],
-  ] : [
-    ["累计星数", hero?.stars == null ? "—" : number(hero.stars)],
-    ["本次挑战", number(batch?.attempts)],
-    ["本次通关", number(batch?.cleared)],
-  ];
-  const hint = !connected ? "连接游戏后同步角色进度" : !userId ? "登录游戏后同步角色进度" :
-    syncError || (known.length < characters.length ? `已同步 ${known.length} / ${characters.length} 位角色` : "已同步游戏进度");
-  return <div className="mx-auto grid max-w-7xl items-start gap-5 min-[960px]:grid-cols-[minmax(0,1fr)_310px] xl:grid-cols-[minmax(0,1fr)_350px]">
+  if (!characters.length || !toggle) {
+    return <Card className="p-5 text-sm text-amber-200">缺少挑战设置，请检查偶像之路脚本版本。</Card>;
+  }
+
+  const detail = outcomes.get(focus) ?? batch?.results.at(-1);
+  const hint = !connected ? "连接游戏后可查看通关进度" : !userId ? "登录游戏后可查看通关进度" :
+    syncError || (known.length < characters.length ? `已同步 ${known.length} / ${characters.length} 位角色` : undefined);
+  return <div className="mx-auto grid max-w-7xl items-start gap-4 min-[960px]:grid-cols-[minmax(0,1fr)_312px] xl:grid-cols-[minmax(0,1fr)_350px]">
     <div className="min-w-0 space-y-4">
-      <Card className="relative overflow-hidden">
-        <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_at_top_right,rgba(244,63,94,.18),transparent_65%)]" />
-        <svg aria-hidden="true" viewBox="0 0 200 110" className="pointer-events-none absolute right-0 top-0 w-44 text-rose-300/25">
-          <path fill="none" stroke="currentColor" strokeWidth="1.5" d="M2 108H40V91H74V74H108V57H142V40H199" />
-          <path fill="currentColor" d="m155 9 3 10 10 3-10 3-3 10-3-10-10-3 10-3Z" />
-        </svg>
-        <div className="relative p-5">
-          <div className="flex items-center gap-2 text-xs text-zinc-400">
-            <Layers3 className="h-4 w-4 text-rose-300" />爬塔进度
-            {running && <Badge tone="rose" dot pulse>{labels[current?.phase ?? ""] ?? "准备中"}</Badge>}
-            {running && all && batch && <span>第 {batch.results.length} / {characters.length} 位</span>}
-          </div>
-          <div className="mb-3 mt-4 flex flex-wrap items-baseline justify-between gap-2">
-            <h2 className="text-xl font-semibold tracking-tight">{focus ? label(focus) : "全角色概览"}</h2>
-            <div className="text-xs text-zinc-400"><span className="mr-1 font-mono text-3xl font-semibold text-white">{number(hero?.completed)}</span> / {number(hero?.total)} 层</div>
-          </div>
-          <Bar row={hero} large />
-          <div className="mt-2.5 flex flex-wrap justify-between gap-1 text-[11px] text-zinc-400">
-            <span>{current?.floor ? `第 ${current.floor} 层${current.turn ? ` · 回合 ${current.turn} / ${current.turns}` : ""}` : hint}</span>
-            {hero?.total && <span>已通关 {Math.round(hero.completed! / hero.total * 100)}%</span>}
-          </div>
-          <div className="mt-4 grid grid-cols-3 divide-x divide-white/10 border-t border-white/[0.07] pt-4">
-            {metrics.map(([title, value]) => <div key={title} className="pl-4 first:pl-0">
-              <div className="text-[11px] text-zinc-400">{title}</div>
-              <div className="mt-1 font-mono text-lg font-semibold">{value}</div>
-            </div>)}
-          </div>
+      {running && <Card className="p-5">
+        <div className="mb-3 flex flex-wrap items-center gap-3 text-xs text-zinc-400" role="status">
+          <Layers3 className="size-4 text-rose-300" />
+          <h2 className="text-base font-semibold text-white">{focus ? label(focus) : "准备爬塔"}</h2>
+          <Badge tone="rose" dot pulse>{labels[current?.phase ?? ""] ?? "准备中"}</Badge>
+          {current?.floor && <span>第 {current.floor} 层{current.turn ? ` · 回合 ${current.turn} / ${current.turns}` : ""}</span>}
+          {all && batch && <span className="ml-auto">第 {batch.results.length} / {characters.length} 位</span>}
         </div>
-      </Card>
+        {hero && <Bar row={hero} large />}
+        {current?.prediction && <div className="mt-4 grid grid-cols-3 divide-x divide-white/10">
+          {[
+            ["当前得分", number(current.liveScore ?? current.score)],
+            ["开局预估", number(current.prediction.expectedScore)],
+            ["一星对手", number(current.prediction.opponentScore)],
+          ].map(([title, value]) => <div key={title} className="pl-4 first:pl-0">
+            <div className="text-xs text-zinc-400">{title}</div>
+            <div className="mt-1 font-mono text-lg font-semibold">{value}</div>
+          </div>)}
+        </div>}
+        {batch && <p className="mt-3 text-xs text-zinc-300">已挑战 {batch.attempts} 层，通关 {batch.cleared} 层</p>}
+      </Card>}
       {local?.error && !running && <div role="alert" className="rounded-xl border border-amber-400/20 bg-amber-400/5 p-3 text-xs break-words text-amber-200">{local.error.split("\n")[0]}</div>}
       <Card>
-        <CardHeader title="角色进度" icon={<Users size={16} />} subtitle={running ? (all ? "按列表顺序依次挑战" : "单人挑战中") : "点击角色可切换挑战目标"}
-          action={<div className="flex items-center gap-3">
-            <button type="button" aria-pressed={all} disabled={!form || busy || running || saving}
-              onClick={() => update("characterId", "all")}
-              className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs ${all ? "border-rose-400/40 bg-rose-500/15 text-rose-200" : "border-white/10 text-zinc-300 hover:bg-white/5"}`}>
-              <Users size={13} />全角色
-            </button>
-            <button className="flex items-center gap-1 text-xs text-zinc-400 hover:text-white disabled:opacity-40" disabled={!connected || !userId}
-              onClick={() => setRefresh(v => v + 1)}><RefreshCw size={13} />刷新</button>
-          </div>} />
-        <div className="grid gap-1.5 p-3 min-[1210px]:grid-cols-2">
-          {characters.map(c => {
-            const row = progress(c.value);
+        <CardHeader title={running ? "角色进度" : "选择挑战角色"} icon={<Users size={16} className="text-rose-300" />} subtitle={hint}
+          action={connected && userId && (
+            <button className="flex items-center gap-1 text-xs text-zinc-400 hover:text-white"
+              onClick={() => setRefresh(v => v + 1)}><RefreshCw size={13} />刷新进度</button>
+          )} />
+        <div className="grid grid-cols-2 gap-2 p-3">
+          {choices.map(c => {
+            const isAll = c.value === "all";
+            const row = isAll ? aggregate : progress(c.value);
             const outcome = outcomes.get(c.value);
-            const selectedRow = c.value === focus;
-            const done = !!row?.total && row.completed === row.total;
+            const selectedRow = c.value === target;
+            const done = !!row?.total && row.completed === row.total && (!isAll || known.length === characters.length);
             const state = outcome?.reason ?? outcome?.phase;
-            return <button key={c.value} disabled={!form || busy || saving || running}
-              onClick={() => update("characterId", c.value)} aria-pressed={selectedRow}
-              className={`rounded-xl border px-3 py-2.5 text-left transition enabled:hover:bg-white/5 ${selectedRow
-                ? "border-rose-400/35 bg-rose-500/10" : "border-transparent bg-white/[0.025]"}`}>
-              <div className="mb-2 flex items-center gap-2 text-xs">
-                <span className="truncate font-medium text-zinc-100">{nameOf(c.label)}</span>
-                {state ? <span className={`text-[10px] ${state === "defeat" || state === "retired" ? "text-amber-300" : "text-rose-200"}`}>{labels[state] ?? state}</span>
-                  : done ? <Check size={13} className="text-emerald-400" /> : null}
-                <span className="ml-auto font-mono text-zinc-300">{row ? `${row.completed}/${row.total}` : "—"}</span>
-                {row?.stars != null && <span className="flex items-center gap-0.5 font-mono text-[11px] text-amber-200"><Star size={11} fill="currentColor" />{row.stars}</span>}
+            return <button key={c.value} disabled={locked}
+              onClick={() => update("characterId", selectedRow ? "" : c.value)} aria-pressed={selectedRow}
+              className={`min-w-0 rounded-xl border px-3 py-2.5 text-left transition enabled:hover:bg-white/[0.06] ${isAll ? "col-span-2" : ""} ${selectedRow
+                ? "border-rose-400/50 bg-rose-500/10" : "border-transparent bg-white/[0.03]"}`}>
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs tabular-nums">
+                <span className={`flex items-center gap-1 text-[13px] font-medium ${selectedRow ? "text-rose-200" : "text-zinc-100"}`}>
+                  {selectedRow && <Check size={14} />}{nameOf(c.label)}
+                </span>
+                {state ? <span className={state === "defeat" || state === "retired" ? "text-amber-300" : "text-rose-200"}>{labels[state] ?? state}</span>
+                  : done ? <Crown size={13} className="text-emerald-400" aria-label="已登顶" /> : null}
+                {connected && userId && <span className="ml-auto text-zinc-300">
+                  {row?.completed != null && row.total != null ? `${row.completed}/${row.total} 层` : "—"}
+                </span>}
+                {row?.stars != null && <span className="flex items-center gap-0.5 text-amber-200"><Star size={11} fill="currentColor" />{row.stars}</span>}
               </div>
-              <Bar row={row} />
+              {row?.completed != null && row.total != null && <div className="mt-2"><Bar row={row} /></div>}
             </button>;
           })}
         </div>
@@ -220,50 +214,52 @@ export function TowerView({ manifest, status, busy, run, onRun, onStop, notify }
     <div className="space-y-4 min-[960px]:sticky min-[960px]:top-0">
       <Card>
         <CardHeader title="挑战设置" icon={<SlidersHorizontal size={16} />} action={
-          <button onClick={save} disabled={saving || !form || invalid || busy}
-            className="flex items-center gap-1.5 text-xs text-zinc-300 hover:text-white disabled:opacity-40">
+          <button onClick={save} disabled={locked || !!invalid || !changed}
+            className="flex items-center gap-1.5 text-xs text-zinc-300 enabled:hover:text-white disabled:opacity-40">
             <Save size={14} />{saving ? "保存中…" : "保存配置"}
           </button>} />
-        <div className="p-5">
+        <div className="space-y-3 p-5">
           {configError && <p role="alert" className="text-xs text-amber-300">{configError}</p>}
-          <fieldset disabled={!form || busy || saving || running} className="min-w-0 space-y-4">
-            <div>
-              <label className="mb-2 block text-xs text-zinc-300" htmlFor="tower-target">挑战角色</label>
-              <div className="relative">
-                <select id="tower-target" className={`${input} appearance-none pr-7`} value={target} onChange={e => update("characterId", e.target.value)}>
-                  {choices.map(c => <option className="bg-[#11151f]" key={c.value} value={c.value}>{nameOf(c.label)}</option>)}
-                </select>
-                <ChevronDown className="pointer-events-none absolute right-2.5 top-3 text-zinc-400" size={15} />
-              </div>
-              {all && <p className="mt-2 text-[11px] leading-relaxed text-rose-200">到顶、未通过、已弃考或今日已尝试时切换角色。层数上限由全队共享。</p>}
-            </div>
+          {all && <p className="text-xs leading-relaxed text-rose-200">按列表顺序挑战。到顶、未通过、已弃考或今日已尝试时切换角色。</p>}
+          <fieldset disabled={locked} className="min-w-0 space-y-3">
             {numbers.map(f => <label className="block space-y-1.5 text-xs text-zinc-300" key={f.key}>
               <span className="block">{f.label}</span>
               <input type="number" className={input} min={f.min ?? undefined} max={f.max ?? undefined}
                 step={f.step ?? undefined} value={String(form?.[f.key] ?? "")}
+                aria-invalid={!!form && invalid === f}
                 onChange={e => update(f.key, e.target.value === "" ? "" : e.target.valueAsNumber)} />
+              {form && invalid === f && <span role="alert" className="block text-amber-200">
+                请输入{f.max == null ? `不小于 ${f.min}` : `${f.min} 至 ${f.max}`} 的整数。
+              </span>}
             </label>)}
-            <div className="border-y border-white/[0.07] py-1">
+            <div className="border-y border-white/[0.07]">
               <SwitchRow label={toggle.label} description={toggle.description ?? undefined}
                 checked={form?.autoRetire === true} onChange={v => update(toggle.key, v)} />
             </div>
           </fieldset>
-          <p className="my-3 text-[11px] leading-relaxed text-zinc-400">自动组卡会替换当前编队。可从游戏主页、选人页或楼层列表启动。未保存的修改仅用于本次运行。</p>
-          {invalid && form && <p className="mb-2 text-xs text-amber-200">请检查层数上限与求解时间。</p>}
-          {running ? <button disabled={!active} onClick={onStop} className="flex w-full items-center justify-center gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 py-3 text-sm font-semibold text-amber-200">
-            <Square size={14} fill="currentColor" />停止爬塔
-          </button> : <button disabled={!connected || !form || !selected || invalid || busy || saving}
-            onClick={() => onRun(manifest.relPath, form)}
-            className="flex w-full items-center justify-center gap-2 rounded-xl bg-rose-600 py-3 text-sm font-semibold text-white transition hover:bg-rose-500 disabled:cursor-not-allowed disabled:opacity-40">
-            <Play size={15} fill="currentColor" />{all ? "开始全角色爬塔" : "开始爬塔"}
-          </button>}
+          {!running && <>
+            <div className="space-y-1 text-xs leading-relaxed text-zinc-400">
+              <p>可从游戏主页、选人页或楼层列表启动。</p>
+              {changed && <p>未保存的修改仅本次有效。</p>}
+              <p className="text-amber-200">自动组卡会替换当前编队，原编队不会保留。</p>
+            </div>
+            <button disabled={!connected || locked || !validTarget || !!invalid}
+              onClick={() => onRun(manifest.relPath, form)}
+              className="flex w-full items-center justify-center gap-2 rounded-xl bg-rose-600 py-3 text-sm font-semibold text-white transition enabled:hover:bg-rose-500 disabled:cursor-not-allowed disabled:opacity-40">
+              <Play size={15} fill="currentColor" />{validTarget ? `开始爬塔 · ${label(selected)}` : "请先选择角色"}
+            </button>
+          </>}
         </div>
       </Card>
       {!running && batch && <Card className="p-4">
-        <div className="flex items-center gap-2 text-xs font-semibold"><Flag size={14} className="text-rose-300" />本次结果</div>
-        <p className="mt-2 text-xs leading-relaxed text-zinc-300">{batch.characterId === "all" ? `已处理 ${batch.results.length} / ${characters.length} 位角色` : label(batch.characterId)} · {labels[batch.reason ?? "finished"]}</p>
+        <div className="flex items-center gap-2 text-xs font-semibold"><Flag size={14} className="text-rose-300" />上次结果</div>
+        <p className="mt-2 text-xs leading-relaxed text-zinc-300">{batch.characterId === "all" ? `已处理 ${batch.results.length} / ${characters.length} 位角色` : label(batch.characterId)} · {labels[batch.reason ?? "finished"] ?? batch.reason}</p>
         <p className="mt-1 text-xs text-zinc-400">挑战 {batch.attempts} 层，通关 {batch.cleared} 层</p>
-        {last?.score != null && <p className="mt-1 text-xs text-zinc-400">最后得分 {number(last.score)}</p>}
+        {detail && (detail.score != null || detail.prediction) && <div className="mt-2 space-y-1 text-xs text-zinc-400">
+          {batch.characterId === "all" && <p>{label(detail.characterId)}</p>}
+          {detail.score != null && <p>最后得分 {number(detail.score)}</p>}
+          {detail.prediction && <p>开局预估 {number(detail.prediction.expectedScore)} · 一星对手 {number(detail.prediction.opponentScore)}</p>}
+        </div>}
       </Card>}
     </div>
   </div>;

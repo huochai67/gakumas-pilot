@@ -16,8 +16,8 @@ local ui = require("lib.ui")
 
 local M = {
     id = "produce.run",
-    name = "0-LLM 培育自动闭环",
-    description = "完整培育日程规划 + Open-GNRPA 考试求解器配置",
+    name = "培育与考试",
+    description = "设置开局阵容、日程规划和考试策略",
     configNamespace = config.namespace,
     configSchema = config.schema,
 }

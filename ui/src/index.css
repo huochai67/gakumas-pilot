@@ -11,14 +11,21 @@
     font-family: "Inter", "Segoe UI Variable", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
     overflow: hidden;
   }
+
+  button:enabled, select:enabled, summary, input[type="checkbox"]:enabled {
+    cursor: pointer;
+  }
+  button:disabled {
+    cursor: not-allowed;
+  }
+  :is(button, input, select, textarea, summary):focus-visible {
+    outline: 2px solid #fda4af;
+    outline-offset: 2px;
+  }
 }
 
-/* Subtle stage ambiance */
 .app-bg {
-  background:
-    radial-gradient(640px 380px at 14% -8%, rgba(244, 63, 94, 0.12), transparent 65%),
-    radial-gradient(560px 340px at 88% -6%, rgba(99, 102, 241, 0.11), transparent 65%),
-    linear-gradient(180deg, #090c12 0%, #07090d 100%);
+  background: #0a0e16;
 }
 
 /* Custom thin dark scrollbars */

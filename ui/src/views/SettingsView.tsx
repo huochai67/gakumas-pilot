@@ -1,6 +1,7 @@
-import { CalendarClock, Code2, Network, Rocket, Save, ShieldCheck } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { Code2, Network, Rocket, Save, ShieldCheck } from "lucide-react";
 import { api, PilotConfig } from "../api";
-import { Badge, Card, CardHeader, SwitchRow } from "../components/ui";
+import { Card, CardHeader, SwitchRow } from "../components/ui";
 
 interface SettingsViewProps {
   config: PilotConfig | null;
@@ -8,230 +9,156 @@ interface SettingsViewProps {
   notify: (msg: string, level?: "info" | "success" | "error") => void;
 }
 
+const input = "min-w-0 w-full rounded-lg border border-white/10 bg-black/25 px-3 py-2 font-mono text-xs text-zinc-100 focus:border-rose-400";
+const label = "block min-w-0 space-y-1.5 text-xs text-zinc-300";
+
 export function SettingsView({ config, onChangeConfig, notify }: SettingsViewProps) {
+  const [draft, setDraft] = useState<PilotConfig | null>(null);
+  const [saving, setSaving] = useState(false);
+  const form = useRef<HTMLFormElement>(null);
+  const dirty = draft !== null && JSON.stringify(draft) !== JSON.stringify(config);
+
+  useEffect(() => {
+    function saveShortcut(e: KeyboardEvent) {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        if (dirty && !saving) form.current?.requestSubmit();
+      }
+    }
+    window.addEventListener("keydown", saveShortcut);
+    return () => window.removeEventListener("keydown", saveShortcut);
+  }, [dirty, saving]);
+
   if (!config) {
-    return (
-      <div className="py-16 text-center text-xs text-zinc-500">正在加载 pilot.toml 配置…</div>
-    );
+    return <div className="py-16 text-center text-sm text-zinc-400">正在加载设置…</div>;
   }
 
-  const handleSave = async () => {
+  const current = draft ?? config;
+  const { safety, schedule } = current;
+  const updateSafety = (change: Partial<PilotConfig["safety"]>) =>
+    setDraft({ ...current, safety: { ...safety, ...change } });
+  const updateSchedule = (change: Partial<PilotConfig["schedule"]>) =>
+    setDraft({ ...current, schedule: { ...schedule, ...change } });
+
+  async function save() {
+    if (!dirty || saving) return;
+    setSaving(true);
     try {
-      await api.saveConfig(config);
-      notify("配置已保存至 pilot.toml（端口修改需重启生效）", "success");
+      await api.saveConfig(current);
+      onChangeConfig(current);
+      setDraft(null);
+      notify("设置已保存", "success");
     } catch (e) {
-      notify(`保存失败: ${e}`, "error");
+      notify("保存失败，" + e, "error");
+    } finally {
+      setSaving(false);
     }
-  };
+  }
 
   return (
-    <div className="mx-auto max-w-3xl space-y-5">
-      {/* Safety Guard Card */}
-      <Card>
-        <CardHeader
-          title="Rust 不可绕过安全护栏 (SafetyGuard)"
-          subtitle="所有 Lua 脚本与 CLI 写入请求均强制经过核心层拦截校验"
-          icon={<ShieldCheck className="h-4 w-4 text-emerald-400" />}
-          action={<Badge tone="emerald">核心硬拦截</Badge>}
-        />
-        <div className="divide-y divide-white/[0.06] px-5 py-2">
-          <SwitchRow
-            label="拦截所有钻石消耗"
-            description="阻止任何可能消费付费/免费星石的商店或抽卡请求（0 钻石免费礼包自动放行）"
-            checked={config.safety.block_jewel_spend}
-            onChange={(v) =>
-              onChangeConfig({ ...config, safety: { ...config.safety, block_jewel_spend: v } })
-            }
-          />
-          <SwitchRow
-            label="拦截破坏性操作（放弃培育 / 破弃）"
-            description="硬拦截 retire、abandon、delete 等不可逆状态变更"
-            checked={config.safety.block_destructive}
-            onChange={(v) =>
-              onChangeConfig({ ...config, safety: { ...config.safety, block_destructive: v } })
-            }
-          />
-          <SwitchRow
-            label="遇到未读剧情暂停人工接管"
-            description="触发 Handoff 时自动唤起主窗口并等待确认后继续"
-            checked={config.safety.handoff_on_unread_story}
-            onChange={(v) =>
-              onChangeConfig({
-                ...config,
-                safety: { ...config.safety, handoff_on_unread_story: v },
-              })
-            }
-          />
-          <SwitchRow
-            label="遇到未知阻断弹窗暂停接管"
-            description="防止脚本在未知模态框下盲点导致误操作"
-            checked={config.safety.handoff_on_unknown_modal}
-            onChange={(v) =>
-              onChangeConfig({
-                ...config,
-                safety: { ...config.safety, handoff_on_unknown_modal: v },
-              })
-            }
-          />
-        </div>
-      </Card>
-
-      {/* Network & Endpoints */}
-      <Card>
-        <CardHeader
-          title="通信端口与数据路径"
-          subtitle="本地环回 TCP 桥接与 CLI 自动附着控制口"
-          icon={<Network className="h-4 w-4 text-sky-400" />}
-        />
-        <div className="grid grid-cols-1 gap-4 p-5 sm:grid-cols-2">
-          <label className="space-y-1.5 text-xs">
-            <span className="font-medium text-zinc-300">游戏桥 TCP 地址</span>
-            <input
-              value={config.bridge_addr}
-              onChange={(e) => onChangeConfig({ ...config, bridge_addr: e.target.value })}
-              className="w-full rounded-xl border border-white/[0.09] bg-black/35 px-3 py-2 font-mono text-zinc-100 outline-none focus:border-rose-500/50"
-            />
-          </label>
-          <label className="space-y-1.5 text-xs">
-            <span className="font-medium text-zinc-300">CLI 本地控制口</span>
-            <input
-              value={config.control_addr}
-              onChange={(e) => onChangeConfig({ ...config, control_addr: e.target.value })}
-              className="w-full rounded-xl border border-white/[0.09] bg-black/35 px-3 py-2 font-mono text-zinc-100 outline-none focus:border-rose-500/50"
-            />
-          </label>
-          <label className="space-y-1.5 text-xs">
-            <span className="font-medium text-zinc-300">ErrorSheet 最大自动重试次数</span>
-            <input
-              type="number"
-              min={0}
-              max={10}
-              value={config.safety.max_error_sheet_retries}
-              onChange={(e) =>
-                onChangeConfig({
-                  ...config,
-                  safety: {
-                    ...config.safety,
-                    max_error_sheet_retries: Number(e.target.value) || 0,
-                  },
-                })
-              }
-              className="w-full rounded-xl border border-white/[0.09] bg-black/35 px-3 py-2 font-mono text-zinc-100 outline-none focus:border-rose-500/50"
-            />
-          </label>
-          <label className="space-y-1.5 text-xs">
-            <span className="font-medium text-zinc-300">Loading 看门狗超时 (秒)</span>
-            <input
-              type="number"
-              min={10}
-              max={180}
-              value={config.safety.loading_stall_secs}
-              onChange={(e) =>
-                onChangeConfig({
-                  ...config,
-                  safety: {
-                    ...config.safety,
-                    loading_stall_secs: Number(e.target.value) || 45,
-                  },
-                })
-              }
-              className="w-full rounded-xl border border-white/[0.09] bg-black/35 px-3 py-2 font-mono text-zinc-100 outline-none focus:border-rose-500/50"
-            />
-          </label>
-        </div>
-      </Card>
-
-      {/* Launcher & Daily Schedule */}
-      <Card>
-        <CardHeader
-          title="游戏一键启动与每日定时"
-          subtitle="仅保存本地可执行路径，绝不存储任何账号凭证"
-          icon={<Rocket className="h-4 w-4 text-rose-400" />}
-        />
-        <div className="space-y-4 p-5">
-          <label className="block space-y-1.5 text-xs">
-            <span className="font-medium text-zinc-300">启动程序或批处理路径</span>
-            <input
-              value={config.launch.executable ?? ""}
-              onChange={(e) =>
-                onChangeConfig({
-                  ...config,
-                  launch: { ...config.launch, executable: e.target.value },
-                })
-              }
-              placeholder="例如 E:\DMM\gakumas\gakumas.exe 或自定义启动脚本路径"
-              className="w-full rounded-xl border border-white/[0.09] bg-black/35 px-3 py-2 font-mono text-zinc-100 outline-none focus:border-rose-500/50"
-            />
-          </label>
-
-          <div className="border-t border-white/[0.06] pt-3">
-            <SwitchRow
-              label="启用每日定时自动执行"
-              description="最小化到系统托盘后，在每日指定时间自动连接并执行下方脚本"
-              checked={config.schedule.enabled}
-              onChange={(v) =>
-                onChangeConfig({ ...config, schedule: { ...config.schedule, enabled: v } })
-              }
-            />
-            <div className="mt-2 grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <label className="space-y-1 text-xs">
-                <span className="flex items-center gap-1.5 text-zinc-400">
-                  <CalendarClock className="h-3.5 w-3.5" /> 触发时间 (HH:MM)
-                </span>
-                <input
-                  value={config.schedule.daily_time}
-                  onChange={(e) =>
-                    onChangeConfig({
-                      ...config,
-                      schedule: { ...config.schedule, daily_time: e.target.value },
-                    })
-                  }
-                  className="w-full rounded-xl border border-white/[0.09] bg-black/35 px-3 py-2 font-mono text-zinc-100 outline-none focus:border-rose-500/50"
-                />
-              </label>
-              <label className="space-y-1 text-xs">
-                <span className="text-zinc-400">定时执行脚本</span>
-                <input
-                  value={config.schedule.script}
-                  onChange={(e) =>
-                    onChangeConfig({
-                      ...config,
-                      schedule: { ...config.schedule, script: e.target.value },
-                    })
-                  }
-                  className="w-full rounded-xl border border-white/[0.09] bg-black/35 px-3 py-2 font-mono text-zinc-100 outline-none focus:border-rose-500/50"
-                />
+    <form ref={form} data-unsaved={dirty || undefined} className="mx-auto max-w-5xl"
+      onSubmit={(e) => { e.preventDefault(); void save(); }}>
+      <fieldset disabled={saving} className="grid min-w-0 items-start gap-4 md:grid-cols-2">
+        <div className="min-w-0 space-y-4">
+          <Card>
+            <CardHeader title="操作保护" icon={<ShieldCheck className="size-4 text-emerald-400" />} />
+            <div className="divide-y divide-white/[0.06] px-5 py-2">
+              <SwitchRow
+                label="拦截星石消费"
+                description="包括付费和免费星石，零价礼包仍可领取。"
+                checked={safety.block_jewel_spend}
+                onChange={(v) => updateSafety({ block_jewel_spend: v })}
+              />
+              <SwitchRow
+                label="拦截放弃培育、删除等不可逆操作"
+                checked={safety.block_destructive}
+                onChange={(v) => updateSafety({ block_destructive: v })}
+              />
+              <label className="flex items-center justify-between gap-4 py-2.5 text-[13px] text-zinc-200">
+                通信出错时最多重试（次）
+                <input type="number" required min={0} max={10}
+                  value={Number.isFinite(safety.max_error_sheet_retries) ? safety.max_error_sheet_retries : ""}
+                  onChange={(e) => updateSafety({ max_error_sheet_retries: e.target.valueAsNumber })}
+                  className={input + " max-w-20"} />
               </label>
             </div>
-          </div>
-        </div>
-      </Card>
+          </Card>
 
-      {/* Developer Options */}
-      <Card>
-        <CardHeader
-          title="界面与开发者选项"
-          subtitle="控制高级调试视图的显示状态"
-          icon={<Code2 className="h-4 w-4 text-indigo-400" />}
-        />
-        <div className="px-5 py-2">
-          <SwitchRow
-            label="启用开发者选项"
-            description="关闭时隐藏左侧栏「Lua 策略台」与「游戏检查器」以及脚本源码跳转入口"
-            checked={Boolean(config.developer_mode)}
-            onChange={(v) => onChangeConfig({ ...config, developer_mode: v })}
-          />
+          <Card>
+            <CardHeader title="开发工具" icon={<Code2 className="size-4 text-indigo-300" />} />
+            <div className="px-5 py-2">
+              <SwitchRow
+                label="开发者模式"
+                description="显示 Lua 编辑器、游戏检查器和源码入口。"
+                checked={current.developer_mode}
+                onChange={(v) => setDraft({ ...current, developer_mode: v })}
+              />
+            </div>
+          </Card>
         </div>
-      </Card>
 
-      <div className="flex justify-end pb-4">
-        <button
-          onClick={handleSave}
-          className="inline-flex items-center gap-2 rounded-xl bg-gradient-to-r from-rose-600 to-pink-600 px-5 py-2.5 text-xs font-semibold text-white shadow-lg shadow-rose-950/50 hover:from-rose-500 hover:to-pink-500"
-        >
-          <Save className="h-4 w-4" /> 保存全部配置
-        </button>
+        <div className="min-w-0 space-y-4">
+          <Card>
+            <CardHeader title="启动与定时" icon={<Rocket className="size-4 text-rose-400" />} />
+            <div className="space-y-4 px-5 py-4">
+              <label className={label}>
+                <span>游戏启动程序或批处理文件</span>
+                <input value={current.launch.executable ?? ""}
+                  onChange={(e) => setDraft({ ...current, launch: { ...current.launch, executable: e.target.value } })}
+                  placeholder="例如 E:\DMM\gakumas\gakumas.exe" className={input} />
+              </label>
+              <div className="border-t border-white/[0.06]">
+                <SwitchRow label="每日定时运行"
+                  description="到点时需已连接游戏，且没有其他任务在运行。"
+                  checked={schedule.enabled}
+                  onChange={(v) => updateSchedule({ enabled: v })} />
+                {schedule.enabled && (
+                  <div className="mt-2 grid grid-cols-[auto_1fr] gap-3">
+                    <label className={label}>
+                      <span>本地时间</span>
+                      <input type="time" required value={schedule.daily_time}
+                        onChange={(e) => updateSchedule({ daily_time: e.target.value })} className={input} />
+                    </label>
+                    <label className={label}>
+                      <span>脚本路径</span>
+                      <input required pattern=".*\S.*" value={schedule.script}
+                        onChange={(e) => updateSchedule({ script: e.target.value })} className={input} />
+                    </label>
+                  </div>
+                )}
+              </div>
+            </div>
+          </Card>
+
+          <Card>
+            <CardHeader title="连接地址" icon={<Network className="size-4 text-sky-400" />} />
+            <div className="grid grid-cols-1 gap-4 px-5 py-4 xl:grid-cols-2">
+              <label className={label}>
+                <span>游戏桥</span>
+                <input required value={current.bridge_addr} className={input}
+                  onChange={(e) => setDraft({ ...current, bridge_addr: e.target.value })} />
+              </label>
+              <label className={label}>
+                <span>CLI 控制端口</span>
+                <input required value={current.control_addr} className={input}
+                  onChange={(e) => setDraft({ ...current, control_addr: e.target.value })} />
+              </label>
+            </div>
+          </Card>
+        </div>
+      </fieldset>
+
+      <div className="sticky bottom-0 mt-4 flex items-center justify-between gap-3 rounded-xl border border-white/[0.08] bg-[#11151f]/95 px-4 py-3 text-xs backdrop-blur">
+        <span className="text-zinc-400">开发者模式保存后立即生效，其他设置需退出并重启 Pilot。</span>
+        <div className="flex shrink-0 items-center gap-3">
+          {dirty && <button type="button" disabled={saving} onClick={() => setDraft(null)}
+            className="rounded-lg px-2 py-2 text-zinc-300 hover:bg-white/[0.06]">撤销更改</button>}
+          <button type="submit" disabled={!dirty || saving} title="保存设置 (Ctrl+S)"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-4 py-2 font-semibold text-white hover:bg-rose-500 disabled:opacity-40">
+            <Save className="size-3.5" /> {saving ? "保存中…" : "保存设置"}
+          </button>
+        </div>
       </div>
-    </div>
+    </form>
   );
 }

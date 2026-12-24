@@ -5,15 +5,15 @@ local shop = require("lib.shop")
 
 local M = {
   id = "daily.shop",
-  name = "每日兑换所与免费周礼包",
-  description = "自定义每日金币兑换购买规则（推荐/白名单/关键词/黑名单）与免费周礼包领取",
+  name = "商店采购",
+  description = "在每日兑换所购买商品，领取免费日礼包和周礼包。",
   configSchema = {
     {
       key = "dailyBuyMode",
-      label = "每日兑换购买模式",
+      label = "购买范围",
       type = "select",
       section = "每日兑换所",
-      description = "决定自动购买哪些每日兑换商品；黑名单对所有模式均生效。",
+      description = "所有模式都会跳过黑名单中的商品。",
       default = "recommended",
       options = {
         { value = "recommended", label = "仅买推荐项" },
@@ -35,13 +35,13 @@ local M = {
       label = "自选白名单（精确商品名称或 ID）",
       type = "string_list",
       section = "每日兑换所",
-      description = "可在左侧「商店策略」面板同步游戏商品后一键勾选，或在此手动录入。",
+      description = "可在「商店」同步商品后勾选，或在此手动录入。",
       placeholder = "输入商品名称或 ID 后回车添加…",
       default = {},
     },
     {
       key = "keywords",
-      label = "关键词匹配（模糊包含）",
+      label = "商品关键词",
       type = "string_list",
       section = "每日兑换所",
       description = "商品名包含任意关键词即视为命中（如 ノート、ドリンク、マニー）。",
@@ -50,7 +50,7 @@ local M = {
     },
     {
       key = "blacklist",
-      label = "排除黑名单（优先跳过）",
+      label = "黑名单",
       type = "string_list",
       section = "每日兑换所",
       description = "商品名或 ID 包含任意黑名单条目时一律跳过，优先级最高。",

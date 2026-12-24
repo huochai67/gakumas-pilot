@@ -18,7 +18,7 @@ export function Card({
 }) {
   return (
     <section
-      className={`rounded-2xl border border-white/[0.07] bg-[#11151f]/90 shadow-[0_8px_32px_rgba(0,0,0,0.28)] backdrop-blur-md ${className}`}
+      className={`min-w-0 rounded-2xl border border-white/[0.08] bg-[#131822] ${className}`}
     >
       {children}
     </section>
@@ -41,11 +41,11 @@ export function CardHeader({
       <div className="flex items-center gap-2.5 min-w-0">
         {icon && <span className="text-zinc-400 shrink-0">{icon}</span>}
         <div className="min-w-0">
-          <h3 className="truncate text-[13px] font-semibold tracking-tight text-zinc-100">
+          <h3 className="break-words text-sm font-semibold text-zinc-100">
             {title}
           </h3>
           {subtitle && (
-            <p className="truncate text-[11px] text-zinc-400">{subtitle}</p>
+            <p className="mt-1 break-words text-xs leading-relaxed text-zinc-400">{subtitle}</p>
           )}
         </div>
       </div>
@@ -173,15 +173,18 @@ export function SwitchRow({
   checked: boolean;
   onChange: (next: boolean) => void;
 }) {
+  const id = React.useId();
   return (
     <div className="flex items-center justify-between gap-4 py-2.5">
       <div className="min-w-0">
-        <div className="text-[13px] font-medium text-zinc-200">{label}</div>
-        {description && <div className="mt-0.5 text-[11px] text-zinc-400">{description}</div>}
+        <label htmlFor={id} className="block cursor-pointer text-[13px] font-medium text-zinc-200">{label}</label>
+        {description && <div id={id + "-hint"} className="mt-1 text-xs leading-relaxed text-zinc-400">{description}</div>}
       </div>
       <button
+        id={id}
         type="button"
         role="switch"
+        aria-describedby={description ? id + "-hint" : undefined}
         aria-checked={checked}
         onClick={() => onChange(!checked)}
         className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border transition-colors ${
@@ -209,10 +212,11 @@ export function ToastStack({
 }) {
   if (toasts.length === 0) return null;
   return (
-    <div className="pointer-events-none fixed bottom-5 right-5 z-50 flex w-96 flex-col gap-2">
+    <div className="pointer-events-none fixed bottom-4 left-1/2 z-50 flex max-w-[42vw] -translate-x-1/2 flex-col items-center gap-2">
       {toasts.map((t) => (
         <div
           key={t.id}
+          role={t.level === "error" ? "alert" : "status"}
           className={`pointer-events-auto flex items-start gap-2.5 rounded-xl border px-3.5 py-2.5 text-xs shadow-2xl backdrop-blur-xl ${
             t.level === "error"
               ? "border-rose-500/35 bg-rose-950/90 text-rose-100"
@@ -228,8 +232,9 @@ export function ToastStack({
           ) : (
             <Info className="mt-0.5 h-4 w-4 shrink-0 text-sky-400" />
           )}
-          <span className="flex-1 leading-relaxed break-words">{t.message}</span>
+          <span className="max-h-40 min-w-0 flex-1 overflow-auto leading-relaxed break-words">{t.message}</span>
           <button
+            aria-label="关闭通知"
             onClick={() => onDismiss(t.id)}
             className="text-zinc-400 hover:text-zinc-100"
           >

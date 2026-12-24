@@ -4,7 +4,7 @@ local nav = require("lib.nav")
 
 return {
   id = "daily.missions",
-  name = "一键领取每日/每周任务奖励",
+  name = "领取日常和周常奖励",
   run = function(_ctx)
     nav.ensure_ready()
     local daily = mission.count_receivable("Daily")
