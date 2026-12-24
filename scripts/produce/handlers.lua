@@ -1625,23 +1625,37 @@ local function wait_shop_progress(prevPP, buyMeta, timeoutMs, requireNoLayers)
     return nil
 end
 
+local function is_blocked_shop_drink(it)
+    if type(it) ~= "table" then return false end
+    local rt = tostring(it.resourceType or "")
+    local isDrink = rt:find("ProduceDrink") ~= nil
+        or (rt:find("Drink", 1, true) ~= nil and rt:find("ProduceCard") == nil)
+    if not isDrink then return false end
+    local rarity = normalize_rarity(it.rarity)
+    return rarity == "R" or rarity == "N"
+end
+
 local function clone_shop_excluding_disabled(curShop, disabledIndices, drinksBlocked)
-    if not next(disabledIndices) and not drinksBlocked then
-        return curShop
-    end
     local copy = {}
     for k, v in pairs(curShop) do copy[k] = v end
     local items = {}
+    local changed = false
     for i, it in ipairs(curShop.items or {}) do
         local rt = tostring(it.resourceType or "")
-        if disabledIndices[it.index] or (drinksBlocked and rt:find("Drink", 1, true) ~= nil) then
+        if disabledIndices[it.index]
+            or (drinksBlocked and rt:find("Drink", 1, true) ~= nil)
+            or is_blocked_shop_drink(it) then
             local c = {}
             for k, v in pairs(it) do c[k] = v end
             c.canBuy = false
             items[i] = c
+            changed = true
         else
             items[i] = it
         end
+    end
+    if not changed then
+        return curShop
     end
     copy.items = items
     return copy
@@ -1663,7 +1677,7 @@ local function min_shop_target_price(items)
     for _, it in ipairs(items or {}) do
         local price = tonumber(it.price) or 0
         local rt = tostring(it.resourceType or "")
-        if price > 0 and it.isExclude ~= true
+        if price > 0 and it.isExclude ~= true and not is_blocked_shop_drink(it)
             and (rt:find("ProduceCard") ~= nil or rt:find("Drink") ~= nil or is_shop_service_type(rt)) then
             if not best or price < best then best = price end
         end
@@ -1843,7 +1857,7 @@ function M.handle_shop(shop, cfg, ps, trace)
                     local deckOpt = (rt:find("ProduceCard") ~= nil and not is_shop_service_type(rt))
                         or is_shop_service_type(rt)
                         or is_shop_customize_item(it)
-                        or rt:find("Drink", 1, true) ~= nil
+                        or (rt:find("Drink", 1, true) ~= nil and not is_blocked_shop_drink(it))
                     if deckOpt and is_shop_item_buyable(it) and not disabledIndices[it.index]
                         and ((price == 0) or (price > 0 and price <= (pp - reservePP))) then
                         hasAffordableDeckOpt = true
@@ -1982,44 +1996,46 @@ function M.handle_shop(shop, cfg, ps, trace)
                     end
                 elseif (price == 0) or (price > 0 and price <= (pp - reservePP)) then
                     if isDrink then
-                        local solverHandledDrinks = solverChoices ~= nil and (
-                            (solverShopRes and solverShopRes.drinksEvaluated == true)
-                            or (solverEvaluated and solverEvaluated[it.index] == true)
-                        )
-                        if solverHandledDrinks then
-                            local solverPri = solverChoices[it.index]
-                            if solverPri ~= nil then
-                                want = true
-                                priority = solverPri
-                            end
-                        else
-                            -- Heuristic fallback only when solver is inactive or did not evaluate drinks.
-                            local normRarity = normalize_rarity(it.rarity)
-                            local drinkObj = {
-                                id = it.resourceId or "",
-                                name = it.name or "",
-                                rarity = it.rarity or "",
-                                planType = it.planType or "",
-                                description = it.description or "",
-                            }
-                            local itemDrinkScore = M.score_drink(drinkObj, cfg, shopPs)
-                                + drink_duplicate_penalty(count_held_drink_copies(shopPs, it.resourceId))
-                            local ssrCap = lastShop and math.huge or (pp >= 260 and 220 or 140)
-                            local srCap = lastShop and 180 or (pp >= 260 and 140 or 100)
-                            local priceOk = (normRarity == "Ssr" and price <= ssrCap)
-                                or (normRarity == "Sr" and price <= srCap)
-                                or (price <= 80)
-                                or (it.discount == true)
-                            if priceOk then
-                                if isDrinkFull and minHeldDrink ~= nil then
-                                    if itemDrinkScore > minHeldDrink + 20 then
+                        if not is_blocked_shop_drink(it) then
+                            local solverHandledDrinks = solverChoices ~= nil and (
+                                (solverShopRes and solverShopRes.drinksEvaluated == true)
+                                or (solverEvaluated and solverEvaluated[it.index] == true)
+                            )
+                            if solverHandledDrinks then
+                                local solverPri = solverChoices[it.index]
+                                if solverPri ~= nil then
+                                    want = true
+                                    priority = solverPri
+                                end
+                            else
+                                -- Heuristic fallback only when solver is inactive or did not evaluate drinks.
+                                local normRarity = normalize_rarity(it.rarity)
+                                local drinkObj = {
+                                    id = it.resourceId or "",
+                                    name = it.name or "",
+                                    rarity = it.rarity or "",
+                                    planType = it.planType or "",
+                                    description = it.description or "",
+                                }
+                                local itemDrinkScore = M.score_drink(drinkObj, cfg, shopPs)
+                                    + drink_duplicate_penalty(count_held_drink_copies(shopPs, it.resourceId))
+                                local ssrCap = lastShop and math.huge or (pp >= 260 and 220 or 140)
+                                local srCap = lastShop and 180 or (pp >= 260 and 140 or 100)
+                                local priceOk = (normRarity == "Ssr" and price <= ssrCap)
+                                    or (normRarity == "Sr" and price <= srCap)
+                                    or (price <= 80)
+                                    or (it.discount == true)
+                                if priceOk then
+                                    if isDrinkFull and minHeldDrink ~= nil then
+                                        if itemDrinkScore > minHeldDrink + 20 then
+                                            want = true
+                                        end
+                                    else
                                         want = true
                                     end
-                                else
-                                    want = true
                                 end
+                                priority = itemDrinkScore + (it.discount and 20 or 0)
                             end
-                            priority = itemDrinkScore + (it.discount and 20 or 0)
                         end
                     elseif isCard or isService or isCustomize then
                         if solverChoices ~= nil then

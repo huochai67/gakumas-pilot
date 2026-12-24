@@ -371,21 +371,28 @@ fn unified_shop_drinks_and_multi_card_customize_solve_when_master_present() {
     assert!(customizable_cards.len() >= 2, "need 2 customizable Plan1 cards");
 
     let mut drinks = Vec::new();
+    let mut r_drink = None;
     for row in master.table("ProduceDrink") {
         let id = s(&row["id"]);
         let pt = tail(s(&row["planType"]));
-        if !id.is_empty()
-            && (pt == "Plan1" || pt == "Common")
-            && !arr(&row["produceDrinkEffectIds"]).is_empty()
-            && !drinks.iter().any(|d| d == id)
+        let rarity = tail(s(&row["rarity"]));
+        if id.is_empty()
+            || !(pt == "Plan1" || pt == "Common")
+            || arr(&row["produceDrinkEffectIds"]).is_empty()
         {
-            drinks.push(id.to_owned());
+            continue;
         }
-        if drinks.len() >= 3 {
+        if matches!(rarity, "Sr" | "Ssr") && drinks.len() < 3 && !drinks.iter().any(|d| d == id) {
+            drinks.push(id.to_owned());
+        } else if rarity == "R" && r_drink.is_none() {
+            r_drink = Some(id.to_owned());
+        }
+        if drinks.len() >= 3 && r_drink.is_some() {
             break;
         }
     }
-    assert!(drinks.len() >= 3, "need 3 Plan1/Common drinks");
+    assert!(drinks.len() >= 3, "need 3 Plan1/Common SR/SSR drinks");
+    let r_drink = r_drink.expect("need 1 Plan1/Common R drink");
 
     let base_state = |held_drinks: Vec<Value>, is_drink_max: bool| {
         json!({
@@ -445,6 +452,7 @@ fn unified_shop_drinks_and_multi_card_customize_solve_when_master_present() {
                 "items": [
                     {"index": 0, "resourceType": "ProduceCard", "resourceId": shop_card_id, "upgradeCount": 0, "price": 70, "canBuy": true},
                     {"index": 4, "resourceType": "ProduceDrink", "resourceId": drinks[0], "price": 60, "canBuy": true},
+                    {"index": 5, "resourceType": "ProduceDrink", "resourceId": r_drink, "price": 35, "canBuy": true},
                     {"index": 9, "resourceType": "CardCustomize", "resourceId": "", "price": 0, "remainCount": 2, "canBuy": true}
                 ]
             },
@@ -458,6 +466,10 @@ fn unified_shop_drinks_and_multi_card_customize_solve_when_master_present() {
     assert_eq!(shop_res["drinksEvaluated"], true);
     let rankings = shop_res["rankings"].as_array().unwrap();
     assert!(rankings.iter().any(|r| r["index"] == 4 && r["resourceType"] == "ProduceDrink"));
+    assert!(
+        !rankings.iter().any(|r| r["index"] == 5),
+        "R-rarity drink must be excluded from shop rankings: {rankings:?}"
+    );
     assert!(rankings.iter().any(|r| r["index"] == 9 && r["resourceType"] == "CardCustomize"));
 
     // 2. Full drink rack (`isDrinkMax = true`): evaluates replacing held drinks via Mutation::Loadout.

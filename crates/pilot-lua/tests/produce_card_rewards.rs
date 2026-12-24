@@ -1845,3 +1845,87 @@ fn interval_stamina_batched_count_and_delayed_post_confirm_pp_wait_until() {
         assert(nowMs - t0 >= 4000, 'must wait full 4000ms deadline before giving up, elapsed=' .. tostring(nowMs - t0))
     "#);
 }
+
+#[test]
+fn shop_blocks_r_and_n_drinks_in_both_solver_and_heuristic_modes() {
+    run(r#"
+        local h = require('produce.handlers')
+        local curPP = 200
+        local buys = {}
+        local seenSolverShop = nil
+        local items = {
+            { index = 0, position = 1, resourceType = 'ProduceDrink', resourceId = 'pdrink_00-1-004', name = '烏龍茶',
+              rarity = 'R', price = 35, discount = true, canBuy = true, remainCount = -1 },
+            { index = 1, position = 2, resourceType = 'ProduceDrink', resourceId = 'pdrink_n', name = '水',
+              rarity = 'N', price = 20, discount = true, canBuy = true, remainCount = -1 },
+            { index = 2, position = 3, resourceType = 'ProduceDrink', resourceId = 'pdrink_00-2-010', name = 'センブリソーダ',
+              rarity = 'Sr', price = 52, discount = true, canBuy = true, remainCount = -1 },
+        }
+        local function shopSnap()
+            local copy = {}
+            for i, it in ipairs(items) do
+                local c = {}
+                for k, v in pairs(it) do c[k] = v end
+                copy[i] = c
+            end
+            return { shopScreenOpen = true, shopKind = 'shop', producePoint = curPP, items = copy }
+        end
+        pilot.state = function()
+            return { screen = 'ScheduleShop', layersActive = false, topLayer = '(none)', sheetReady = true }
+        end
+        pilot.read.produce_shop = shopSnap
+        pilot.read.produce_state = function(opts)
+            local ps = { inProgress = true, produceId = 'produce-007', stepNumber = 1, stepType = 'Shop',
+                stamina = 44, maxStamina = 44, producePoint = curPP, isDrinkMax = false, drinks = {} }
+            if opts and opts.includeDeckContext then
+                ps.deckContext = {
+                    cards = { { number = 1, id = 'p_card-02-ido-3_081', originType = 'IdolCard', upgradeCount = 1, deleted = false } },
+                    items = {}, supportCards = {},
+                    remaining = { ['7'] = { 'AuditionMid1|exam' }, ['20'] = { 'AuditionFinal|exam' } },
+                    forecast = { producerLevel = 60, finalExam = { turn = 10, vocal = 1, dance = 1, visual = 1, scoreCurve = {} } },
+                }
+            end
+            return ps
+        end
+        pilot.act.produce_shop_buy = function(p)
+            local it = items[p.index + 1]
+            buys[#buys + 1] = it.resourceId
+            it.purchased = true
+            it.canBuy = false
+            curPP = curPP - it.price
+            return { status = 'requested', message = 'bought' }
+        end
+        pilot.act.produce_shop_exit = function() return { status = 'requested', message = 'exited' } end
+
+        -- 1. Solver mode: clone_shop_excluding_disabled masks R/N drinks and handle_shop buys only SR
+        --    even if a rogue solver response ranks R/N drinks above Skip.
+        pilot.solver.choose_deck_mutation = function(req)
+            seenSolverShop = req.shop
+            return {
+                kind = 'shop', action = 'buy', index = 0, drinksEvaluated = true,
+                skip = { utility = 100 },
+                rankings = {
+                    { index = 0, utility = 999, resourceType = 'ProduceDrink', price = 35 },
+                    { index = 1, utility = 888, resourceType = 'ProduceDrink', price = 20 },
+                    { index = 2, utility = 500, resourceType = 'ProduceDrink', price = 52 },
+                },
+            }
+        end
+        local ok = h.handle_shop(shopSnap(), { useDeckSolver = true, shopReservePP = 40 }, h.read_decision_state({ useDeckSolver = true }))
+        assert(ok and seenSolverShop ~= nil)
+        assert(seenSolverShop.items[1].canBuy == false, 'R drink must be disabled before solver')
+        assert(seenSolverShop.items[2].canBuy == false, 'N drink must be disabled before solver')
+        assert(seenSolverShop.items[3].canBuy == true, 'SR drink must stay enabled for solver')
+        assert(#buys == 1 and buys[1] == 'pdrink_00-2-010', 'solver mode must buy only SR drink, got ' .. table.concat(buys, ','))
+
+        -- 2. Heuristic fallback mode (useDeckSolver=false): discounted cheap R/N drinks are still blocked.
+        curPP = 200
+        buys = {}
+        items[1].purchased, items[1].canBuy = false, true
+        items[2].purchased, items[2].canBuy = false, true
+        items[3].purchased, items[3].canBuy = false, true
+        ok = h.handle_shop(shopSnap(), { useDeckSolver = false, shopReservePP = 40 }, h.read_decision_state({}))
+        assert(ok)
+        assert(#buys == 1 and buys[1] == 'pdrink_00-2-010', 'heuristic mode must buy only SR drink, got ' .. table.concat(buys, ','))
+    "#);
+}

@@ -739,6 +739,8 @@ struct ShopItem {
     is_exclude: bool,
     #[serde(default)]
     remain_count: Option<i32>,
+    #[serde(default)]
+    rarity: String,
 }
 
 #[derive(Deserialize)]
@@ -1476,6 +1478,24 @@ fn card_rarity_rank(master: &Master, id: &str, up: u32) -> u8 {
     }
 }
 
+fn is_blocked_drink_rarity(rarity: &str) -> bool {
+    let r = tail(rarity);
+    r.eq_ignore_ascii_case("R") || r.eq_ignore_ascii_case("N")
+}
+
+fn is_blocked_shop_drink(master: &Master, item: &ShopItem) -> bool {
+    if !item.resource_type.contains("Drink") || item.resource_type.contains("ProduceCard") {
+        return false;
+    }
+    let master_rarity = s(&master.row("ProduceDrink", &item.resource_id)["rarity"]);
+    let rarity = if !master_rarity.is_empty() {
+        master_rarity
+    } else {
+        item.rarity.as_str()
+    };
+    is_blocked_drink_rarity(rarity)
+}
+
 /// Evaluate whether a PP-paid shop refresh (e.g. H.I.F Main `ScheduleInterval`)
 /// is affordable, within safety caps, and positive-EV after evaluating the current shelf.
 fn evaluate_shop_refresh(
@@ -1493,8 +1513,12 @@ fn evaluate_shop_refresh(
         .items
         .iter()
         .filter(|it| {
+            let is_blocked_drink = it.resource_type.contains("Drink")
+                && !it.resource_type.contains("ProduceCard")
+                && is_blocked_drink_rarity(&it.rarity);
             it.price > 0
                 && !it.is_exclude
+                && !is_blocked_drink
                 && (it.resource_type.contains("ProduceCard")
                     || it.resource_type.contains("Drink")
                     || it.resource_type.contains("Upgrade")
@@ -1633,6 +1657,9 @@ fn run_shop_mutation(master: Arc<Master>, req_val: Value, start: Instant) -> Pil
             if item.resource_id.is_empty()
                 || master.row("ProduceDrink", &item.resource_id).is_null()
             {
+                continue;
+            }
+            if is_blocked_shop_drink(&master, item) {
                 continue;
             }
             if !prepared.drink_full {
