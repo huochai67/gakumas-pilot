@@ -8,13 +8,13 @@ table.insert(characters, 2, { value = "all", label = "全角色" })
 local M = {
   id = "events.tower",
   name = "偶像之路",
-  description = "自动组卡并挑战未通关楼层。全角色模式下，当前角色失败或到顶后自动换人。",
+  description = "从最低的未满 3 星楼层开始，自动组卡挑战。全角色模式下，当前角色挑战结束后自动换人。",
   configSchema = {
     { key = "characterId", type = "select", label = "挑战角色", default = "", options = characters,
       description = "游戏自动组卡会替换当前编队，原编队不会保留。" },
     { key = "maxFloors", type = "integer", label = "单次最多挑战层数（全角色合计，0 表示不限）",
       default = 0, min = 0, step = 1 },
-    { key = "autoRetire", type = "boolean", label = "首回合预计无法通关时自动弃考", default = false,
+    { key = "autoRetire", type = "boolean", label = "首回合预计无法增加星数时自动弃考", default = true,
       description = "预测可能有误。弃考会清除本场进度，当天不再挑战该层。全角色模式会继续下一位。" },
     effort.preference,
     effort.budget,
@@ -35,17 +35,24 @@ function M.plan(stage, attempted)
   for _, row in ipairs(stage.floors) do
     local n = integer(row.floor)
     assert(n and n > 0 and n <= stage.total and not byFloor[n]
-      and integer(row.clearRank) and row.clearRank >= 0, "楼层记录无效")
+      and integer(row.clearRank) and row.clearRank >= 0 and row.clearRank <= 3, "楼层记录无效")
     byFloor[n] = row
   end
+  local skipped
   for n = 1, stage.total do
     local row = assert(byFloor[n], "缺少第 " .. n .. " 层记录")
-    if row.clearRank == 0 then
-      if attempted and attempted[tostring(n)] then return { reason = "already_attempted", floor = n } end
-      if row.available ~= true then return { reason = "locked", floor = n } end
-      return { floor = n }
+    if row.clearRank < 3 then
+      if attempted and attempted[tostring(n)] then
+        -- A cleared floor can be skipped without bypassing a progression gate.
+        if row.clearRank == 0 then return { reason = "already_attempted", floor = n } end
+        skipped = skipped or n
+      else
+        if row.available ~= true then return { reason = "locked", floor = n } end
+        return { floor = n, clearRank = row.clearRank }
+      end
     end
   end
+  if skipped then return { reason = "already_attempted", floor = skipped } end
   return { reason = "complete" }
 end
 
@@ -134,11 +141,14 @@ local function enter_tower(task)
 end
 
 local function prepare(task, stage)
-  send(stage, "open", { number = task.floor })
+  local function prepare_action(s, op, number)
+    send(s, op, { number = number, expectedClearRank = task.clearRank })
+  end
+  prepare_action(stage, "open", task.floor)
   local battle = await(task, "组卡界面", function(s)
     return s.phase == "battle" and s.data.canAuto
   end)
-  send(battle, "auto")
+  prepare_action(battle, "auto")
   local function formation_ready(s)
     if s.phase ~= "formation" then return end
     assert(s.layer == "TowerAutoConfirmSheetPresenter", "自动组卡弹窗已改变")
@@ -149,18 +159,21 @@ local function prepare(task, stage)
   end)
   if formation.phase == "auto_prompt" then
     assert(formation.layer == "SimpleSheetPresenter" and formation.guard ~= "", "自动组卡确认已改变")
-    send(formation, "confirm_auto")
+    prepare_action(formation, "confirm_auto")
     formation = await(task, "完整的游戏自动组卡结果", formation_ready)
   end
-  send(formation, "close_formation")
+  prepare_action(formation, "close_formation")
   return await(task, "组卡结果已生效", function(s)
     return s.phase == "battle" and s.guard == formation.guard and s.data.canStart
   end)
 end
 
--- Only use a fresh opening and the actual one-star condition. A schedule is
--- a list of score increments, not a series of cumulative scores.
-function M.predict(ex, decision)
+-- Extra triggers can prevent a star even when the rank suffices. Only a
+-- missed required placement proves that the forecast cannot add a star.
+function M.predict(ex, decision, clearRank)
+  if clearRank == nil then clearRank = 0 end
+  if not integer(clearRank) or clearRank < 0 or clearRank >= 3 then return end
+  local target = clearRank + 1
   local info, turns = ex.opponents, integer(ex.limitTurn)
   local score, border = integer(decision.expectedScore), integer(ex.clearBorder)
   if ex.currentTurn ~= 1 or ex.examCardPlayCount ~= 0 or decision.mode ~= "open-gnrpa"
@@ -168,15 +181,20 @@ function M.predict(ex, decision)
     or type(info) ~= "table" or info.isStaticNpcScore ~= false
     or type(info.npcs) ~= "table" or type(info.ranks) ~= "table"
     or not border or border < 1 or border > #info.npcs then return end
-  local first
+  local rules = {}
   for _, rule in ipairs(info.ranks) do
-    if rule.rank == 1 then
-      if first then return end
-      first = rule
-    end
+    local stars, place = integer(rule.rank), integer(rule.examBattleRank)
+    if not stars or stars < 1 or stars > 3 or rules[stars] or type(rule.conditions) ~= "table"
+      or not place or place < 1 or place > #info.npcs then return end
+    rules[stars] = rule
   end
-  if not first or first.examBattleRank ~= border or type(first.conditions) ~= "table"
-    or next(first.conditions) ~= nil then return end
+  if not rules[1] or rules[1].examBattleRank ~= border or next(rules[1].conditions) ~= nil
+    or not rules[target] then return end
+  for stars = 2, 3 do
+    local rule, lower = rules[stars], rules[stars - 1]
+    if rule and (not lower or rule.examBattleRank > lower.examBattleRank) then return end
+  end
+  local required = rules[target].examBattleRank
 
   local scores, seen, rank = {}, {}, 1
   for _, npc in ipairs(info.npcs) do
@@ -194,8 +212,9 @@ function M.predict(ex, decision)
     scores[#scores+1] = total
   end
   table.sort(scores, function(a, b) return a > b end)
-  return { expectedScore = score, expectedRank = rank, passingRank = border,
-    opponentScore = scores[border], opponentScores = scores, predictedWin = rank <= border }
+  return { expectedScore = score, expectedRank = rank, passingRank = border, predictedWin = rank <= border,
+    clearRank = clearRank, targetStars = target, requiredRank = required, canImprove = rank <= required,
+    opponentScore = scores[required], opponentScores = scores }
 end
 
 local function retire(task, opening)
@@ -215,7 +234,7 @@ local function retire(task, opening)
     if s.phase ~= "stage" or s.data.inProgress ~= false or not integer(s.data.lastFloor) then return end
     assert(s.data.lastFloor == task.floor and s.data.retired == true, "弃考结算与本次挑战不符")
     for _, row in ipairs(s.data.floors) do
-      if row.floor == task.floor then return row.clearRank == 0 end
+      if row.floor == task.floor then return row.clearRank == task.clearRank end
     end
   end)
 end
@@ -226,13 +245,13 @@ local function solve(task, s, opening)
   assert(decision.mode == "open-gnrpa", "Open-GNRPA 求解失败，已停止："
     .. tostring(decision.raw and decision.raw.fallbackReason or decision.source))
   if opening then
-    task.prediction = M.predict(ex, decision)
+    task.prediction = M.predict(ex, decision, task.clearRank)
     local forecast = task.prediction
     if forecast then
-      pilot.log(string.format("第 %d 层开局预测：我方 %d 分，预计第 %d 名，需进前 %d 名（对手 %d 分），预计%s",
-        task.floor, forecast.expectedScore, forecast.expectedRank, forecast.passingRank,
-        forecast.opponentScore, forecast.predictedWin and "通过" or "未通过"))
-      if task.autoRetire and not forecast.predictedWin then
+      pilot.log(string.format("第 %d 层已有 %d 星，预计 %d 分、第 %d 名，%d 星需进前 %d 名（对手 %d 分）",
+        task.floor, task.clearRank, forecast.expectedScore, forecast.expectedRank,
+        forecast.targetStars, forecast.requiredRank, forecast.opponentScore))
+      if task.autoRetire and not forecast.canImprove then
         if s.layer == "" and type(s.opening) == "string" and s.opening ~= "" then
           retire(task, s)
           return "retired"
@@ -312,7 +331,7 @@ local function settle(task, result)
     if not win then return s.phase == "stage" or s.phase == "top" or s.phase == "home" end
     if s.phase ~= "stage" then return false end
     for _, row in ipairs(s.data.floors) do
-      if row.floor == task.floor then return row.clearRank == receipt.clearRank end
+      if row.floor == task.floor then return row.clearRank == math.max(task.clearRank, receipt.clearRank) end
     end
   end
   local sent = {}
@@ -353,11 +372,12 @@ recover_result = function(task)
       and type(result.towerId) == "string" and result.towerId ~= "", "无法核对上次爬塔结算")
   local key = result.accountDay .. "/" .. result.characterId .. "/" .. result.towerId
   local attempts = pilot.config.read(M.id .. ".attempts") or {}
-  assert(attempts[key] and attempts[key][tostring(result.floor)] == true,
+  local previous = attempts[key] and attempts[key][tostring(result.floor)]
+  assert(previous == true or previous == 1 or previous == 2,
     "未找到当天该角色和楼层的挑战记录，请手动处理结算")
   pilot.log("继续处理上次爬塔结算：" .. result.characterId .. " 第 " .. result.floor .. " 层")
   settle({day = result.accountDay, characterId = result.characterId,
-    tower = result.towerId, floor = result.floor}, result)
+    tower = result.towerId, floor = result.floor, clearRank = previous == true and 0 or previous}, result)
   task.day = result.accountDay
   return pilot.state()
 end
@@ -387,29 +407,31 @@ local function climb(task, chosen, stage)
     observe_stage(summary, stage)
     local plan = M.plan(stage.data, attempted)
     if plan.reason then
-      summary.reason, summary.floor = plan.reason, plan.floor
-      if plan.reason == "complete" then pilot.log(chosen.label .. " 已全部通关")
+      summary.reason, summary.floor = plan.reason, task.floor or plan.floor
+      if plan.reason == "complete" then pilot.log(chosen.label .. " 所有楼层均已 3 星")
       elseif plan.reason == "already_attempted" then pilot.warn("第 " .. plan.floor .. " 层今日已提交过挑战，不再重试")
       else pilot.log("第 " .. plan.floor .. " 层尚不可挑战") end
       return summary
     end
-    assert(not task.floor or plan.floor == task.floor + 1, "下一层进度异常，已停止")
+    assert(not task.floor or plan.floor > task.floor, "下一层进度异常，已停止")
     if batch.limit > 0 and batch.attempts >= batch.limit then
       summary.reason, summary.nextFloor = "limit", plan.floor
       return summary
     end
     if not task.floor then pilot.solver.require_master() end
-    task.floor, task.prediction = plan.floor, nil
+    task.floor, task.clearRank, task.prediction = plan.floor, plan.clearRank, nil
     summary.score = nil
     report(task, "preparing")
     pilot.log(chosen.label .. " 第 " .. task.floor .. " 层，使用游戏自动组卡")
     local battle = prepare(task, stage)
     -- Persist before dispatch. A lost reply or cancelled run must not cause
     -- a second attempt with the same daily seed on restart.
-    attempted[tostring(task.floor)] = true
+    -- Keep the previous best for interrupted replay settlements. Legacy true
+    -- entries always denote a first-clear attempt.
+    attempted[tostring(task.floor)] = task.clearRank > 0 and task.clearRank or true
     history[key] = attempted
     pilot.config.save(ns, history)
-    send(battle, "start", nil, function()
+    send(battle, "start", { expectedClearRank = task.clearRank }, function()
       attempted[tostring(task.floor)] = nil
       if not next(attempted) then history[key] = nil end
       if next(history) then pilot.config.save(ns, history) else pilot.config.delete(ns) end
@@ -423,7 +445,7 @@ local function climb(task, chosen, stage)
       summary.score, summary.prediction = nil, task.prediction
       pilot.record_exam_result({ source = "tower_retired", phase = "tower", towerId = task.tower,
         floor = task.floor, prediction = task.prediction, retired = true })
-      pilot.warn("第 " .. task.floor .. " 层预计无法通关，已弃考并返回楼层列表，今天不再挑战该层")
+      pilot.warn("第 " .. task.floor .. " 层预计无法增加星数，已弃考并返回楼层列表，今天不再挑战该层")
       return summary
     end
     report(task, "settling", result.data)
@@ -439,7 +461,8 @@ local function climb(task, chosen, stage)
     end
     summary.cleared = summary.cleared + 1
     batch.cleared = batch.cleared + 1
-    pilot.log("第 " .. task.floor .. " 层已通过，得分 " .. score)
+    pilot.log(string.format("第 %d 层已通过，得分 %d，最佳星数 %d → %d",
+      task.floor, score, task.clearRank, math.max(task.clearRank, result.data.clearRank)))
   end
   error("超出楼层总数，已停止")
 end

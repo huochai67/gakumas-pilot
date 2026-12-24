@@ -281,7 +281,7 @@ export default function App() {
         const all = effective.characterId === "all";
         if (effective.autoRetire === true) {
           const next = all ? "随后切换下一位角色。" : "随后停止任务。";
-          if (!window.confirm(`本次${all ? "全角色" : ""}爬塔允许自动弃考吗？预测可能有误。首回合预计无法通关时将清除本场进度，今天不再挑战该层。${next}`)) return;
+          if (!window.confirm(`本次${all ? "全角色" : ""}爬塔允许自动弃考吗？首回合预计无法增加星数时将清除本场进度，今天不再挑战该层。${next}预测可能有误。`)) return;
           confirmTowerRetire = true;
         }
         args = effective;

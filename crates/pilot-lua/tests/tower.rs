@@ -23,6 +23,9 @@ async fn scenario(name: &str, code: &str) {
         local starts, solves, resets, applied, calls = {}, 0, 0, 0, {}
         local jumps, previousCharacter, homeAt = {}, nil, nil
         local cleared, floor, winUntil = 1, 0, 2
+        local best, earned, border = {}, {}, 2
+        local function stars(n) return best[n] or (n<=cleared and 3 or 0) end
+        pilot.tower_retire_allowed=true
         local deck, delay, after, fault = "", 0
         local opponents, expectedScore, expectedEffort
         local roster, selected, reports = nil, {}, {}
@@ -41,13 +44,21 @@ async fn scenario(name: &str, code: &str) {
             return tower.run({args={characterId="hski",solverBudgetMs=750,autoRetire=true,maxFloors=1}})
         end
         local function losing()
-            pilot.tower_retire_allowed=true
             opponents={isStaticNpcScore=false,npcs={
                 {number=1,currentScore=0,scoreList={10,35}},
                 {number=2,currentScore=0,scoreList={50,40}},
                 {number=3,currentScore=0,scoreList={22,8}},
             },ranks={{rank=1,examBattleRank=2,conditions={}}}}
             expectedScore=44
+        end
+        local function replay(previous, score)
+            losing()
+            border, expectedScore, best[1] = 3, score, previous
+            opponents.ranks={
+                {rank=3,examBattleRank=1,conditions={{examTriggerId="extra",count=1}}},
+                {rank=1,examBattleRank=3,conditions={}},
+                {rank=2,examBattleRank=2,conditions={}},
+            }
         end
         pilot.time.monotonic_ms = function() return now end
         pilot.wait.change = function(ms)
@@ -109,7 +120,7 @@ async fn scenario(name: &str, code: &str) {
                 end
                 local floors = {}
                 for n=3,1,-1 do
-                    floors[#floors+1]={floor=n,clearRank=n<=cleared and 1 or 0,available=n==cleared+1}
+                    floors[#floors+1]={floor=n,clearRank=stars(n),available=n<=cleared+1 and stars(n)<3}
                 end
                 s.data={floors=floors,total=3,inProgress=fault=="unfinished" and calls[#calls]=="confirm_retire"}
                 if calls[#calls]=="confirm_retire" and fault~="missing_exit" then
@@ -133,7 +144,7 @@ async fn scenario(name: &str, code: &str) {
                 s.phase,s.guard="exam",phase..floor
                 if phase=="play" then s.opening="opening"..floor end
                 s.data={active=true,isInProgress=true,isInitialized=true,currentTurn=1,
-                    examCardPlayCount=0,limitTurn=2,clearBorder=2,opponents=opponents,
+                    examCardPlayCount=0,limitTurn=2,clearBorder=border,opponents=opponents,
                     hand=phase=="play" and {{id="card",guid="a"}} or {},isShowTurnEndButton=phase=="end"}
                 if phase=="select" then
                     s.layer="ProduceCardSelectorOverlayPresenter"
@@ -149,7 +160,7 @@ async fn scenario(name: &str, code: &str) {
                 s.layer,s.guard="ExamTurnEndConfirmSheetPresenter","1"
             elseif phase=="score" or phase=="rank" or phase=="ranking_update" then
                 s.guard="result"..floor
-                s.data={isWin=floor<=winUntil,clearRank=floor<=winUntil and 1 or 0,score=123}
+                s.data={isWin=floor<=winUntil,clearRank=floor<=winUntil and (earned[floor] or 3) or 0,score=123}
                 if fault=="wrong_result" then s.floor=floor+1 end
                 if phase=="ranking_update" then
                     s.layer,s.rankingId="ProducerRankingProduceUpdatedScoreOverlayPresenter",88
@@ -162,11 +173,14 @@ async fn scenario(name: &str, code: &str) {
             assert(live.guard==p.guard and live.phase==p.phase and p.towerId==live.towerId and p.accountDay==day)
             assert((p.expectedLayer or "")==live.layer and p.floor==live.floor)
             calls[#calls+1]=p.op
+            if phase=="battle" or phase=="formation" or phase=="auto_prompt" then
+                assert(p.expectedClearRank==stars(floor))
+            end
             if p.op=="choose" then
                 selected[#selected+1]=p.characterId
                 phase="stage"
             elseif p.op=="open" then
-                assert(p.number==cleared+1)
+                assert(p.number<=cleared+1 and stars(p.number)<3 and p.expectedClearRank==stars(p.number))
                 phase,floor="battle",p.number
             elseif p.op=="auto" then
                 phase=fault=="direct" and "formation" or "auto_prompt"
@@ -210,7 +224,10 @@ async fn scenario(name: &str, code: &str) {
                 delay,after=now+750,"rank"
             elseif p.op=="confirm_rank" then
                 phase="stage"
-                if fault~="stale" then cleared=floor end
+                if fault~="stale" then
+                    if best[floor] or earned[floor] then best[floor]=math.max(stars(floor),live.data.clearRank) end
+                    cleared=math.max(cleared,floor)
+                end
             else error("unexpected action "..p.op) end
             return requested
         end
@@ -387,17 +404,97 @@ async fn guarded_retirement_waits_for_exit_and_never_retries() {
     scenario(
         "retire",
         r#"
-        assert(not pcall(auto) and #jumps==0 and #calls==0)
+        pilot.tower_retire_allowed=false
+        assert(not pcall(run) and not pcall(auto) and #jumps==0 and #calls==0)
+        pilot.tower_retire_allowed=true
         losing()
         local r=auto()
         assert(r.ok and r.status=="retired" and r.floor==2 and r.cleared==0 and r.score==nil)
         assert(not r.prediction.predictedWin and solves==1 and phase=="stage")
         assert(table.concat(calls,","):match("start,request_retire,confirm_retire$"))
         assert(run().reason=="already_attempted" and #starts==1 and applied==1)
-        assert(pilot.config.read("events.tower").autoRetire==false)
+        assert(pilot.config.read("events.tower").autoRetire==true)
     "#,
     )
     .await;
+}
+
+#[tokio::test]
+async fn replays_in_floor_order_skipping_three_stars_and_daily_attempts() {
+    scenario("replay_order", r#"
+        cleared,winUntil,best[1],earned[1]=2,3,1,2
+        local r=run()
+        assert(r.ok and r.reason=="already_attempted" and r.floor==3 and r.completed==3 and r.stars==8)
+        assert(table.concat(starts,",")=="1,3" and r.attempts==2 and r.cleared==2)
+        assert(run().reason=="already_attempted" and #starts==2)
+        day,earned[1]="tomorrow",3
+        local done=run()
+        assert(done.reason=="complete" and done.stars==9 and table.concat(starts,",")=="1,3,1")
+        assert(not pcall(tower.plan,{total=1,floors={{floor=1,clearRank=4,available=true}}}))
+    "#).await;
+}
+
+#[tokio::test]
+async fn default_retirement_compares_the_next_star_even_when_passing() {
+    scenario("replay_retire", r#"
+        for previous=1,2 do
+            day="day"..previous
+            replay(previous,previous==1 and 44 or 46)
+            local r=run()
+            local p=r.prediction
+            assert(r.status=="retired" and r.floor==1 and r.attempts==1 and solves==previous)
+            assert(p.predictedWin and not p.canImprove and p.targetStars==previous+1)
+            assert(p.opponentScore==(previous==1 and 45 or 90) and stars(1)==previous)
+            assert(table.concat(calls,","):match("start,request_retire,confirm_retire$"))
+        end
+        local nextRun=auto()
+        assert(nextRun.floor==2 and table.concat(starts,",")=="1,1,2")
+    "#).await;
+}
+
+#[tokio::test]
+async fn replays_preserve_the_best_and_only_retire_on_reliable_rank_shortfall() {
+    scenario("replay_keep", r#"
+        for _,case in ipairs({"upgrade","trigger","tie","missing","duplicate","disabled"}) do
+            day,calls=case,{}
+            replay(case=="upgrade" and 1 or 2,case=="trigger" and 91 or 46)
+            earned[1]=case=="upgrade" and 2 or 1
+            if case=="tie" then expectedScore=90
+            elseif case=="missing" then table.remove(opponents.ranks,1)
+            elseif case=="duplicate" then opponents.ranks[4]=opponents.ranks[1]
+            elseif case=="disabled" then
+                pilot.config.save("events.tower",{autoRetire=false})
+                pilot.tower_retire_allowed=false
+            end
+            local r=tower.run({args={characterId="hski",maxFloors=1,solverBudgetMs=750}})
+            assert(r.reason=="limit" and r.nextFloor==2 and r.stars==2 and r.completed==1,case)
+            assert(r.cleared==1 and not table.concat(calls,","):find("retire"),case)
+            if case=="upgrade" or case=="trigger" then assert(r.prediction.canImprove)
+            elseif case=="disabled" then assert(not r.prediction.canImprove)
+            else assert(not r.prediction) end
+        end
+    "#).await;
+}
+
+#[tokio::test]
+async fn replay_recovery_and_retirement_verify_the_previous_stars() {
+    scenario("replay_recover", r#"
+        replay(2,46)
+        local read=pilot.read.tower_state
+        pilot.read.tower_state=function(p)
+            local s=read(p)
+            if s.data.retired then s.data.floors[3].clearRank=0 end
+            return s
+        end
+        assert(not pcall(run) and #starts==1 and calls[#calls]=="confirm_retire")
+        pilot.read.tower_state=read
+        day,fault,earned[1]="later","wrong_result",1
+        assert(not pcall(tower.run,{args={characterId="hski",solverBudgetMs=750,autoRetire=false}}))
+        assert(phase=="score" and #starts==2)
+        fault=nil
+        local r=auto()
+        assert(stars(1)==2 and r.floor==2 and table.concat(starts,",")=="1,1,2")
+    "#).await;
 }
 
 #[tokio::test]
@@ -466,7 +563,7 @@ async fn opening_schedule_predicts_rank_without_overriding_the_receipt() {
         ex.currentTurn=2
         assert(not tower.predict(ex,dec))
         expectedScore=44
-        local r=tower.run({args={characterId="hski",maxFloors=1,solverBudgetMs=750}})
+        local r=tower.run({args={characterId="hski",maxFloors=1,solverBudgetMs=750,autoRetire=false}})
         assert(not r.prediction.predictedWin and r.prediction.expectedRank==3)
         assert(r.ok and r.cleared==1 and r.score==123 and #starts==1 and solves==3)
     "#,

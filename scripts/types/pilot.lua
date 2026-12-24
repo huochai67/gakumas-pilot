@@ -368,6 +368,7 @@
 ---@field guard string
 ---@field expectedLayer? string
 ---@field number? integer Floor to open from the stage list.
+---@field expectedClearRank? integer Best stars before opening, forming a deck and starting. Defaults to zero for first clears.
 ---@field index? integer
 ---@field cardGuid? string
 ---@field selectorId? integer

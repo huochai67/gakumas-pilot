@@ -24,6 +24,7 @@ namespace GakumasPilotBridge
         {
             internal string Day, Character, Tower, Layer = "", Guard = "", Opening = "";
             internal int Floor, RankingId;
+            internal int? BattleClearRank;
             internal string Phase = "waiting";
             internal object Data = new { };
             internal Func<JsonElement, ActionResult> Input;
@@ -76,6 +77,7 @@ namespace GakumasPilotBridge
         {
             var v = Inspect(Str(p, "characterId"), includeExamState: false);
             if (v.Input == null || string.IsNullOrEmpty(v.Tower) || v.Tower != Str(p, "towerId")
+                || (v.BattleClearRank.HasValue && v.BattleClearRank.Value != Int(p, "expectedClearRank"))
                 || (v.Phase == "retire_confirm" && Str(p, "opening") != v.Opening)
                 || v.Character != Str(p, "characterId") || v.Day != Str(p, "accountDay")
                 || v.Layer != Str(p, "expectedLayer") || v.Phase != Str(p, "phase")
@@ -166,16 +168,16 @@ namespace GakumasPilotBridge
             v.Tower = model.TowerId;
             var items = list.ItemModels;
             var rows = new List<object>();
-            var targets = new HashSet<int>();
+            var targets = new Dictionary<int, int>();
             for (int i = 0; i < items.Count; i++)
             {
                 var row = items[i];
                 var layer = row?.Layer;
                 if (layer == null || row.Character?.Id != v.Character
                     || model.GetLayer(layer.Number)?.ClearRank != layer.ClearRank) return;
-                bool available = !row.IsLocked && row.CanStart && layer.ClearRank == 0;
+                bool available = !row.IsLocked && row.CanStart && layer.ClearRank is >= 0 and < 3;
                 rows.Add(new { floor = layer.Number, clearRank = layer.ClearRank, available });
-                if (available) targets.Add(layer.Number);
+                if (available) targets.Add(layer.Number, layer.ClearRank);
             }
             v.Phase = "stage";
             var end = stage._param?.TryCast<TowerStageTransitionParam>()?.TowerEndData;
@@ -184,7 +186,8 @@ namespace GakumasPilotBridge
             v.Input = p =>
             {
                 int number = Int(p, "number");
-                if (Str(p, "op") != "open" || !targets.Contains(number) || TowerUtility.IsProgressTower())
+                if (Str(p, "op") != "open" || !targets.TryGetValue(number, out var rank)
+                    || rank != Int(p, "expectedClearRank") || TowerUtility.IsProgressTower())
                     return Blocked("tower floor unavailable or unfinished exam");
                 stage.MoveToStageAsync(number, PresenterUtil.GetCt(stage));
                 return Requested("tower floor selected");
@@ -218,7 +221,8 @@ namespace GakumasPilotBridge
             v.Tower = model.TowerId;
             v.Floor = model.LayerNumber;
             if (model.Character?.Id != v.Character || model.Layer?.Number != v.Floor
-                || model.Layer.ClearRank != 0 || v.Floor <= 0) return;
+                || model.Layer.ClearRank is < 0 or >= 3 || v.Floor <= 0) return;
+            v.BattleClearRank = model.Layer.ClearRank;
             if (layer != null)
             {
                 // The game asks permission to replace the current formation before

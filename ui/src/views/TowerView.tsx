@@ -8,7 +8,7 @@ type Progress = { characterId: string; total?: number; completed?: number; stars
 type Row = Progress & {
   phase: string; reason?: string; floor?: number; turn?: number; turns?: number;
   attempts: number; cleared: number; liveScore?: number; score?: number;
-  prediction?: { expectedScore: number; opponentScore: number; predictedWin: boolean };
+  prediction?: { expectedScore: number; opponentScore: number; targetStars: number };
 };
 type Batch = { characterId: string; results: Row[]; attempts: number; cleared: number; reason?: string };
 export type TowerRun = {
@@ -23,7 +23,7 @@ const labels: Record<string, string> = {
   selecting: "选人中", preparing: "自动组卡", starting: "进入考试", exam: "考试中",
   settling: "结算中", retiring: "弃考中", retired: "已弃考", defeat: "未通过",
   already_attempted: "今日已挑战", locked: "楼层未解锁", unavailable: "暂不可选",
-  complete: "已登顶", limit: "达到上限", finished: "已完成",
+  complete: "全层满星", limit: "达到上限", finished: "已完成",
 };
 const input = "w-full rounded-lg border border-white/10 bg-black/25 px-3 py-2.5 text-[13px] text-zinc-100 outline-none focus:border-rose-400/60 disabled:opacity-60";
 const nameOf = (label: string) => label.replace(/\s*\([a-z]+\)$/, "");
@@ -76,7 +76,8 @@ export function TowerView({ manifest, status, busy, run, onRun, notify }: Props)
   const progress = (id: string) => {
     const observed = outcomes.get(id);
     const account = rows.find(r => r.characterId === id);
-    return observed?.total != null && (running || !account || observed.completed! >= account.completed!)
+    return observed?.total != null && (running || !account || observed.completed! > account.completed!
+      || (observed.completed === account.completed && (observed.stars ?? 0) >= (account.stars ?? 0)))
       ? observed : account;
   };
   const known = characters.map(c => progress(c.value)).filter((r): r is Progress => !!r?.total && r.completed != null);
@@ -170,7 +171,7 @@ export function TowerView({ manifest, status, busy, run, onRun, notify }: Props)
           {[
             ["当前得分", number(current.liveScore ?? current.score)],
             ["开局预估", number(current.prediction.expectedScore)],
-            ["一星对手", number(current.prediction.opponentScore)],
+            [`${current.prediction.targetStars} 星对手`, number(current.prediction.opponentScore)],
           ].map(([title, value]) => <div key={title} className="pl-4 first:pl-0">
             <div className="text-xs text-zinc-400">{title}</div>
             <div className="mt-1 font-mono text-lg font-semibold">{value}</div>
@@ -191,7 +192,7 @@ export function TowerView({ manifest, status, busy, run, onRun, notify }: Props)
             const row = isAll ? aggregate : progress(c.value);
             const outcome = outcomes.get(c.value);
             const selectedRow = c.value === target;
-            const done = !!row?.total && row.completed === row.total && (!isAll || known.length === characters.length);
+            const done = !!row?.total && row.stars === row.total * 3 && (!isAll || known.length === characters.length);
             const state = outcome?.reason ?? outcome?.phase;
             return <button key={c.value} disabled={locked}
               onClick={() => update("characterId", selectedRow ? "" : c.value)} aria-pressed={selectedRow}
@@ -202,7 +203,7 @@ export function TowerView({ manifest, status, busy, run, onRun, notify }: Props)
                   {selectedRow && <Check size={14} />}{nameOf(c.label)}
                 </span>
                 {state ? <span className={state === "defeat" || state === "retired" ? "text-amber-300" : "text-rose-200"}>{labels[state] ?? state}</span>
-                  : done ? <Crown size={13} className="text-emerald-400" aria-label="已登顶" /> : null}
+                  : done ? <Crown size={13} className="text-emerald-400" aria-label="全层满星" /> : null}
                 {connected && userId && <span className="ml-auto text-zinc-300">
                   {row?.completed != null && row.total != null ? `${row.completed}/${row.total} 层` : "—"}
                 </span>}
@@ -223,7 +224,8 @@ export function TowerView({ manifest, status, busy, run, onRun, notify }: Props)
           </button>} />
         <div className="space-y-3 p-4 xl:p-5">
           {configError && <p role="alert" className="text-xs text-amber-300">{configError}</p>}
-          {all && <p className="text-xs leading-relaxed text-rose-200">按列表顺序挑战。到顶、未通过、已弃考或今日已尝试时切换角色。</p>}
+          <p className="text-xs leading-relaxed text-rose-200">从最低的未满 3 星楼层开始，跳过今天已挑战的楼层。
+            {all && "该角色无可挑战楼层、未通过或弃考时，按列表顺序换人。"}</p>
           <fieldset disabled={locked} className="min-w-0 space-y-3">
             {numbers.map(f => <label className="block space-y-1.5 text-xs text-zinc-300" key={f.key}>
               <span className="block">{f.label}</span>
@@ -263,7 +265,7 @@ export function TowerView({ manifest, status, busy, run, onRun, notify }: Props)
         {detail && (detail.score != null || detail.prediction) && <div className="mt-2 space-y-1 text-xs text-zinc-400">
           {batch.characterId === "all" && <p>{label(detail.characterId)}</p>}
           {detail.score != null && <p>最后得分 {number(detail.score)}</p>}
-          {detail.prediction && <p>开局预估 {number(detail.prediction.expectedScore)} · 一星对手 {number(detail.prediction.opponentScore)}</p>}
+          {detail.prediction && <p>开局预估 {number(detail.prediction.expectedScore)} · {detail.prediction.targetStars} 星对手 {number(detail.prediction.opponentScore)}</p>}
         </div>}
       </Card>}
     </div>
