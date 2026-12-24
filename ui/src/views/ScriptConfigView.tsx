@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import { api, ConfigFieldSchema, ScriptManifest } from "../api";
 import { Badge, Card, CardHeader, SwitchRow } from "../components/ui";
+import { effortError, SolverEffort, solverFields } from "../components/SolverEffort";
 
 interface ScriptConfigViewProps {
   manifests: ScriptManifest[];
@@ -60,6 +61,7 @@ export function ScriptConfigView({
   const active = configurable.find((m) => m.relPath === selectedRel) ?? configurable[0];
   const page = active?.id === "daily.shop" || active?.id === "daily.contest" ||
     active?.id === "produce.run" || active?.id === "events.tower" ? active.id : null;
+  const solver = page === "produce.run" || page === "events.tower" ? solverFields(active.configSchema) : undefined;
   const [values, setValues] = useState<Values>({});
   const [saved, setSaved] = useState<Values | null>(null);
   const [json, setJson] = useState<string | null>(null);
@@ -96,6 +98,7 @@ export function ScriptConfigView({
     function saveShortcut(e: KeyboardEvent) {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
         e.preventDefault();
+        if (document.querySelector("dialog[open]")) return;
         if (dirty && !saving) form.current?.requestSubmit();
       }
     }
@@ -109,6 +112,11 @@ export function ScriptConfigView({
       const parsed = JSON.parse(json);
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
         setJsonError("请输入一个 JSON 对象。");
+        return null;
+      }
+      const error = effortError(solver, parsed);
+      if (error) {
+        setJsonError(error);
         return null;
       }
       return parsed as Values;
@@ -135,6 +143,8 @@ export function ScriptConfigView({
     if (reset && !window.confirm("将立即覆盖「" + active.name + "」的已保存设置和当前修改。确定恢复默认值？")) return;
     const next = reset ? active.configDefaults : parseDraft();
     if (!next) return;
+    const error = effortError(solver, next);
+    if (error) return notify(error, "error");
     setSaving(true);
     try {
       if (reset) {
@@ -157,6 +167,12 @@ export function ScriptConfigView({
 
   const renderField = (field: ConfigFieldSchema) => {
     const { key, label, description, type, options } = field;
+    if (solver && field === solver.effort) {
+      return <div key={key} className="py-3">
+        <SolverEffort fields={solver} values={values} scope={page === "events.tower" ? "tower" : "produce"}
+          disabled={saving} onChange={patch => setValues(prev => ({ ...prev, ...patch }))} />
+      </div>;
+    }
     const val = values[key] ?? field.default;
     const update = (next: unknown) => setValues((prev) => ({ ...prev, [key]: next }));
     const heading = (
@@ -281,8 +297,9 @@ export function ScriptConfigView({
   // New configurations use the step picker. Surface the legacy override only if
   // it is active, so users can see and turn off a forced draw in older settings.
   const fields = active.configSchema.filter(field =>
-    active.id !== "daily.run_all" || field.key !== "runCapsule" || values.runCapsule === true ||
-    saved?.runCapsule === true);
+    !(solver?.effort && field === solver.budget) &&
+    (active.id !== "daily.run_all" || field.key !== "runCapsule" || values.runCapsule === true ||
+    saved?.runCapsule === true));
   const sections = groupBy(fields, (field) => field.section || "基本设置");
   return (
     <div className="grid h-full grid-cols-[minmax(12rem,23%)_minmax(0,1fr)] gap-4">

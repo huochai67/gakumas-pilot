@@ -8,6 +8,7 @@ export interface ProduceSettings {
   targetIdolCardId?: string;
   autoSelectSupportCards?: boolean;
   autoSelectMemoryCards?: boolean;
+  solverEffort?: string;
   solverBudgetMs?: number;
 }
 

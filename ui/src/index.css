@@ -28,6 +28,44 @@
   background: #0a0e16;
 }
 
+/* Match the native drag endpoints to the first and last effort markers. */
+.effort-range,
+.effort-range::-webkit-slider-thumb {
+  appearance: none;
+}
+.effort-range::-webkit-slider-thumb {
+  width: 16px;
+  height: 24px;
+}
+.effort-track {
+  position: relative;
+  flex: 1;
+  height: 8px;
+}
+.effort-track > span {
+  position: absolute;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: #10162299;
+}
+.effort-track > span[data-muted] {
+  background: #898990;
+}
+.effort-track > span[data-selected] {
+  width: 18px;
+  height: 18px;
+  border: 3px solid white;
+  background: currentColor;
+  box-shadow: 0 0 0 2px #131822, 0 0 0 5px color-mix(in srgb, currentColor 20%, transparent);
+}
+.effort-range:focus-visible + .effort-track [data-thumb] {
+  outline: 2px solid white;
+  outline-offset: 4px;
+}
+
 /* Custom thin dark scrollbars */
 * {
   scrollbar-width: thin;

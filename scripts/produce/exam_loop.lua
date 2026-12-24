@@ -2,6 +2,7 @@
 -- Can be run standalone via `gkpilot run produce/exam_loop.lua` or invoked from `run_produce.lua`.
 
 local config = require("produce.config")
+local effort = require("lib.solver_effort")
 local observations = require("produce.observations")
 local ui = require("lib.ui")
 
@@ -54,11 +55,8 @@ function M.build_solve_opts(ex, cfg, args)
         use_drinks = args.useDrinks == true
     end
 
-    local opts = {
-        mode = "open-gnrpa",
-        budgetMs = tonumber(cfg.solverBudgetMs) or 350,
-        useDrinks = use_drinks,
-    }
+    local opts = effort.options(cfg, phase, args)
+    opts.useDrinks = use_drinks
     if target_score then
         opts.targetScore = target_score
     end
@@ -205,7 +203,9 @@ function M.run(ctx)
     if standalone then trace:start("exam", cfg, args) end
 
     pilot.solver.exam_session_reset()
-    pilot.log(string.format("[exam] starting Open-GNRPA (budget=%dms)", cfg.solverBudgetMs))
+    local setting = cfg.solverBudgetMs > 0 and ("budget=" .. cfg.solverBudgetMs .. "ms")
+        or ("effort=" .. cfg.solverEffort)
+    pilot.log("[exam] starting Open-GNRPA (" .. setting .. ")")
 
     local actionsTaken = 0
     local idleTicks = 0

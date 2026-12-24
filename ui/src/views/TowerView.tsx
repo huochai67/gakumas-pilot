@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Check, Crown, Flag, Layers3, Play, RefreshCw, Save, SlidersHorizontal, Star, Users } from "lucide-react";
 import { api, type RunStatusDto, type ScriptManifest, type TaskViewProps } from "../api";
 import { Badge, Card, CardHeader, SwitchRow } from "../components/ui";
+import { effortError, SolverEffort, solverFields } from "../components/SolverEffort";
 
 type Progress = { characterId: string; total?: number; completed?: number; stars?: number };
 type Row = Progress & {
@@ -86,7 +87,9 @@ export function TowerView({ manifest, status, busy, run, onRun, notify }: Props)
     stars: known.every(r => r.stars != null) ? known.reduce((sum, r) => sum + r.stars!, 0) : undefined,
   } : undefined;
   const hero = focus && focus !== "all" ? progress(focus) : aggregate;
-  const numbers = settings.filter(f => f.type === "integer");
+  const fields = solverFields(settings);
+  const numbers = settings.filter(f => f.type === "integer" && f !== fields?.budget);
+  const badEffort = form && effortError(fields, form);
   const toggle = settings.find(f => f.key === "autoRetire");
   const invalid = numbers.find(f => {
     const v = form?.[f.key];
@@ -134,7 +137,7 @@ export function TowerView({ manifest, status, busy, run, onRun, notify }: Props)
   }, [connected, userId, refresh, running, status?.state.screenState]);
 
   async function save() {
-    if (!form || saving || invalid) return;
+    if (!form || saving || invalid || badEffort) return;
     setSaving(true);
     try {
       await api.saveScriptConfig(manifest.configNamespace, form);
@@ -214,11 +217,11 @@ export function TowerView({ manifest, status, busy, run, onRun, notify }: Props)
     <div className="space-y-4 min-[960px]:sticky min-[960px]:top-0">
       <Card>
         <CardHeader title="挑战设置" icon={<SlidersHorizontal size={16} />} action={
-          <button onClick={save} disabled={locked || !!invalid || !changed}
+          <button onClick={save} disabled={locked || !!invalid || !!badEffort || !changed}
             className="flex items-center gap-1.5 text-xs text-zinc-300 enabled:hover:text-white disabled:opacity-40">
             <Save size={14} />{saving ? "保存中…" : "保存配置"}
           </button>} />
-        <div className="space-y-3 p-5">
+        <div className="space-y-3 p-4 xl:p-5">
           {configError && <p role="alert" className="text-xs text-amber-300">{configError}</p>}
           {all && <p className="text-xs leading-relaxed text-rose-200">按列表顺序挑战。到顶、未通过、已弃考或今日已尝试时切换角色。</p>}
           <fieldset disabled={locked} className="min-w-0 space-y-3">
@@ -232,6 +235,8 @@ export function TowerView({ manifest, status, busy, run, onRun, notify }: Props)
                 请输入{f.max == null ? `不小于 ${f.min}` : `${f.min} 至 ${f.max}`} 的整数。
               </span>}
             </label>)}
+            {fields && form && <SolverEffort fields={fields} values={form} scope="tower"
+              disabled={locked} busy={running} onChange={patch => setForm(prev => ({ ...prev, ...patch }))} />}
             <div className="border-y border-white/[0.07]">
               <SwitchRow label={toggle.label} description={toggle.description ?? undefined}
                 checked={form?.autoRetire === true} onChange={v => update(toggle.key, v)} />
@@ -243,7 +248,7 @@ export function TowerView({ manifest, status, busy, run, onRun, notify }: Props)
               {changed && <p>未保存的修改仅本次有效。</p>}
               <p className="text-amber-200">自动组卡会替换当前编队，原编队不会保留。</p>
             </div>
-            <button disabled={!connected || locked || !validTarget || !!invalid}
+            <button disabled={!connected || locked || !validTarget || !!invalid || !!badEffort}
               onClick={() => onRun(manifest.relPath, form)}
               className="flex w-full items-center justify-center gap-2 rounded-xl bg-rose-600 py-3 text-sm font-semibold text-white transition enabled:hover:bg-rose-500 disabled:cursor-not-allowed disabled:opacity-40">
               <Play size={15} fill="currentColor" />{validTarget ? `开始爬塔 · ${label(selected)}` : "请先选择角色"}

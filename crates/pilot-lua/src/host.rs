@@ -239,7 +239,7 @@ impl LuaRunner {
         let logs = Arc::new(Mutex::new(Vec::new()));
         let lua = self.local_vm(Arc::clone(&logs))?;
         let pilot: Table = lua.globals().get("pilot").map_err(map_lua_err)?;
-        pilot.set("solver", contest_solver(&lua, &self.engine, true).map_err(map_lua_err)?)
+        pilot.set("solver", shared_solvers(&lua, &self.engine, true).map_err(map_lua_err)?)
             .map_err(map_lua_err)?;
         lua.globals().set("snapshot", lua.to_value(snapshot).map_err(map_lua_err)?)
             .map_err(map_lua_err)?;
@@ -376,8 +376,16 @@ fn configure_package_path(lua: &Lua, scripts_dir: &Path) -> LuaResult<()> {
 
 // Offline-safe pure solvers. No read/action callbacks, live session state,
 // or bridge lookup is needed to simulate a captured snapshot or evaluate loadouts.
-fn contest_solver(lua: &Lua, engine: &Arc<PilotEngine>, offline: bool) -> LuaResult<Table> {
+fn shared_solvers(lua: &Lua, engine: &Arc<PilotEngine>, offline: bool) -> LuaResult<Table> {
     let solver = lua.create_table()?;
+    {
+        let engine = Arc::clone(engine);
+        solver.set("effort_estimate", lua.create_function(move |lua, req: Table| {
+            let effort = lua.from_value(req.get("effort")?)?;
+            let phase = lua.from_value(req.get("effortPhase")?)?;
+            lua.to_value(&engine.effort_estimate(effort, phase))
+        })?)?;
+    }
     {
         let engine = Arc::clone(engine);
         solver.set("contest_simulate", lua.create_async_function(move |lua, req: Table| {
@@ -759,7 +767,7 @@ fn build_pilot_module(
     m.set("act", bridge_methods(lua, &engine, actions, 12_000, approval)?)?;
 
     // Only the live module exposes the stateful exam and deck helpers.
-    let solver_tbl = contest_solver(lua, &engine, false)?;
+    let solver_tbl = shared_solvers(lua, &engine, false)?;
     {
         let eng = Arc::clone(&engine);
         solver_tbl.set(
@@ -1782,7 +1790,7 @@ return M
         let run_id = engine.tracer().current_run_id();
         {
             let lua = runner.local_vm(Arc::new(Mutex::new(Vec::new()))).unwrap();
-            let solver = contest_solver(&lua, &engine, true).unwrap();
+            let solver = shared_solvers(&lua, &engine, true).unwrap();
             lua.globals().set("solver", solver).unwrap();
             let stop = Arc::clone(&engine);
             lua.globals().set("stop", lua.create_function(move |_, ()| {

@@ -18,8 +18,8 @@ use crate::error::{PilotError, PilotResult};
 use crate::guard::{ActionRequest, SafetyGuard};
 use crate::master::{MasterDump, MasterManager, MasterMeta};
 use crate::solver::{
-    validate_live_exam_step_options, ExamSolveRequest, ExamSolveResult, LiveExamStepOptions,
-    SolverService,
+    validate_live_exam_step_options, Effort, EffortEstimate, EffortPhase, ExamSolveRequest,
+    ExamSolveResult, LiveExamStepOptions, SolverService,
 };
 use crate::state::StateStore;
 use crate::trace::TraceRecorder;
@@ -120,7 +120,7 @@ impl PilotEngine {
         handoff_mode: HandoffMode,
     ) -> PilotResult<Arc<Self>> {
         let master = Arc::new(MasterManager::new(&config.master_pack_path));
-        let solver = SolverService::new(Arc::clone(&master));
+        let solver = SolverService::with_data_dir(Arc::clone(&master), &config.data_dir);
         let tracer = Arc::new(TraceRecorder::new(&config.runs_dir)?);
         let guard = SafetyGuard::new(config.safety.clone());
         let (handoff_tx, _) = broadcast::channel(32);
@@ -808,6 +808,11 @@ impl PilotEngine {
         self.solver.exam_session_summary()
     }
 
+    /// Read-only estimate for the next fresh plan. Does not start a search or a session.
+    pub fn effort_estimate(&self, effort: Effort, phase: EffortPhase) -> EffortEstimate {
+        self.solver.effort_estimate(effort, phase)
+    }
+
     /// Check the local rules before committing to a run that requires native search.
     pub async fn require_master(&self) -> PilotResult<()> {
         self.ensure_master_loaded().await?;
@@ -834,6 +839,10 @@ impl PilotEngine {
         opts: LiveExamStepOptions,
     ) -> PilotResult<ExamSolveResult> {
         validate_live_exam_step_options(&opts)?;
+        let cancel = self.running_task.lock().unwrap().as_ref().map(|t| Arc::clone(&t.cancelled));
+        if cancel.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err(PilotError::Cancelled);
+        }
 
         let turn = exam_state
             .get("currentTurn")
@@ -848,14 +857,18 @@ impl PilotEngine {
 
         if opts.reset_session { self.tracer.reset_exam_capture(); }
         let solved = if self.ensure_master_loaded().await.is_ok() && self.master.is_loaded() {
-            self.solver.step_live_exam(exam_state.clone(), opts.clone()).await
-                .map_err(|err| err.to_string())
+            self.solver.step_live_exam_in_task(exam_state.clone(), opts.clone(), cancel.clone()).await
         } else {
-            Err("master.gkmp not loaded".to_string())
+            Err(PilotError::Master("master.gkmp not loaded".into()))
         };
+        if cancel.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err(PilotError::Cancelled);
+        }
         let res = match solved {
             Ok(res) => res,
-            Err(reason) => {
+            Err(PilotError::Cancelled) => return Err(PilotError::Cancelled),
+            Err(error) => {
+                let reason = error.to_string();
                 warn!("exam solver fallback on turn {turn}: {reason}");
                 let fallback = self.fallback_exam_decision(&exam_state, select_active, &reason).await;
                 self.solver.record_fallback_decision(turn, fallback.action.clone(), &fallback.source, &reason);
@@ -911,7 +924,14 @@ impl PilotEngine {
             "expectedScore": res.expected_score,
             "expectedStamina": res.raw.get("stamina").or_else(|| res.raw.get("expectedStamina")),
         });
-        match self.tracer.capture_solver(&exam_state, &opts, &res, &self.master.meta()) {
+        // Record the budget actually passed to the open solver. Keep the original
+        // request intact until the blind fallback has finished.
+        let mut recorded = opts;
+        if let Some(ms) = res.raw.pointer("/effortEstimate/budgetMs").and_then(Value::as_u64) {
+            recorded.budget_ms = ms;
+            params["effortEstimate"] = res.raw["effortEstimate"].clone();
+        }
+        match self.tracer.capture_solver(&exam_state, &recorded, &res, &self.master.meta()) {
             Ok(fields) => params.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone()),
             Err(e) => warn!("exam capture failed: {e}"),
         }

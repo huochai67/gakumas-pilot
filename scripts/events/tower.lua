@@ -1,5 +1,6 @@
 local pilot = require("pilot")
 local nav = require("lib.nav")
+local effort = require("lib.solver_effort")
 local ui = require("lib.ui")
 local characters = require("lib.characters")("", "请选择角色")
 table.insert(characters, 2, { value = "all", label = "全角色" })
@@ -15,8 +16,8 @@ local M = {
       default = 0, min = 0, step = 1 },
     { key = "autoRetire", type = "boolean", label = "首回合预计无法通关时自动弃考", default = false,
       description = "预测可能有误。弃考会清除本场进度，当天不再挑战该层。全角色模式会继续下一位。" },
-    { key = "solverBudgetMs", type = "integer", label = "求解时间预算 (ms)",
-      default = 1500, min = 50, max = 30000, step = 50 },
+    effort.preference,
+    effort.budget,
   },
 }
 
@@ -221,9 +222,7 @@ end
 
 local function solve(task, s, opening)
   local ex = s.data
-  local decision = pilot.solver.exam_session_step(ex, {
-    mode = "open-gnrpa", budgetMs = task.budgetMs, useDrinks = false,
-  })
+  local decision = pilot.solver.exam_session_step(ex, task.solveOpts)
   assert(decision.mode == "open-gnrpa", "Open-GNRPA 求解失败，已停止："
     .. tostring(decision.raw and decision.raw.fallbackReason or decision.source))
   if opening then
@@ -456,8 +455,8 @@ function M.run(ctx)
   assert(#queue > 0, "请先在「偶像之路」选择挑战角色")
   local limit = integer(cfg.maxFloors)
   assert(limit and limit >= 0, "单次最多挑战层数须为非负整数")
-  local budget = integer(cfg.solverBudgetMs)
-  assert(budget and budget >= 50 and budget <= 30000, "求解时间预算须为 50 至 30000 的整数")
+  local solveOpts = effort.options(cfg, "tower", ctx and ctx.args)
+  solveOpts.useDrinks = false
   assert(cfg.autoRetire ~= true or pilot.tower_retire_allowed == true,
     "本次未授权自动弃考，请在新版桌面端确认，或使用 CLI 的 --confirm-danger")
 
@@ -467,7 +466,7 @@ function M.run(ctx)
   for index, chosen in ipairs(queue) do
     local row = { characterId = chosen.value, cleared = 0, attempts = 0, ok = true }
     batch.results[index] = row
-    local task = { characterId = chosen.value, budgetMs = budget, autoRetire = cfg.autoRetire == true,
+    local task = { characterId = chosen.value, solveOpts = solveOpts, autoRetire = cfg.autoRetire == true,
       day = day, summary = row, batch = batch }
     report(task, "selecting")
     local stage = enter_tower(task)

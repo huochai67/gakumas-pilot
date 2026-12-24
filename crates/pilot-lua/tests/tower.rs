@@ -24,7 +24,7 @@ async fn scenario(name: &str, code: &str) {
         local jumps, previousCharacter, homeAt = {}, nil, nil
         local cleared, floor, winUntil = 1, 0, 2
         local deck, delay, after, fault = "", 0
-        local opponents, expectedScore
+        local opponents, expectedScore, expectedEffort
         local roster, selected, reports = nil, {}, {}
         local publish = pilot.progress
         pilot.progress = function(batch)
@@ -75,7 +75,9 @@ async fn scenario(name: &str, code: &str) {
         pilot.solver.require_master = function() end
         pilot.solver.exam_session_reset = function() resets=resets+1 end
         pilot.solver.exam_session_step = function(ex, opts)
-            assert(opts.mode=="open-gnrpa" and opts.budgetMs==750 and opts.useDrinks==false and not opts.targetScore)
+            assert(opts.mode=="open-gnrpa" and opts.useDrinks==false and not opts.targetScore)
+            assert(opts.effort==expectedEffort and opts.effortPhase==(expectedEffort and "tower"))
+            assert(opts.budgetMs==(expectedEffort and 1500 or 750))
             solves=solves+1
             local action = ex.selectOverlay and {"select",{0}} or ex.hand[1] and {"play",0} or {"end"}
             return {mode=fault=="fallback" and "fallback" or opts.mode,action=action,
@@ -527,13 +529,34 @@ async fn startup_never_leaves_a_battle_or_retries_a_failed_navigation() {
 }
 
 #[tokio::test]
+async fn tower_uses_deep_by_default_and_respects_transient_effort_overrides() {
+    scenario("effort", r#"
+        expectedEffort="deep"
+        assert(tower.run({args={characterId="hski",maxFloors=1}}).cleared==1)
+        assert(solves>0 and pilot.config.read("events.tower").solverBudgetMs==0)
+
+        pilot.config.save("events.tower",{characterId="hski",maxFloors=1,solverBudgetMs=750})
+        expectedEffort, day, cleared = "fast", "next", 1
+        assert(tower.run({args={solverEffort="fast"}}).cleared==1)
+        local saved=pilot.config.read("events.tower")
+        assert(saved.solverBudgetMs==750 and saved.solverEffort=="auto")
+        expectedEffort, day, cleared = nil, "later", 1
+        assert(tower.run({}).cleared==1)
+        assert(#starts==3)
+    "#).await;
+}
+
+#[tokio::test]
 async fn validates_configuration_and_binds_the_recommended_deck() {
     scenario(
         "deck",
         r#"
         assert(not pcall(tower.run,{}) and not pcall(run,"invalid"))
-        assert(not pcall(tower.run,{args={characterId="hski",solverBudgetMs=-1}}))
-        assert(#calls==0)
+        for _,budget in ipairs({-1,1,49,50.5,30001,"500",false}) do
+            assert(not pcall(tower.run,{args={characterId="hski",solverBudgetMs=budget}}))
+        end
+        assert(not pcall(tower.run,{args={characterId="hski",solverEffort="invalid"}}))
+        assert(#calls==0 and #jumps==0)
         fault="reset"
         assert(not pcall(run) and calls[#calls]=="auto")
         phase="stage"

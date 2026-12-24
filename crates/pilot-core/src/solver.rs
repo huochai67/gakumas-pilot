@@ -1,4 +1,11 @@
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
+
+mod effort;
+use effort::Calibration;
+pub use effort::{Effort, EffortEstimate, EffortPhase};
 
 use engine_bench::policy::{decide_action, ObsTracker, PimcConfig};
 use engine_core::{
@@ -48,6 +55,12 @@ pub struct LiveExamStepOptions {
     pub mode: String,
     #[serde(default = "default_budget_ms")]
     pub budget_ms: u64,
+    /// Only a direct Open-GNRPA request can opt in. The original budget is
+    /// retained for the blind solver if the full board is unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<Effort>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_phase: Option<EffortPhase>,
     #[serde(default = "default_threads")]
     pub threads: usize,
     #[serde(default)]
@@ -65,6 +78,8 @@ impl Default for LiveExamStepOptions {
         Self {
             mode: default_mode(),
             budget_ms: default_budget_ms(),
+            effort: None,
+            effort_phase: None,
             threads: default_threads(),
             reset_session: false,
             target_score: None,
@@ -85,6 +100,12 @@ impl LiveExamStepOptions {
 /// Validates `LiveExamStepOptions` before entering solver/fallback paths so invalid option
 /// combinations fail loudly instead of being swallowed into a fallback decision.
 pub fn validate_live_exam_step_options(opts: &LiveExamStepOptions) -> PilotResult<()> {
+    if opts.effort.is_some() != opts.effort_phase.is_some() {
+        return Err(PilotError::Solver("effort and effortPhase must be supplied together".into()));
+    }
+    if opts.effort.is_some() && opts.mode != "open-gnrpa" {
+        return Err(PilotError::Solver("effort requires mode open-gnrpa".into()));
+    }
     if opts.mode == "ismcts" && opts.target_score.is_some_and(|t| t > 0) {
         return Err(PilotError::Solver(
             "mode `ismcts` does not support `targetScore`; use `open-gnrpa` or `auto`".into(),
@@ -128,6 +149,7 @@ struct ExamSessionState {
     last_use_drinks: Option<bool>,
     /// Upstream full-information Open-GNRPA session (one-shot solve + 0ms replay + drift auto-replan).
     open_session: OpenGnrpaSession,
+    effort: Option<EffortEstimate>,
     // Passive replay of the last solution, indexed by the upstream queue length.
     forecast: Vec<ForecastMove>,
     rng: u32,
@@ -144,6 +166,21 @@ struct ExamSessionState {
 }
 
 impl ExamSessionState {
+    fn open_budget(&mut self, opts: &LiveExamStepOptions, calibration: &Calibration) -> u64 {
+        let (Some(effort), Some(phase)) = (opts.effort, opts.effort_phase) else {
+            self.effort = None;
+            return opts.budget_ms.max(50);
+        };
+        // Raising the budget invalidates an otherwise replayable upstream plan.
+        // Use new throughput samples only after reset or an explicit change.
+        let threads = opts.threads.clamp(1, 32);
+        let estimate = self.effort
+            .filter(|q| q.effort == effort && q.phase == phase && q.threads == threads)
+            .unwrap_or_else(|| calibration.estimate(effort, phase, threads));
+        self.effort = Some(estimate);
+        estimate.budget_ms
+    }
+
     fn reset(&mut self) {
         *self = Self {
             rng: PUBLIC_TAPE_START,
@@ -197,14 +234,24 @@ impl ExamSessionState {
 
 /// Direct zero-FFI Rust bridge to `gakumas-engine` (`engine-core` + `engine-bench::seedlock`),
 /// with a stateful `ExamSession` that preserves `ObsTracker` & `SeedTracker` across turns.
+#[derive(Clone)]
 pub struct SolverService {
     master: Arc<MasterManager>,
     session: Arc<Mutex<ExamSessionState>>,
     summary: Arc<Mutex<ExamSessionSummary>>,
+    calibration: Arc<Calibration>,
 }
 
 impl SolverService {
     pub fn new(master: Arc<MasterManager>) -> Self {
+        Self::with_calibration(master, Calibration::default())
+    }
+
+    pub(crate) fn with_data_dir(master: Arc<MasterManager>, dir: &std::path::Path) -> Self {
+        Self::with_calibration(master, Calibration::load(dir))
+    }
+
+    fn with_calibration(master: Arc<MasterManager>, calibration: Calibration) -> Self {
         let mut init = ExamSessionState::default();
         init.reset();
         let init_summary = init.summary();
@@ -212,7 +259,12 @@ impl SolverService {
             master,
             session: Arc::new(Mutex::new(init)),
             summary: Arc::new(Mutex::new(init_summary)),
+            calibration: Arc::new(calibration),
         }
+    }
+
+    pub fn effort_estimate(&self, effort: Effort, phase: EffortPhase) -> EffortEstimate {
+        self.calibration.estimate(effort, phase, default_threads())
     }
 
     pub fn reset_exam_session(&self) {
@@ -260,11 +312,18 @@ impl SolverService {
         exam_state: Value,
         opts: LiveExamStepOptions,
     ) -> PilotResult<ExamSolveResult> {
-        let master_mgr = Arc::clone(&self.master);
-        let session = Arc::clone(&self.session);
-        let summary = Arc::clone(&self.summary);
+        self.step_live_exam_in_task(exam_state, opts, None).await
+    }
+
+    pub(crate) async fn step_live_exam_in_task(
+        &self,
+        exam_state: Value,
+        opts: LiveExamStepOptions,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> PilotResult<ExamSolveResult> {
+        let service = self.clone();
         tokio::task::spawn_blocking(move || {
-            step_live_exam_blocking(&master_mgr, &session, &summary, exam_state, opts)
+            step_live_exam_blocking(&service, exam_state, opts, cancel.as_deref())
         })
         .await
         .map_err(|e| PilotError::Solver(format!("solver task join error: {e}")))?
@@ -476,11 +535,10 @@ fn queued_expectation(sess: &ExamSessionState) -> Option<Value> {
 }
 
 fn step_live_exam_blocking(
-    master_mgr: &MasterManager,
-    session_arc: &Mutex<ExamSessionState>,
-    summary_arc: &Mutex<ExamSessionSummary>,
+    service: &SolverService,
     exam_state: Value,
     opts: LiveExamStepOptions,
+    cancel: Option<&AtomicBool>,
 ) -> PilotResult<ExamSolveResult> {
     validate_live_exam_step_options(&opts)?;
     if !exam_state
@@ -492,7 +550,7 @@ fn step_live_exam_blocking(
     }
     let use_drinks = opts.use_drinks.unwrap_or(true);
     let target_score = opts.target_score.filter(|&t| t > 0);
-    let idx = master_mgr.bench_index()?;
+    let idx = service.master.bench_index()?;
     let key = make_session_key(&exam_state);
     let current_turn = exam_state
         .get("currentTurn")
@@ -500,13 +558,17 @@ fn step_live_exam_blocking(
         .unwrap_or(1) as i32;
 
     let publish_summary = |sess: &ExamSessionState| {
-        if let Ok(mut sum) = summary_arc.lock() {
+        if let Ok(mut sum) = service.summary.lock() {
             *sum = sess.summary();
         }
     };
-    let mut sess = session_arc
+    let mut sess = service.session
         .lock()
         .map_err(|_| PilotError::Solver("exam session mutex poisoned".into()))?;
+    let cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Relaxed));
+    if cancelled() {
+        return Err(PilotError::Cancelled);
+    }
 
     let need_reset = opts.reset_session
         || sess.session_key.as_deref() != Some(key.as_str())
@@ -597,14 +659,20 @@ fn step_live_exam_blocking(
     if open_gnrpa_enabled && !select_active {
         let snap = live_exam_to_open_snapshot(&exam_state, use_drinks);
         let solve_opts = SolveOptions {
-            budget_ms: opts.budget_ms.max(50),
+            budget_ms: sess.open_budget(&opts, &service.calibration),
             threads: opts.threads.max(1),
             level: 2,
             inner_iter: 20,
             seed: sess.rng.max(1),
             objective: opts.resolve_objective(),
         };
-        match sess.open_session.step(&idx.master, &snap, &solve_opts) {
+        let decision = sess.open_session.step(&idx.master, &snap, &solve_opts);
+        if cancelled() {
+            sess.reset();
+            publish_summary(&sess);
+            return Err(PilotError::Cancelled);
+        }
+        match decision {
             Ok(mut dec) => {
                 let wire_action = dec.action.to_wire_json();
                 match validate_action_against_live(&wire_action, &exam_state, use_drinks) {
@@ -623,6 +691,10 @@ fn step_live_exam_blocking(
                             dec.raw["liveRemainingPlays"] = json!(snap.live_remaining_plays());
                         }
                         let source = dec.source.as_str().to_string();
+                        if let Some(estimate) = sess.effort {
+                            service.calibration.observe(estimate, &source, &dec.raw);
+                            dec.raw["effortEstimate"] = json!(estimate);
+                        }
                         let expected_score = dec.expected_score.map(|v| v as f64);
                         sess.step_count += 1;
                         sess.last_turn = current_turn;
@@ -1931,7 +2003,7 @@ mod tests {
         // `step_live_exam_blocking` must reject invalid options up front even without a master pack.
         let mgr = Arc::new(MasterManager::new(""));
         let svc = SolverService::new(Arc::clone(&mgr));
-        let err = step_live_exam_blocking(&mgr, &svc.session, &svc.summary, sample_live_exam(), bad)
+        let err = step_live_exam_blocking(&svc, sample_live_exam(), bad, None)
             .unwrap_err();
         assert!(err.to_string().contains("ismcts"));
     }
@@ -2090,24 +2162,28 @@ mod tests {
         });
 
         let open_res = step_live_exam_blocking(
-            &mgr,
-            &svc.session,
-            &svc.summary,
+            &svc,
             live.clone(),
             LiveExamStepOptions {
                 mode: "open-gnrpa".into(),
-                budget_ms: 150,
+                budget_ms: 777,
+                effort: Some(Effort::Fast),
+                effort_phase: Some(EffortPhase::Lesson),
                 threads: 4,
                 reset_session: true,
                 target_score: None,
                 use_drinks: Some(false),
             },
+            None,
         )
         .unwrap();
         assert_eq!(open_res.source, "open-gnrpa:plan-solve");
         assert!(open_res.seed_locked);
         assert!(open_res.expected_score.unwrap_or(0.0) > 0.0);
         assert_eq!(open_res.raw["drinksUsed"], 0);
+        assert_eq!(open_res.raw["effortEstimate"]["budgetMs"], 100);
+        assert_eq!(open_res.raw["effortEstimate"]["samples"], 0);
+        assert!(open_res.raw["steps"].as_u64().unwrap() > 0);
 
         // Verify plan queue has queued future moves and replays in 0ms when live state matches!
         let next_expected = {
@@ -2133,21 +2209,23 @@ mod tests {
                     .collect(),
             );
             let cached_res = step_live_exam_blocking(
-                &mgr,
-                &svc.session,
-                &svc.summary,
+                &svc,
                 next_live,
                 LiveExamStepOptions {
                     mode: "open-gnrpa".into(),
-                    budget_ms: 150,
+                    budget_ms: 777,
+                    effort: Some(Effort::Fast),
+                    effort_phase: Some(EffortPhase::Lesson),
                     threads: 4,
                     reset_session: false,
                     target_score: None,
                     use_drinks: Some(false),
                 },
+                None,
             )
             .unwrap();
             assert_eq!(cached_res.source, "open-gnrpa:plan-cache");
+            assert_eq!(cached_res.raw["effortEstimate"], open_res.raw["effortEstimate"]);
             assert_eq!(cached_res.elapsed_ms, 0.0);
             assert_eq!(cached_res.raw["priorExpected"]["currentTurn"], exp_turn);
             assert!(cached_res.raw["priorExpected"]["randomState"].is_number());
@@ -2162,9 +2240,7 @@ mod tests {
                 {"id": "p_card-00-act-0_002", "name": "ポーズの基本", "upgradeCount": 0, "playable": true}
             ]);
             let replan_res = step_live_exam_blocking(
-                &mgr,
-                &svc.session,
-                &svc.summary,
+                &svc,
                 drifted_live,
                 LiveExamStepOptions {
                     mode: "open-gnrpa".into(),
@@ -2173,7 +2249,9 @@ mod tests {
                     reset_session: false,
                     target_score: None,
                     use_drinks: Some(false),
+                    ..Default::default()
                 },
+                None,
             )
             .unwrap();
             assert_eq!(replan_res.source, "open-gnrpa:plan-replan");
@@ -2183,9 +2261,7 @@ mod tests {
 
         // Test TargetScore objective (min stamina consumption to reach clearBorder=25, drink-free)!
         let tgt_res = step_live_exam_blocking(
-            &mgr,
-            &svc.session,
-            &svc.summary,
+            &svc,
             live.clone(),
             LiveExamStepOptions {
                 mode: "open-gnrpa".into(),
@@ -2194,18 +2270,19 @@ mod tests {
                 reset_session: true,
                 target_score: Some(25),
                 use_drinks: Some(false),
+                ..Default::default()
             },
+            None,
         )
         .unwrap();
         assert_eq!(tgt_res.source, "open-gnrpa:plan-solve");
         assert_eq!(tgt_res.raw["targetScore"], 25);
         assert_eq!(tgt_res.raw["targetAchieved"], true);
         assert_eq!(tgt_res.raw["drinksUsed"], 0);
+        assert!(tgt_res.raw.get("effortEstimate").is_none());
 
         let sl_res = step_live_exam_blocking(
-            &mgr,
-            &svc.session,
-            &svc.summary,
+            &svc,
             live,
             LiveExamStepOptions {
                 mode: "seedlock-fast".into(),
@@ -2214,11 +2291,14 @@ mod tests {
                 reset_session: true,
                 target_score: None,
                 use_drinks: None,
+                ..Default::default()
             },
+            None,
         )
         .unwrap();
         assert!(sl_res.action.is_array());
         assert_eq!(sl_res.source, "open-gnrpa:plan-solve");
+        assert!(sl_res.raw.get("effortEstimate").is_none());
         assert!(sl_res.seed_locked);
         assert!(sl_res.expected_score.unwrap_or(0.0) > 0.0);
     }

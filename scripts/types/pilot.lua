@@ -664,7 +664,29 @@
 ---@field eliminatedArms integer
 ---@field elapsedMs number
 
+---@alias SolverEffort "fast"|"balanced"|"deep"|"max"
+---@alias EffortPhase "lesson"|"midterm"|"final"|"tower"
+
+---@class EffortEstimate
+---@field phase EffortPhase
+---@field effort SolverEffort
+---@field threads integer
+---@field budgetMs integer Estimated search time for a fresh plan, not per card.
+---@field targetSteps integer
+---@field samples integer Zero until this phase has a usable local measurement.
+
+---@class LiveExamOptions
+---@field mode? string
+---@field budgetMs? integer Fixed time without effort. With effort, reserved for blind fallback.
+---@field effort? SolverEffort Requires open-gnrpa and effortPhase. Lua resolves auto before calling.
+---@field effortPhase? EffortPhase
+---@field threads? integer
+---@field resetSession? boolean
+---@field useDrinks? boolean
+---@field targetScore? integer
+
 ---@class PilotSolver
+---@field effort_estimate fun(req: {effort: SolverEffort, effortPhase: EffortPhase}): EffortEstimate Read-only, also available offline.
 ---@field require_master fun() Raises if the local rules cannot be loaded.
 ---@field contest_simulate fun(req: ContestRequest): ContestResult
 ---@field choose_card fun(req: { state: table, offer: table, options?: table }): PilotCardChoice
@@ -673,8 +695,8 @@
 ---@field solve_exam fun(req: { mode?: string, budgetMs?: integer, threads?: integer, openingJson?: table, obs?: table, loadout?: table }): table
 ---@field exam_session_reset fun()
 ---@field exam_session_info fun(): table
----@field exam_session_step fun(examState: table, opts?: { mode?: string, budgetMs?: integer, threads?: integer, resetSession?: boolean, useDrinks?: boolean, targetScore?: integer }): table
----@field solve_live_exam fun(opts?: { mode?: string, budgetMs?: integer, threads?: integer, resetSession?: boolean }): table
+---@field exam_session_step fun(examState: table, opts?: LiveExamOptions): table
+---@field solve_live_exam fun(opts?: LiveExamOptions): table
 
 ---@class PilotTime
 ---@field monotonic_ms fun(): integer

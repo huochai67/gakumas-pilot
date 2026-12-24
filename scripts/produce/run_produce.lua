@@ -1,6 +1,7 @@
 -- End-to-End 0-LLM Produce Automation Loop (Hajime / N.I.A / H.I.F).
 -- Usage:
 --   gkpilot run produce/run_produce.lua
+--   gkpilot run produce/run_produce.lua --args '{"solverEffort":"deep"}'
 --   gkpilot run produce/run_produce.lua --args '{"solverBudgetMs":400}'
 --   gkpilot run produce/run_produce.lua --args '{"mode":"prepare"}'
 

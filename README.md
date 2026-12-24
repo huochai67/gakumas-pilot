@@ -58,6 +58,34 @@ cargo build --release --workspace
 .\target\release\gkpilot.exe export-bundle
 ```
 
+## 考试思考强度
+
+在「培育 → 考试策略」或「偶像之路 → 挑战设置」选择思考强度。培育会自动保存，爬塔只有点击「保存配置」才会改变下次的设置。两处也可以在「脚本配置」中修改。
+
+新配置默认选「自动」，课程使用快速，期中使用均衡，期末和爬塔使用深入。手动选择其余四档时，该任务的所有考试沿用同一档。**界面显示的是每次重新规划的预计时间**，已有计划可以复用时，出牌无需重新搜索。
+
+| 档位 | `solverEffort` | 目标模拟步数 | 初始预算 | 校准后的预算范围 |
+| --- | --- | ---: | ---: | ---: |
+| 快速 | `fast` | 125 万 | 100 ms | 50–400 ms |
+| 均衡 | `balanced` | 500 万 | 350 ms | 100–1,400 ms |
+| 深入 | `deep` | 2,000 万 | 1,500 ms | 350–6,000 ms |
+| 极致 | `max` | 6,000 万 | 4,500 ms | 1,000–12,000 ms |
+
+Pilot 根据本机实际搜索的模拟步数和用时估计速度，按考试阶段和线程数分别校准。缓存回放、选卡、降级、提前结束及用时异常的结果不参与校准。同一场考试保持预算稳定，新样本用于后续考试。预算限制的是求解器的搜索时间，实际步数、总耗时和得分会随局面及机器负载变化。各档沿用相同的 Open-GNRPA 搜索层级，Seedlock 使用原有参数。
+
+校准统计保存在数据目录的 `open-gnrpa-calibration.json`，不包含玩家信息和考试快照。离线预览只读取统计，不运行考试或写入配置。更新引擎或切换构建模式后将重新校准。
+
+旧配置中的正数 `solverBudgetMs` 继续生效，界面显示「自定义」。可以输入 50 至 30000 的整数毫秒，或点选任意档位恢复自动校准（`solverBudgetMs = 0`）。CLI 单次传入 `solverEffort` 可覆盖已保存的固定时间，同时传入正数 `solverBudgetMs` 时优先使用固定时间。单次参数不会改写偏好。
+
+```powershell
+# 离线预览。effort.json 的内容为 {"scope":"produce","solverEffort":"auto"}，爬塔使用 "tower"
+.\target\release\gkpilot.exe eval 'return require("lib.solver_effort").preview(snapshot)' --snapshot .\effort.json
+
+# 仅本次运行使用指定档位
+.\target\release\gkpilot.exe run produce/run_produce.lua --args '{"solverEffort":"balanced"}'
+.\target\release\gkpilot.exe run events/tower.lua --args '{"characterId":"hski","solverEffort":"deep","maxFloors":1}'
+```
+
 ## 培育轨迹与求解偏差
 
 在「培育」的开局设置中可分别开启「自动选择支援卡」和「自动选择回忆卡」，默认均关闭。游戏会用推荐编成替换对应卡组，回忆卡只用自有卡。手动步骤可在游戏中完成并进入下一页后继续。**两项都开启时，点击「开始培育」会先核对两组编成，再直接消耗 AP 开局，无需再次确认。**「仅准备阵容」始终停在开局前。需更新桥接插件和运行端，临时试用可执行 `gkpilot run produce/run_produce.lua --args '{"mode":"prepare","autoSelectSupportCards":true,"autoSelectMemoryCards":true}'`。
@@ -107,7 +135,7 @@ cargo build --release --workspace
 
 选择「全角色」按面板名单顺序轮流爬塔。每位角色连续挑战至到顶、未通过、弃考、当日已尝试或无法继续挑战，然后换下一位。不可选的角色会跳过。单次层数上限由所有角色共享，失败和弃考也计入，跳过不计入。取消、断线、目标改变或无法确认结果时停止整批任务。CLI 示例为 `gkpilot run events/tower.lua --args '{"characterId":"all","maxFloors":3}'`。
 
-脚本从第一个未通关楼层开始，每层使用游戏自带的自动组卡。**自动组卡会替换当前编队，游戏不会保留原编队。** 脚本核对组卡结果与实际装备的主副记忆后开考。Open-GNRPA 默认每次搜索 1500 毫秒。结算胜利且楼层记录已刷新后才进入下一层。未通过时结束结算并停止该角色的挑战，不点击重试。已通关的楼层不会补星。
+脚本从第一个未通关楼层开始，每层使用游戏自带的自动组卡。**自动组卡会替换当前编队，游戏不会保留原编队。** 脚本核对组卡结果与实际装备的主副记忆后开考。自动档采用「深入」强度。结算胜利且楼层记录已刷新后才进入下一层。未通过时结束结算并停止该角色的挑战，不点击重试。已通关的楼层不会补星。
 
 同一账号、角色、楼层在同一游戏日的种子固定。脚本在本地 `config/events.tower.attempts.json` 记录已提交的挑战。重启任务也会跳过当天已尝试的楼层，按游戏每日重置时间恢复。若开考后连接中断或结果不明，请手动核对当前进度。记录仅覆盖使用该配置目录发起的自动挑战。
 

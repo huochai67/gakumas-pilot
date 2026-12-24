@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Code2, Loader2, Play, RefreshCw, SlidersHorizontal, Terminal } from "lucide-react";
 import { api, type ExamSessionSummary, type LuaRunOutput, type ScriptEntry, type TaskViewProps } from "../api";
 import { Card, CardHeader } from "../components/ui";
+import { effortError, SolverEffort, solverFields } from "../components/SolverEffort";
 import { ProducePlan, type PlannerPreview } from "./ProducePlan";
 import { ProduceSetup, type ProduceCatalog, type ProduceSettings } from "./ProduceSetup";
 import { ExamBoard, OverflowDrinks, ProduceStats, examAction, type DrinkMax, type ExamState, type ProduceState } from "./ProduceTelemetry";
@@ -118,7 +119,6 @@ export function ProduceView({ manifest, connected, busy, runTask, onOpenConfig, 
   const [refreshing, setRefreshing] = useState(false);
   const [pending, setPending] = useState<Mode | "save">();
   const [last, setLast] = useState<{ mode: Mode; logs: string[] }>();
-  const [draft, setDraft] = useState<number>();
   const saving = useRef(false);
 
   const showScripts = Boolean(onOpenLua);
@@ -153,13 +153,12 @@ export function ProduceView({ manifest, connected, busy, runTask, onOpenConfig, 
 
   const { config, catalog, state, exam, sheet, preview, session, errors } = data;
   const settings = { ...manifest.configDefaults, ...config };
-  const budget = Number(settings.solverBudgetMs);
+  const fields = solverFields(manifest.configSchema);
   const locked = busy || !!pending;
-  const disabled = locked || !connected || !config;
+  const disabled = locked || !connected || !config || !!effortError(fields, settings);
   const inProgress = connected && state?.inProgress;
   const inExam = connected && exam?.active;
   const setup = !inProgress && !inExam;
-  const budgetField = manifest.configSchema.find((field) => field.key === "solverBudgetMs");
 
   async function save(changes: ProduceSettings) {
     if (saving.current || locked || !config) return;
@@ -177,14 +176,8 @@ export function ProduceView({ manifest, connected, busy, runTask, onOpenConfig, 
       notify(`保存培育配置失败：${e}`, "error");
     } finally {
       saving.current = false;
-      setDraft(undefined);
       setPending(undefined);
     }
-  }
-
-  function commitBudget() {
-    if (draft !== undefined && draft !== budget) void save({ solverBudgetMs: draft });
-    else setDraft(undefined);
   }
 
   async function run(mode: Mode) {
@@ -258,16 +251,8 @@ export function ProduceView({ manifest, connected, busy, runTask, onOpenConfig, 
               </button>
             } />
             <div className="space-y-3 p-4 text-xs text-zinc-400">
-              {budgetField && Number.isFinite(budget) && <label className="block">
-                <span className="flex items-center justify-between">
-                  每步求解时间
-                  <span className="font-mono tabular-nums text-zinc-100">{draft ?? budget} ms</span>
-                </span>
-                <input type="range" className="mt-3 w-full accent-rose-500"
-                  min={budgetField.min ?? undefined} max={budgetField.max ?? undefined} step={budgetField.step ?? undefined}
-                  disabled={locked || !config} value={draft ?? budget} onChange={(e) => setDraft(e.target.valueAsNumber)}
-                  onPointerUp={commitBudget} onKeyUp={commitBudget} onBlur={commitBudget} onPointerCancel={() => setDraft(undefined)} />
-              </label>}
+              {fields && config && <SolverEffort fields={fields} values={settings} scope="produce"
+                disabled={locked} busy={busy} onChange={save} />}
               {(inExam || session?.active || !!session?.stepCount) &&
                 <button disabled={locked} className={control} onClick={() => run("reset_session")}>{actions.reset_session}</button>}
             </div>

@@ -1,6 +1,7 @@
 -- 0-LLM Produce & Exam strategy configuration.
 -- Changes take effect on the next run.
 
+local effort = require("lib.solver_effort")
 local M = {}
 
 M.namespace = "produce.run"
@@ -19,7 +20,7 @@ M.schema = {
         label = "目标剧本组 ID",
         type = "string",
         section = "开局配置",
-        description = "在「培育 & 考试」的开局配置中选择剧本组与难度；两者留空时跟随游戏当前剧本。",
+        description = "在「培育」的开局设置中选择剧本与难度。两者留空时跟随游戏当前剧本。",
         placeholder = "留空则自动匹配…",
         default = "",
     },
@@ -46,7 +47,7 @@ M.schema = {
         label = "目标 P 偶像卡 ID",
         type = "string",
         section = "开局配置",
-        description = "连接游戏后建议在「培育 & 考试」页面直接点选已有 P 偶像卡；留空时自动选择该角色最强卡。",
+        description = "连接游戏后可在「培育」中选择已有的 P 偶像卡。留空时自动选卡。",
         placeholder = "留空则按角色自动选择最强卡…",
         default = "",
     },
@@ -74,17 +75,8 @@ M.schema = {
         description = "开启「自动选择回忆卡」时，读取自有回忆卡库存并通过 engine-deck 对比游戏推荐编成选出最优回忆卡（普通剧本 4 张 / H.I.F 本战 1 张预选回忆）；关闭或不可用时自动回退游戏默认。",
         default = true,
     },
-    {
-        key = "solverBudgetMs",
-        label = "求解时间预算 (ms)",
-        type = "integer",
-        section = "考试求解器",
-        description = "12 回合 N.I.A / H.I.F 建议 1200-1500ms 以解锁 Level 3 GNRPA。",
-        default = 350,
-        min = 50,
-        max = 30000,
-        step = 50,
-    },
+    effort.preference,
+    effort.budget,
     {
         key = "lessonUseDrinks",
         label = "课程允许使用饮料",
@@ -237,7 +229,8 @@ M.defaults = {
     autoSelectMemoryCards = false,
     useMemorySolver = true,
 
-    solverBudgetMs = 350,
+    solverEffort = effort.preference.default,
+    solverBudgetMs = effort.budget.default,
     lessonUseDrinks = false,
     midtermTargetScore = 0,
     midtermUseDrinks = false,
@@ -336,6 +329,7 @@ function M.resolve(args, produceState, saved)
             if cfg[k] ~= nil then cfg[k] = v end
         end
     end
+    cfg.solverEffort, cfg.solverBudgetMs = effort.resolve(cfg, args)
     return cfg
 end
 
