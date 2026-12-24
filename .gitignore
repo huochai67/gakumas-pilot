@@ -23,3 +23,4 @@ Directory.Build.props
 /.pilot/
 *.gkmp
 *.png
+tmp
