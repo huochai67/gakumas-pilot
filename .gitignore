@@ -24,3 +24,4 @@ Directory.Build.props
 *.gkmp
 *.png
 tmp
+/.worktree/
