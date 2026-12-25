@@ -52,7 +52,7 @@ async fn serve_request(
     let req = serde_json::from_str::<ControlRequest>(line.trim());
     drop(line);
     let resp = match req {
-        Ok(req @ ControlRequest::Contest { .. }) => {
+        Ok(req @ (ControlRequest::Contest { .. } | ControlRequest::ContestOptimizeLive { .. })) => {
             // One request per connection. EOF or a reset drops this handler,
             // its task lock and the CPU worker's owner. Never abandon writes.
             let mut sink = tokio::io::sink();

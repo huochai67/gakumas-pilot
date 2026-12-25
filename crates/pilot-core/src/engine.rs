@@ -286,15 +286,25 @@ impl PilotEngine {
         self.start_task("contest".into(), Some(request_id), true)
     }
 
-    /// Only desktop estimates carry a request ID. A late cancel is a no-op,
-    /// including when the current task is another contest or a nested solver.
+    pub fn begin_contest_optimize_task(&self, request_id: String) -> PilotResult<impl Drop + '_> {
+        self.start_task("contest_optimize".into(), Some(request_id), true)
+    }
+
+    /// Desktop contest estimates and formation optimizations carry a request ID.
+    /// A late cancel is a no-op, including when the current task is another contest
+    /// or a nested solver.
     pub fn cancel_contest(&self, request_id: &str) -> bool {
         let active = self.running_task.lock().unwrap();
         let Some(task) = active.as_ref().filter(|t| t.contest_id.as_deref() == Some(request_id)) else {
             return false;
         };
         task.cancelled.store(true, Ordering::Relaxed);
+        self.resume_notify.notify_waiters();
         true
+    }
+
+    pub(crate) fn cancel_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.resume_notify.notified()
     }
 
     pub fn request_cancel(&self) {
@@ -345,6 +355,45 @@ impl PilotEngine {
         if self.is_cancelled() {
             return Err(PilotError::Cancelled);
         }
+        self.call_raw_inner(
+            method,
+            params,
+            timeout_ms,
+            confirm_danger,
+            is_recovery_action,
+            source,
+        )
+        .await
+    }
+
+    /// Read-only bridge call allowed during post-dispatch verification even after task
+    /// cancellation has been requested, so an already-dispatched write can still be verified.
+    pub(crate) async fn call_readonly_post_cancel(
+        &self,
+        method: &str,
+        params: Value,
+        timeout_ms: u64,
+        source: &str,
+    ) -> PilotResult<Value> {
+        if !crate::guard::is_read_only_method(method) {
+            return Err(PilotError::SafetyBlocked {
+                method: method.to_string(),
+                reason: "post-cancel verification only permits read-only bridge methods".into(),
+            });
+        }
+        self.call_raw_inner(method, params, timeout_ms, false, false, source)
+            .await
+    }
+
+    async fn call_raw_inner(
+        &self,
+        method: &str,
+        params: Value,
+        timeout_ms: u64,
+        confirm_danger: bool,
+        is_recovery_action: bool,
+        source: &str,
+    ) -> PilotResult<Value> {
 
         // Planning describes *all* candidates, including unselected ones. Keep
         // it in the trace, but guard and send exactly the same action payload.
@@ -589,6 +638,7 @@ impl PilotEngine {
             "layer_changed" => ev.kind == BridgeEventKind::LayerChanged,
             "state_changed" => ev.kind == BridgeEventKind::StateChanged,
             "exam_turn_ready" => ev.kind == BridgeEventKind::ExamTurnReady,
+            "pvp_formation_applied" => ev.kind == BridgeEventKind::PvpFormationApplied,
             _ => Self::condition_satisfied(kind, expected_screen, st),
         }
     }
@@ -736,6 +786,18 @@ impl PilotEngine {
         self.contest_in_task(request).await
     }
 
+    /// Live contest formation optimization (reads live inventory and resolves pair strategies).
+    pub async fn contest_optimize_live(&self, options: Value) -> PilotResult<Value> {
+        let _task = self.begin_task("contest_optimize".into())?;
+        self.optimize_contest_in_task(None, options).await
+    }
+
+    /// Guarded live write + post-condition verification for applying a contest formation.
+    pub async fn contest_apply_formation(&self, request: Value) -> PilotResult<Value> {
+        let _task = self.begin_task("contest_apply".into())?;
+        self.apply_contest_formation_in_task(request).await
+    }
+
     /// Nested solvers share the parent task's cancellation and trace identity.
     pub async fn contest_in_task(&self, request: Value) -> PilotResult<Value> {
         let cancel = self.running_task.lock().unwrap().as_ref()
@@ -744,7 +806,20 @@ impl PilotEngine {
         if cancel.load(Ordering::Relaxed) {
             return Err(PilotError::Cancelled);
         }
-        contest::run(Arc::clone(&self.master), request, cancel).await
+        let running_slot = Arc::clone(&self.running_task);
+        let cancel_ref = Arc::clone(&cancel);
+        let progress: Arc<dyn Fn(Value) + Send + Sync> = Arc::new(move |value: Value| {
+            if let Ok(mut guard) = running_slot.lock() {
+                if let Some(task) = guard.as_mut() {
+                    if Arc::ptr_eq(&task.cancelled, &cancel_ref)
+                        && !cancel_ref.load(Ordering::Relaxed)
+                    {
+                        task.progress = Some(value);
+                    }
+                }
+            }
+        });
+        contest::run(Arc::clone(&self.master), request, cancel, Some(progress)).await
     }
 
     /// Evaluate before dispatch. No access to the exam session or the game
@@ -1099,6 +1174,27 @@ mod tests {
         assert!(!engine.cancel_contest("first"));
         engine.refresh_state().await.unwrap();
         std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancel_contest_wakes_async_waiters_for_optimize_tasks() {
+        let tmp = std::env::temp_dir().join(format!("pilot-cancel-wake-{}", uuid::Uuid::new_v4()));
+        let cfg = PilotConfig {
+            runs_dir: tmp.join("runs"),
+            master_pack_path: tmp.join("missing.gkmp"),
+            ..PilotConfig::default()
+        };
+        let engine = PilotEngine::new(cfg, Arc::new(MockBackend::new()), HandoffMode::GuiSuspend).unwrap();
+        let _task = engine.begin_contest_optimize_task("opt-1".into()).unwrap();
+        let t0 = Instant::now();
+        let (wait_res, cancelled) = tokio::join!(engine.wait_change(5_000), async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            engine.cancel_contest("opt-1")
+        });
+        assert!(cancelled);
+        assert!(matches!(wait_res, Err(PilotError::Cancelled)));
+        assert!(t0.elapsed() < Duration::from_secs(1));
+        let _ = std::fs::remove_dir_all(tmp);
     }
 
     #[tokio::test]

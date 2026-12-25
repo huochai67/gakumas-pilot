@@ -88,6 +88,7 @@ namespace GakumasPilotBridge
                 case "shop_list": return ShopBridge.ReadShopList();
                 case "exchange_items": return ShopBridge.ReadExchangeItems();
                 case "pvp_state": return PvpBridge.ReadState(Bool(p, "includeLineups"), Bool(p, "includeResult"), Bool(p, "includeMemories"));
+                case "pvp_resolve_pairs": return PvpBridge.ResolvePairs(p);
                 case "tower_state": return TowerBridge.ReadState(Str(p, "characterId"));
                 case "tower_progress": return TowerBridge.ReadProgress();
                 case "club_state": return GameReaders.ReadClubState();
@@ -103,7 +104,7 @@ namespace GakumasPilotBridge
             }
         }
 
-        private static ActionResult ExecuteAction(string method, JsonElement p)
+        private static object ExecuteAction(string method, JsonElement p)
         {
             try
             {
@@ -121,7 +122,7 @@ namespace GakumasPilotBridge
             }
         }
 
-        private static ActionResult ExecuteInput(string method, JsonElement p)
+        private static object ExecuteInput(string method, JsonElement p)
         {
             if (p.ValueKind == JsonValueKind.Object && p.TryGetProperty("expectedLayer", out var layer)
                 && (layer.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(layer.GetString())))
@@ -152,6 +153,7 @@ namespace GakumasPilotBridge
                     return ShopBridge.ExchangeEnter(Str(p, "type"), Str(p, "exchangeId"));
                 case "exchange_buy": return ShopBridge.ExchangeBuy(p);
                 case "pvp_enter": return GameActions.ScreenGoto("pvp");
+                case "pvp_apply_formation": return PvpBridge.ApplyFormation(p);
                 case "tower_action": return TowerBridge.Act(p);
                 case "pvp_auto_set": return GameActions.PvpAutoSet();
                 case "pvp_challenge":

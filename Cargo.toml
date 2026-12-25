@@ -35,6 +35,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"]
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 fastrand = "2"
+rayon = "1"
 clap = { version = "4", features = ["derive"] }
 mlua = { version = "0.10", features = ["lua54", "vendored", "async", "serialize", "send"] }
 notify = "6"

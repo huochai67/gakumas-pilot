@@ -4,6 +4,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using Campus.Common.Data;
 using Campus.Common.Proto.Client.Api;
+using Campus.Common.Proto.Client.Enums;
 using Campus.Common.Proto.Client.Master;
 using Campus.Common.Proto.Client.Transaction;
 using Campus.Common.User;
@@ -11,7 +12,9 @@ using Campus.InGame;
 using Campus.InGame.Contest;
 using Campus.InGame.Exam;
 using Campus.OutGame;
+using Cysharp.Threading.Tasks;
 using Google.Protobuf.Collections;
+using Il2CppInterop.Runtime.InteropTypes.Arrays;
 using BattleRequest = Campus.Common.Proto.Client.Common.ExamBattleAutoRequest;
 using MasterManager = Campus.Common.Master.MasterManager;
 using Phase = Campus.Common.Proto.Client.Enums.PvpRatePhaseType;
@@ -28,10 +31,405 @@ namespace GakumasPilotBridge
         internal static int Count<T>(Il2CppSystem.Collections.Generic.IReadOnlyList<T> list) =>
             list.Cast<Il2CppSystem.Collections.Generic.IReadOnlyCollection<T>>().Count;
 
+        private const long ApplyTimeoutMs = 20_000;
+        private const long PostApplySettleMs = 2_000;
+        private const int MaxResolvePairsBatch = 2048;
+
+        private sealed class PendingApply
+        {
+            internal readonly string RequestId;
+            internal readonly long DeadlineTicks;
+            internal readonly bool IsEditScreen;
+            internal readonly PvpRateTopScreenPresenter TopScreen;
+            internal readonly PvpRateUnitEditScreenPresenter EditScreen;
+            internal readonly (string mainId, string subId)[][] TargetIds;
+            internal UniTask.Awaiter Awaiter;
+            internal bool AwaiterSettled;
+            internal bool TimedOut;
+            internal long SettleDeadlineTicks;
+            internal string LastRefreshError;
+            private Il2CppSystem.Threading.CancellationTokenSource _cancelCts;
+            private Il2CppSystem.Threading.CancellationTokenSource _linkedCts;
+
+            internal PendingApply(
+                string requestId,
+                long deadlineTicks,
+                bool isEditScreen,
+                PvpRateTopScreenPresenter topScreen,
+                PvpRateUnitEditScreenPresenter editScreen,
+                (string mainId, string subId)[][] targetIds,
+                UniTask.Awaiter awaiter,
+                Il2CppSystem.Threading.CancellationTokenSource cancelCts,
+                Il2CppSystem.Threading.CancellationTokenSource linkedCts)
+            {
+                RequestId = requestId;
+                DeadlineTicks = deadlineTicks;
+                IsEditScreen = isEditScreen;
+                TopScreen = topScreen;
+                EditScreen = editScreen;
+                TargetIds = targetIds;
+                Awaiter = awaiter;
+                _cancelCts = cancelCts;
+                _linkedCts = linkedCts;
+            }
+
+            internal void TryCancel()
+            {
+                try { _cancelCts?.Cancel(); } catch { }
+            }
+
+            internal void DisposeCancellation()
+            {
+                try { _linkedCts?.Dispose(); } catch { }
+                try { _cancelCts?.Dispose(); } catch { }
+                _linkedCts = null;
+                _cancelCts = null;
+            }
+        }
+
+        private readonly struct ContestScreenContext
+        {
+            internal readonly bool IsEditScreen;
+            internal readonly PvpRateTopScreenPresenter TopScreen;
+            internal readonly PvpRateTopScreenModel TopModel;
+            internal readonly PvpRateUnitEditScreenPresenter EditScreen;
+            internal readonly PvpRateUnitEditScreenModel EditModel;
+            internal readonly ReadOnlyPvpRateUnit CurrentUnit;
+
+            internal ContestScreenContext(
+                PvpRateTopScreenPresenter topScreen,
+                PvpRateTopScreenModel topModel,
+                ReadOnlyPvpRateUnit currentUnit)
+            {
+                IsEditScreen = false;
+                TopScreen = topScreen;
+                TopModel = topModel;
+                EditScreen = null;
+                EditModel = null;
+                CurrentUnit = currentUnit;
+            }
+
+            internal ContestScreenContext(
+                PvpRateUnitEditScreenPresenter editScreen,
+                PvpRateUnitEditScreenModel editModel,
+                ReadOnlyPvpRateUnit currentUnit)
+            {
+                IsEditScreen = true;
+                TopScreen = null;
+                TopModel = null;
+                EditScreen = editScreen;
+                EditModel = editModel;
+                CurrentUnit = currentUnit;
+            }
+        }
+
+        private enum PairErrorKind
+        {
+            None,
+            InvalidInput,
+            StateError
+        }
+
+        private readonly struct ResolvedMemoryPair
+        {
+            internal readonly string MainId;
+            internal readonly string SubId;
+            internal readonly IUserMemory Main;
+            internal readonly IUserMemory Sub;
+
+            internal ResolvedMemoryPair(string mainId, string subId, IUserMemory main, IUserMemory sub)
+            {
+                MainId = mainId;
+                SubId = subId;
+                Main = main;
+                Sub = sub;
+            }
+        }
+
+        private static PendingApply pendingApply;
+
+        private static bool IsScreenObstructed() =>
+            GameReaders.DetectLoading() || Campus.Common.ScreenLayerManager.Instance?.HasActive != false;
+
+        private static void FinishApply(string requestId, bool ok, string error)
+        {
+            try
+            {
+                BridgePlugin.Server?.BroadcastEvent("pvp_formation_applied", new
+                {
+                    requestId = requestId ?? "",
+                    ok,
+                    error = ok ? (string)null : (error ?? "pvp formation update failed")
+                });
+            }
+            catch (Exception e)
+            {
+                BridgePlugin.SharedLog?.LogWarning(
+                    $"pvp_apply_formation ({requestId}): failed to broadcast completion event: {e.InnerException?.Message ?? e.Message}");
+            }
+        }
+
+        private static string TryRefreshTopScreenUi(PendingApply pending)
+        {
+            if (pending.IsEditScreen) return null;
+            var screen = pending.TopScreen;
+            if (screen == null || screen.gameObject == null || !screen.gameObject.activeInHierarchy || screen._model == null)
+                return null;
+            try
+            {
+                screen._model.UpdateCurrentUserUnit();
+                var view = screen._view;
+                if (view != null)
+                    view.UpdateUnit(screen._model);
+                return null;
+            }
+            catch (Exception e)
+            {
+                string msg = e.InnerException?.Message ?? e.Message;
+                BridgePlugin.SharedLog?.LogWarning(
+                    $"pvp_apply_formation ({pending.RequestId}): post-apply UI refresh failed: {msg}");
+                return "post-apply UI refresh failed: " + msg;
+            }
+        }
+
+        private static bool TryGetLiveAppliedUnit(PendingApply pending, out ReadOnlyPvpRateUnit unit)
+        {
+            unit = null;
+            if (pending.IsEditScreen)
+            {
+                var edit = pending.EditScreen;
+                if (edit == null || edit.gameObject == null || !edit.gameObject.activeInHierarchy)
+                    return false;
+                var raw = edit._model?.CurrentUnit?.Value;
+                if (raw == null) return false;
+                unit = new ReadOnlyPvpRateUnit(raw);
+                return true;
+            }
+
+            var top = pending.TopScreen;
+            if (top == null || top.gameObject == null || !top.gameObject.activeInHierarchy)
+                return false;
+            unit = top._model?.CurrentUnit;
+            return unit != null;
+        }
+
+        private static bool TryVerifyPostApply(PendingApply pending, out bool retryable, out string error)
+        {
+            retryable = false;
+            error = null;
+
+            if (GameReaders.GoNamedActive("ErrorSheet(Clone)"))
+            {
+                error = "error sheet active after pvp formation update";
+                return false;
+            }
+
+            if (GameReaders.DetectLoading())
+            {
+                retryable = true;
+                error = "loading overlay still active after pvp formation update";
+                return false;
+            }
+
+            if (!string.IsNullOrEmpty(pending.LastRefreshError))
+            {
+                error = pending.LastRefreshError;
+                return false;
+            }
+
+            if (!TryGetLiveAppliedUnit(pending, out var liveUnit))
+            {
+                error = "contest screen unavailable for post-apply verification";
+                return false;
+            }
+
+            if (!MatchesTargetIds(liveUnit, pending.TargetIds) || !IsCurrentUnit(liveUnit))
+            {
+                if (!pending.IsEditScreen)
+                {
+                    string retryRefreshErr = TryRefreshTopScreenUi(pending);
+                    if (retryRefreshErr != null)
+                    {
+                        pending.LastRefreshError = retryRefreshErr;
+                        error = retryRefreshErr;
+                        return false;
+                    }
+                    if (TryGetLiveAppliedUnit(pending, out liveUnit)
+                        && MatchesTargetIds(liveUnit, pending.TargetIds)
+                        && IsCurrentUnit(liveUnit))
+                    {
+                        return true;
+                    }
+                }
+
+                retryable = true;
+                error = "pvp formation post-apply verification failed: live unit does not match requested formation";
+                return false;
+            }
+
+            return true;
+        }
+
+        internal static void PollApply()
+        {
+            var pending = pendingApply;
+            if (pending == null) return;
+
+            try
+            {
+                if (!pending.AwaiterSettled)
+                {
+                    // Always check completion BEFORE timeout expiry so a task finishing
+                    // on the deadline frame is never falsely reported as timed out.
+                    if (!pending.Awaiter.IsCompleted)
+                    {
+                        if (!pending.TimedOut && Environment.TickCount64 >= pending.DeadlineTicks)
+                        {
+                            pending.TimedOut = true;
+                            pending.TryCancel();
+                            // Keep pendingApply set while draining so GetResult() is always
+                            // observed and no concurrent formation update can race this RPC.
+                            FinishApply(pending.RequestId, false, "pvp formation update timed out");
+                        }
+                        return;
+                    }
+
+                    pending.AwaiterSettled = true;
+                    try
+                    {
+                        pending.Awaiter.GetResult();
+                    }
+                    catch (Exception e)
+                    {
+                        pendingApply = null;
+                        pending.DisposeCancellation();
+                        string err = e.InnerException?.Message ?? e.Message;
+                        if (pending.TimedOut)
+                        {
+                            BridgePlugin.SharedLog?.LogWarning(
+                                $"pvp_apply_formation ({pending.RequestId}) settled with error after timeout: {err}");
+                        }
+                        else
+                        {
+                            FinishApply(pending.RequestId, false, err);
+                        }
+                        return;
+                    }
+                    finally
+                    {
+                        pending.DisposeCancellation();
+                    }
+
+                    pending.LastRefreshError = TryRefreshTopScreenUi(pending);
+                    if (pending.TimedOut)
+                    {
+                        pendingApply = null;
+                        BridgePlugin.SharedLog?.LogWarning(
+                            $"pvp_apply_formation ({pending.RequestId}) completed after timeout"
+                            + (pending.LastRefreshError != null ? $" ({pending.LastRefreshError})" : ""));
+                        return;
+                    }
+
+                    long settleCap = Environment.TickCount64 + PostApplySettleMs;
+                    pending.SettleDeadlineTicks = settleCap < pending.DeadlineTicks ? settleCap : pending.DeadlineTicks;
+                }
+
+                if (TryVerifyPostApply(pending, out bool retryable, out string verifyError))
+                {
+                    pendingApply = null;
+                    FinishApply(pending.RequestId, true, null);
+                    return;
+                }
+
+                if (retryable && Environment.TickCount64 < pending.SettleDeadlineTicks)
+                    return;
+
+                pendingApply = null;
+                FinishApply(pending.RequestId, false, verifyError);
+            }
+            catch (Exception e)
+            {
+                pendingApply = null;
+                pending.DisposeCancellation();
+                string err = e.InnerException?.Message ?? e.Message;
+                if (pending.TimedOut)
+                {
+                    BridgePlugin.SharedLog?.LogWarning(
+                        $"pvp_apply_formation ({pending.RequestId}) poll failed after timeout: {err}");
+                }
+                else
+                {
+                    FinishApply(pending.RequestId, false, err);
+                }
+            }
+        }
+
+        private static bool TryResolveContestScreen(
+            string caller,
+            Qua.UI.ScreenPresenterBase screen,
+            bool requireRivals,
+            out ContestScreenContext ctx,
+            out bool unavailable,
+            out string error)
+        {
+            ctx = default;
+            unavailable = false;
+            error = null;
+
+            if (IsScreenObstructed())
+            {
+                error = $"{caller}: wait for an unobstructed contest screen";
+                return false;
+            }
+
+            var topScreen = screen?.TryCast<PvpRateTopScreenPresenter>();
+            var topModel = topScreen?._model;
+            if (topModel != null)
+            {
+                if (topModel.IsTutorial || topModel.CurrentUnit == null
+                    || UserDataManager.PvpRateSeasonTop == null
+                    || (requireRivals && topModel.Rivals == null))
+                {
+                    error = $"{caller}: PvpRateTop screen not ready";
+                    return false;
+                }
+                ctx = new ContestScreenContext(topScreen, topModel, topModel.CurrentUnit);
+                return true;
+            }
+
+            var editScreen = screen?.TryCast<PvpRateUnitEditScreenPresenter>();
+            var editModel = editScreen?._model;
+            if (editModel != null)
+            {
+                var rawEditUnit = editModel.CurrentUnit?.Value;
+                if (editModel.IsTutorial || rawEditUnit == null)
+                {
+                    error = $"{caller}: PvpRateUnitEdit screen not ready";
+                    return false;
+                }
+                // Off-season preparation edits target the next season (PvpRateUnitEditScreenView.ToggleNextSeason),
+                // whose rules cannot be proven identical to UserDataManager.PvpRateConfig from interop metadata.
+                if (editModel.IsPrepare)
+                {
+                    error = $"{caller}: off-season preparation unit edit is not supported";
+                    return false;
+                }
+                ctx = new ContestScreenContext(editScreen, editModel, new ReadOnlyPvpRateUnit(rawEditUnit));
+                return true;
+            }
+
+            unavailable = true;
+            error = $"{caller}: open PvpRateTop or PvpRateUnitEdit screen";
+            return false;
+        }
+
         internal static object ReadState(bool includeLineups, bool includeResult, bool includeMemories)
         {
             if (includeMemories && !includeLineups)
                 throw new ArgumentException("pvp_state: includeMemories requires includeLineups");
+            if (includeResult && includeLineups)
+                throw new ArgumentException("pvp_state: select lineups or result, not both");
+
             var screen = GameReaders.TopScreen();
             var model = screen?.TryCast<PvpRateTopScreenPresenter>()?._model;
             var season = UserDataManager.PvpRateSeasonTop;
@@ -42,41 +440,555 @@ namespace GakumasPilotBridge
                 throw new InvalidOperationException("pvp_state: challenge count unavailable");
             int remainingChallenges = points?.Value ?? season?.RemainingDailyPlayCount ?? 0;
             int rank = model?.Rank ?? season?.Rank ?? 0, rate = model?.Rate ?? season?.Rate ?? 0;
-            if (includeResult)
-            {
-                if (includeLineups) throw new ArgumentException("pvp_state: select lineups or result, not both");
-                if ((screen?.TryCast<ContestHistoryResultScreenPresenter>() == null
-                        && screen?.TryCast<ContestTotalResultScreenPresenter>() == null
-                        && screen?.TryCast<ContestLogTopScreenPresenter>() == null)
-                    || GameReaders.DetectLoading() || Campus.Common.ScreenLayerManager.Instance.HasActive
-                    || !ContestManager.ExistInstance)
-                    throw new InvalidOperationException("pvp_state: open a completed contest result");
-                var data = ContestManager.Instance.ProgressData;
-                var battle = ReadResult(data);
-                return new
-                {
-                    remainingChallenges, rank, rate, rivals = Array.Empty<object>(), battle,
-                    rules = CurrentRules(data.ExamBattleAutoRequest)
-                };
-            }
 
-            var rows = model?.Rivals;
-            var rivals = new object[rows == null ? 0 : Count(rows)];
+            if (includeResult)
+                return ReadResultState(screen, remainingChallenges, rank, rate);
+
             if (!includeLineups)
-            {
-                for (int i = 0; i < rivals.Length; i++) rivals[i] = ReadRival(rows[i], null, out _);
-                return new { remainingChallenges, rank, rate, rivals };
-            }
+                return ReadSummaryState(model, remainingChallenges, rank, rate);
 
             // Covered presenters survive screen changes. Never combine their cached
             // opponents with another season's rules or a newly edited unit.
-            if (rows == null || model.CurrentUnit == null || season == null || GameReaders.DetectLoading()
-                || Campus.Common.ScreenLayerManager.Instance.HasActive)
-                throw new InvalidOperationException("pvp_state: wait for the unobstructed PvpRateTop screen");
+            if (!TryResolveContestScreen("pvp_state", screen, requireRivals: true, out var ctx, out _, out string error))
+                throw new InvalidOperationException(error);
 
-            var preview = ReadLineup(model.CurrentUnit, includeMemories, remainingChallenges);
-            for (int i = 0; i < rivals.Length; i++) rivals[i] = ReadRival(rows[i], preview, out _);
-            return new { remainingChallenges, rank, rate, preview.Grade, preview.Rules, preview.Own, rivals };
+            var preview = ReadLineup(ctx.CurrentUnit, includeMemories, remainingChallenges);
+            if (!ctx.IsEditScreen)
+            {
+                var rows = ctx.TopModel.Rivals;
+                var rivals = new object[Count(rows)];
+                for (int i = 0; i < rivals.Length; i++) rivals[i] = ReadRival(rows[i], preview, out _);
+                return new { remainingChallenges, rank, rate, preview.Grade, preview.Rules, preview.Own, rivals };
+            }
+
+            return new
+            {
+                remainingChallenges, rank, rate, preview.Grade, preview.Rules, preview.Own,
+                rivals = Array.Empty<object>()
+            };
+        }
+
+        private static object ReadResultState(Qua.UI.ScreenPresenterBase screen, int remainingChallenges, int rank, int rate)
+        {
+            if ((screen?.TryCast<ContestHistoryResultScreenPresenter>() == null
+                    && screen?.TryCast<ContestTotalResultScreenPresenter>() == null
+                    && screen?.TryCast<ContestLogTopScreenPresenter>() == null)
+                || IsScreenObstructed() || !ContestManager.ExistInstance)
+                throw new InvalidOperationException("pvp_state: open a completed contest result");
+            var data = ContestManager.Instance.ProgressData;
+            var battle = ReadResult(data);
+            return new
+            {
+                remainingChallenges, rank, rate, rivals = Array.Empty<object>(), battle,
+                rules = CurrentRules(data.ExamBattleAutoRequest)
+            };
+        }
+
+        private static object ReadSummaryState(PvpRateTopScreenModel model, int remainingChallenges, int rank, int rate)
+        {
+            var rows = model?.Rivals;
+            var rivals = new object[rows == null ? 0 : Count(rows)];
+            for (int i = 0; i < rivals.Length; i++) rivals[i] = ReadRival(rows[i], null, out _);
+            return new { remainingChallenges, rank, rate, rivals };
+        }
+
+        private static bool TryParsePairIds(
+            JsonElement item,
+            string prefix,
+            out string mainId,
+            out string subId,
+            out string error)
+        {
+            mainId = BridgeDispatch.Str(item, "mainMemoryId");
+            subId = "";
+            error = null;
+
+            if (string.IsNullOrEmpty(mainId))
+            {
+                error = $"{prefix}missing mainMemoryId";
+                return false;
+            }
+
+            if (item.TryGetProperty("subMemoryId", out var subEl) && subEl.ValueKind != JsonValueKind.Null)
+            {
+                if (subEl.ValueKind != JsonValueKind.String)
+                {
+                    error = $"{prefix}subMemoryId must be a string or null";
+                    return false;
+                }
+                subId = subEl.GetString() ?? "";
+            }
+
+            return true;
+        }
+
+        private static bool TryResolveMemoryPair(
+            JsonElement item,
+            UserMemoryCollection inventory,
+            string caller,
+            string locationPrefix,
+            out ResolvedMemoryPair pair,
+            out PairErrorKind errorKind,
+            out string error)
+        {
+            pair = default;
+            errorKind = PairErrorKind.None;
+            error = null;
+
+            if (!TryParsePairIds(item, $"{caller}: {locationPrefix}", out string mainId, out string subId, out error))
+            {
+                errorKind = PairErrorKind.InvalidInput;
+                return false;
+            }
+
+            var mainUser = inventory.FindById(mainId);
+            if (mainUser == null)
+            {
+                errorKind = PairErrorKind.StateError;
+                error = $"{caller}: main memory not found: {mainId}";
+                return false;
+            }
+            var main = mainUser.Cast<IUserMemory>();
+            if (!UserMemoryDataExtensions.HasContestInfo(main))
+            {
+                errorKind = PairErrorKind.StateError;
+                error = $"{caller}: main memory lacks contest info: {mainId}";
+                return false;
+            }
+
+            IUserMemory sub = null;
+            if (!string.IsNullOrEmpty(subId))
+            {
+                if (subId == mainId)
+                {
+                    errorKind = PairErrorKind.InvalidInput;
+                    error = $"{caller}: duplicate memory in pair: {mainId}";
+                    return false;
+                }
+                var subUser = inventory.FindById(subId);
+                if (subUser == null)
+                {
+                    errorKind = PairErrorKind.StateError;
+                    error = $"{caller}: sub memory not found: {subId}";
+                    return false;
+                }
+                sub = subUser.Cast<IUserMemory>();
+                if (!UserMemoryDataExtensions.HasContestInfo(sub))
+                {
+                    errorKind = PairErrorKind.StateError;
+                    error = $"{caller}: sub memory lacks contest info: {subId}";
+                    return false;
+                }
+                if (sub.CharacterId != main.CharacterId || sub.PlanType != main.PlanType)
+                {
+                    errorKind = PairErrorKind.InvalidInput;
+                    error = $"{caller}: incompatible pair {mainId} + {subId}";
+                    return false;
+                }
+            }
+
+            pair = new ResolvedMemoryPair(mainId, sub != null ? subId : "", main, sub);
+            return true;
+        }
+
+        // Resolve native merged-slot exam strategy and power for candidate (main, sub) pairs
+        // without mutating any game state or scanning the entire quadratic inventory product.
+        internal static object ResolvePairs(JsonElement p)
+        {
+            if (p.ValueKind != JsonValueKind.Object || !p.TryGetProperty("pairs", out var pairsEl)
+                || pairsEl.ValueKind != JsonValueKind.Array)
+                throw new ArgumentException("pvp_resolve_pairs: pairs array required");
+
+            int count = pairsEl.GetArrayLength();
+            if (count == 0 || count > MaxResolvePairsBatch)
+                throw new ArgumentException($"pvp_resolve_pairs: pairs length must be 1..{MaxResolvePairsBatch}");
+
+            var inventory = UserDataManager.UserMemoryList
+                ?? throw new InvalidOperationException("pvp_resolve_pairs: memory inventory unavailable");
+
+            var results = new List<object>(count);
+            foreach (var item in pairsEl.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Object)
+                    throw new ArgumentException("pvp_resolve_pairs: each pair must be an object");
+
+                if (!TryResolveMemoryPair(item, inventory, "pvp_resolve_pairs", "", out var pair, out var errKind, out string err))
+                {
+                    if (errKind == PairErrorKind.InvalidInput)
+                        throw new ArgumentException(err);
+                    throw new InvalidOperationException(err);
+                }
+
+                var slot = new ReadOnlyPvpRateSlot(pair.Main, pair.Sub);
+                string examEffectType = SlotExtension.GetExamEffectTypeForExam(slot.Cast<ISlot>()).ToString();
+                int power = PvpRateSlotExtension.CalcTotalPower(slot.Cast<IPvpRateSlot>());
+                results.Add(new
+                {
+                    mainMemoryId = pair.MainId,
+                    subMemoryId = pair.Sub != null ? pair.SubId : null,
+                    examEffectType,
+                    power
+                });
+            }
+            return new { pairs = results };
+        }
+
+        private static bool TryReadOptionalGuardString(JsonElement p, string key, out string value, out string error)
+        {
+            value = null;
+            error = null;
+            if (!p.TryGetProperty(key, out var el))
+                return true;
+            if (el.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(el.GetString()))
+            {
+                error = $"pvp_apply_formation: {key} must be a non-empty string";
+                return false;
+            }
+            value = el.GetString();
+            return true;
+        }
+
+        private static bool TryBuildStagePlans(PvpRateConfig config, out ProducePlanType[] stagePlans, out string error)
+        {
+            int stageCount = config.Stages.Count;
+            stagePlans = new ProducePlanType[stageCount];
+            var hasStagePlan = new bool[stageCount];
+            for (int i = 0; i < stageCount; i++)
+            {
+                var row = config.Stages[i];
+                int idx = (int)row.StageType - 1;
+                if (idx < 0 || idx >= stageCount || hasStagePlan[idx])
+                {
+                    error = "pvp_apply_formation: invalid stage rules";
+                    return false;
+                }
+                stagePlans[idx] = row.PlanType;
+                hasStagePlan[idx] = true;
+            }
+            error = null;
+            return true;
+        }
+
+        private static ActionResult TryBuildStageTeam(
+            JsonElement stageItem,
+            int stageNum,
+            ProducePlanType stagePlan,
+            int unlockedCount,
+            Il2CppSystem.Collections.Generic.IReadOnlyList<ReadOnlyPvpRateSlot> currentStageTeam,
+            UserMemoryCollection inventory,
+            HashSet<string> usedMemories,
+            HashSet<string> usedMainIdols,
+            HashSet<string> usedCharsGlobal,
+            out Il2CppReferenceArray<ReadOnlyPvpRateSlot> teamSlots,
+            out (string mainId, string subId)[] idsRow)
+        {
+            teamSlots = null;
+            idsRow = null;
+
+            if (!stageItem.TryGetProperty("slots", out var slotsEl) || slotsEl.ValueKind != JsonValueKind.Array)
+                return ActionResult.Blocked($"pvp_apply_formation: stage {stageNum} slots array required");
+
+            if (currentStageTeam == null)
+                return ActionResult.Unavailable($"pvp_apply_formation: stage {stageNum} current unit unavailable");
+
+            int rowLen = Count(currentStageTeam);
+            if (unlockedCount < 1 || rowLen < unlockedCount)
+                return ActionResult.Unavailable($"pvp_apply_formation: stage {stageNum} unlocked slot count mismatch");
+
+            int inputSlotCount = slotsEl.GetArrayLength();
+            if (inputSlotCount > unlockedCount)
+                return ActionResult.Blocked($"pvp_apply_formation: stage {stageNum} exceeds unlocked slots ({unlockedCount})");
+
+            var usedCharsStage = new HashSet<string>(StringComparer.Ordinal);
+            teamSlots = new Il2CppReferenceArray<ReadOnlyPvpRateSlot>(rowLen);
+            idsRow = new (string mainId, string subId)[rowLen];
+            int populated = 0;
+
+            int pos = 0;
+            foreach (var slotEl in slotsEl.EnumerateArray())
+            {
+                if (slotEl.ValueKind == JsonValueKind.Null)
+                {
+                    teamSlots[pos] = ReadOnlyPvpRateSlot.Empty();
+                    idsRow[pos] = ("", "");
+                    pos++;
+                    continue;
+                }
+                if (slotEl.ValueKind != JsonValueKind.Object)
+                    return ActionResult.Blocked($"pvp_apply_formation: stage {stageNum} slot {pos + 1} must be an object or null");
+
+                if (!TryResolveMemoryPair(
+                    slotEl, inventory, "pvp_apply_formation", $"stage {stageNum} slot {pos + 1} ",
+                    out var pair, out _, out string pairErr))
+                    return ActionResult.Blocked(pairErr);
+
+                if (stagePlan != ProducePlanType.Common && pair.Main.PlanType != stagePlan)
+                    return ActionResult.Blocked($"pvp_apply_formation: stage {stageNum} plan mismatch for {pair.MainId}");
+                if (!usedMemories.Add(pair.MainId))
+                    return ActionResult.Blocked($"pvp_apply_formation: duplicate memory {pair.MainId}");
+                if (!usedMainIdols.Add(pair.Main.IdolCardId))
+                    return ActionResult.Blocked($"pvp_apply_formation: duplicate main idol card {pair.Main.IdolCardId}");
+                if (!usedCharsStage.Add(pair.Main.CharacterId))
+                    return ActionResult.Blocked($"pvp_apply_formation: duplicate character {pair.Main.CharacterId} on stage {stageNum}");
+                if (usedCharsGlobal != null && !usedCharsGlobal.Add(pair.Main.CharacterId))
+                    return ActionResult.Blocked($"pvp_apply_formation: cross-stage duplicate character {pair.Main.CharacterId}");
+                if (pair.Sub != null && !usedMemories.Add(pair.SubId))
+                    return ActionResult.Blocked($"pvp_apply_formation: duplicate memory {pair.SubId}");
+
+                teamSlots[pos] = new ReadOnlyPvpRateSlot(pair.Main, pair.Sub);
+                idsRow[pos] = (pair.MainId, pair.SubId);
+                populated++;
+                pos++;
+            }
+
+            while (pos < rowLen)
+            {
+                teamSlots[pos] = ReadOnlyPvpRateSlot.Empty();
+                idsRow[pos] = ("", "");
+                pos++;
+            }
+
+            if (populated == 0)
+                return ActionResult.Blocked($"pvp_apply_formation: stage {stageNum} cannot be empty");
+
+            return null;
+        }
+
+        private static ActionResult TryBuildFormationTeams(
+            JsonElement stagesEl,
+            ProducePlanType[] stagePlans,
+            Il2CppSystem.Collections.Generic.IReadOnlyList<Il2CppSystem.Collections.Generic.IReadOnlyList<ReadOnlyPvpRateSlot>> currentTeams,
+            RepeatedField<int> unlocked,
+            UserMemoryCollection inventory,
+            bool allowSameCharacter,
+            out Il2CppReferenceArray<Il2CppReferenceArray<ReadOnlyPvpRateSlot>> builtTeams,
+            out (string mainId, string subId)[][] targetIds)
+        {
+            int stageCount = stagePlans.Length;
+            var usedMemories = new HashSet<string>(StringComparer.Ordinal);
+            var usedMainIdols = new HashSet<string>(StringComparer.Ordinal);
+            var usedCharsGlobal = allowSameCharacter ? null : new HashSet<string>(StringComparer.Ordinal);
+            var seenStages = new bool[stageCount];
+
+            builtTeams = new Il2CppReferenceArray<Il2CppReferenceArray<ReadOnlyPvpRateSlot>>(stageCount);
+            targetIds = new (string mainId, string subId)[stageCount][];
+
+            foreach (var stageItem in stagesEl.EnumerateArray())
+            {
+                if (stageItem.ValueKind != JsonValueKind.Object)
+                    return ActionResult.Blocked("pvp_apply_formation: each stage must be an object");
+
+                int stageNum = BridgeDispatch.Int(stageItem, "stage", -1);
+                int idx = stageNum - 1;
+                if (idx < 0 || idx >= stageCount || seenStages[idx])
+                    return ActionResult.Blocked($"pvp_apply_formation: invalid or duplicate stage {stageNum}");
+                seenStages[idx] = true;
+
+                var err = TryBuildStageTeam(
+                    stageItem, stageNum, stagePlans[idx], unlocked[idx], currentTeams[idx], inventory,
+                    usedMemories, usedMainIdols, usedCharsGlobal,
+                    out var teamSlots, out var idsRow);
+                if (err != null) return err;
+
+                builtTeams[idx] = teamSlots;
+                targetIds[idx] = idsRow;
+            }
+
+            return null;
+        }
+
+        private static Il2CppSystem.Threading.CancellationToken CreateLinkedApplyCancellation(
+            UnityEngine.Component presenter,
+            out Il2CppSystem.Threading.CancellationTokenSource cancelCts,
+            out Il2CppSystem.Threading.CancellationTokenSource linkedCts)
+        {
+            var screenCt = PresenterUtil.GetCt(presenter);
+            cancelCts = null;
+            linkedCts = null;
+            try
+            {
+                cancelCts = new Il2CppSystem.Threading.CancellationTokenSource();
+                linkedCts = Il2CppSystem.Threading.CancellationTokenSource.CreateLinkedTokenSource(screenCt, cancelCts.Token);
+                return linkedCts.Token;
+            }
+            catch (Exception e)
+            {
+                BridgePlugin.SharedLog?.LogWarning(
+                    "pvp_apply_formation: linked CancellationTokenSource unavailable, falling back to presenter token: "
+                    + (e.InnerException?.Message ?? e.Message));
+                try { linkedCts?.Dispose(); } catch { }
+                try { cancelCts?.Dispose(); } catch { }
+                linkedCts = null;
+                cancelCts = null;
+                return screenCt;
+            }
+        }
+
+        private static object StartFormationApply(
+            ContestScreenContext ctx,
+            int stageCount,
+            Il2CppReferenceArray<Il2CppReferenceArray<ReadOnlyPvpRateSlot>> builtTeams,
+            (string mainId, string subId)[][] targetIds)
+        {
+            Il2CppSystem.Threading.CancellationTokenSource cancelCts = null;
+            Il2CppSystem.Threading.CancellationTokenSource linkedCts = null;
+            try
+            {
+                string reqId = Guid.NewGuid().ToString("N");
+                UnityEngine.Component presenter = ctx.IsEditScreen ? (UnityEngine.Component)ctx.EditScreen : ctx.TopScreen;
+                var ct = CreateLinkedApplyCancellation(presenter, out cancelCts, out linkedCts);
+
+                UniTask.Awaiter awaiter;
+                if (ctx.IsEditScreen)
+                {
+                    awaiter = ctx.EditModel.SetAutoUnitAsync(builtTeams, ct).GetAwaiter();
+                }
+                else
+                {
+                    var editable = EditablePvpRateUnit.Empty();
+                    var list = new Il2CppSystem.Collections.Generic.List<Il2CppReferenceArray<ReadOnlyPvpRateSlot>>(stageCount);
+                    for (int i = 0; i < stageCount; i++) list.Add(builtTeams[i]);
+                    editable.SetTeams(list.Cast<Il2CppSystem.Collections.Generic.IReadOnlyList<Il2CppReferenceArray<ReadOnlyPvpRateSlot>>>());
+                    awaiter = PvpRateUtility.SendUpdateUserPvpRateUnitAsync(
+                        editable.Cast<IPvpRateUnit>(), DeckRecommendType.Manual, ct).GetAwaiter();
+                }
+
+                pendingApply = new PendingApply(
+                    reqId,
+                    Environment.TickCount64 + ApplyTimeoutMs,
+                    ctx.IsEditScreen,
+                    ctx.TopScreen,
+                    ctx.EditScreen,
+                    targetIds,
+                    awaiter,
+                    cancelCts,
+                    linkedCts);
+                return new
+                {
+                    status = "requested",
+                    message = "pvp formation update requested",
+                    requestId = reqId
+                };
+            }
+            catch (Exception e)
+            {
+                pendingApply = null;
+                try { linkedCts?.Dispose(); } catch { }
+                try { cancelCts?.Dispose(); } catch { }
+                return ActionResult.Failed("pvp_apply_formation failed: " + (e.InnerException?.Message ?? e.Message));
+            }
+        }
+
+        // Guarded write: validate every hard contest rule against live game state on the main thread,
+        // then submit the complete multi-stage formation via the game's native update flow.
+        internal static object ApplyFormation(JsonElement p)
+        {
+            if (pendingApply != null)
+                return ActionResult.Blocked(pendingApply.TimedOut
+                    ? "previous pvp formation update timed out and is still settling"
+                    : "pvp formation update already in progress");
+
+            if (p.ValueKind != JsonValueKind.Object)
+                return ActionResult.Blocked("pvp_apply_formation: object payload required");
+
+            if (!p.TryGetProperty("expectedLayer", out var layerEl)
+                || layerEl.ValueKind != JsonValueKind.String
+                || layerEl.GetString() != "(none)")
+                return ActionResult.Blocked("pvp_apply_formation: expectedLayer must be \"(none)\"");
+
+            if (!TryResolveContestScreen("pvp_apply_formation", GameReaders.TopScreen(), requireRivals: false,
+                out var ctx, out bool screenUnavailable, out string screenError))
+                return screenUnavailable ? ActionResult.Unavailable(screenError) : ActionResult.Blocked(screenError);
+
+            var config = UserDataManager.PvpRateConfig;
+            var user = UserDataManager.UserPvpRate;
+            var inventory = UserDataManager.UserMemoryList;
+            if (config == null || config.Stages == null || config.Stages.Count == 0
+                || user?.SlotUnlock?.SlotCountPerStage == null || inventory == null)
+                return ActionResult.Unavailable("pvp_apply_formation: contest rules or memory inventory unavailable");
+
+            int stageCount = config.Stages.Count;
+            var unlocked = user.SlotUnlock.SlotCountPerStage;
+            if (unlocked.Count < stageCount)
+                return ActionResult.Unavailable("pvp_apply_formation: unlocked slot rules unavailable");
+
+            if (!TryReadOptionalGuardString(p, "expectedMasterHash", out string expectedMasterHash, out string guardErr))
+                return ActionResult.Blocked(guardErr);
+            if (expectedMasterHash != null && expectedMasterHash != MasterManager.MasterVersion)
+                return ActionResult.Blocked("pvp_apply_formation: master version changed");
+
+            if (!TryReadOptionalGuardString(p, "expectedConfigId", out string expectedConfigId, out guardErr))
+                return ActionResult.Blocked(guardErr);
+            if (expectedConfigId != null && expectedConfigId != config.Id)
+                return ActionResult.Blocked("pvp_apply_formation: contest season config changed");
+
+            if (!p.TryGetProperty("stages", out var stagesEl) || stagesEl.ValueKind != JsonValueKind.Array)
+                return ActionResult.Blocked("pvp_apply_formation: stages array required");
+            if (stagesEl.GetArrayLength() != stageCount)
+                return ActionResult.Blocked($"pvp_apply_formation: expected {stageCount} stages");
+
+            var currentTeams = ctx.CurrentUnit.Teams;
+            if (currentTeams == null || Count(currentTeams) != stageCount)
+                return ActionResult.Unavailable("pvp_apply_formation: current unit stages do not match rules");
+
+            if (!TryBuildStagePlans(config, out var stagePlans, out string planError))
+                return ActionResult.Unavailable(planError);
+
+            bool allowSameCharacter = PvpRateUtility.IsValidPvpRateSameCharacterDeckConditionSet();
+            var buildErr = TryBuildFormationTeams(
+                stagesEl, stagePlans, currentTeams, unlocked, inventory, allowSameCharacter,
+                out var builtTeams, out var targetIds);
+            if (buildErr != null) return buildErr;
+
+            if (MatchesTargetIds(ctx.CurrentUnit, targetIds) && IsCurrentUnit(ctx.CurrentUnit))
+            {
+                return new
+                {
+                    status = "completed",
+                    message = "pvp formation already matches",
+                    alreadyMatched = true
+                };
+            }
+
+            return StartFormationApply(ctx, stageCount, builtTeams, targetIds);
+        }
+
+        private static bool TryReadMemoryId(IUserMemory memory, out string memoryId)
+        {
+            if (memory == null)
+            {
+                memoryId = "";
+                return true;
+            }
+            var userMemory = memory.TryCast<UserMemory>();
+            if (userMemory == null || string.IsNullOrEmpty(userMemory.UserMemoryId))
+            {
+                memoryId = null;
+                return false;
+            }
+            memoryId = userMemory.UserMemoryId;
+            return true;
+        }
+
+        private static bool MatchesTargetIds(ReadOnlyPvpRateUnit unit, (string mainId, string subId)[][] targetIds)
+        {
+            var teams = unit?.Teams;
+            if (teams == null || Count(teams) != targetIds.Length) return false;
+            for (int i = 0; i < targetIds.Length; i++)
+            {
+                var team = teams[i];
+                if (team == null || Count(team) != targetIds[i].Length) return false;
+                for (int j = 0; j < targetIds[i].Length; j++)
+                {
+                    var slot = team[j];
+                    if (!TryReadMemoryId(slot?.MainMemory, out string curMain)
+                        || !TryReadMemoryId(slot?.SubMemory, out string curSub))
+                        return false;
+                    if (curMain != targetIds[i][j].mainId || curSub != targetIds[i][j].subId)
+                        return false;
+                }
+            }
+            return true;
         }
 
         // A historical request does not carry the current season's AI settings.
@@ -184,7 +1096,9 @@ namespace GakumasPilotBridge
         {
             var config = UserDataManager.PvpRateConfig;
             var user = UserDataManager.UserPvpRate;
-            if (config == null || user?.SlotUnlock == null || config.Stages.Count == 0)
+            if (config == null || config.Stages == null || config.Stages.Count == 0
+                || user?.SlotUnlock?.SlotCountPerStage == null
+                || user.SlotUnlock.SlotCountPerStage.Count < config.Stages.Count)
                 throw new InvalidOperationException("pvp_state: current contest rules unavailable");
             var calculators = new ExamParameterBonusCalculator[config.Stages.Count];
             var rules = ReadRules(config, user, calculators);
@@ -195,10 +1109,12 @@ namespace GakumasPilotBridge
             int supportBonusPermyriad = UserDataManager.UserSupportCardList.GetSupportBonusPermyriad();
             bool allowSameCharacter = PvpRateUtility.IsValidPvpRateSameCharacterDeckConditionSet();
             var source = unit.Teams;
+            if (source == null || Count(source) != calculators.Length)
+                throw new InvalidOperationException("pvp_state: contest unit stages do not match current rules");
             var teams = new object[Count(source)];
             for (int i = 0; i < teams.Length; i++)
             {
-                var team = source[i];
+                var team = source[i] ?? throw new InvalidOperationException($"pvp_state: stage {i + 1} lineup unavailable");
                 var slots = new object[Count(team)];
                 for (int j = 0; j < slots.Length; j++)
                     slots[j] = ReadSlot(team[j]?.Cast<IPvpRateSlot>(), calculators[i], supportBonusPermyriad, null, active);
@@ -244,8 +1160,8 @@ namespace GakumasPilotBridge
         private static bool IsCurrentUnit(ReadOnlyPvpRateUnit unit)
         {
             var saved = UserDataManager.UserPvpRateUnit?.StageFormations;
-            var teams = unit.Teams;
-            if (saved == null || saved.Count != Count(teams)) return false;
+            var teams = unit?.Teams;
+            if (saved == null || teams == null || saved.Count != Count(teams)) return false;
             var seen = new bool[saved.Count];
             for (int i = 0; i < seen.Length; i++)
             {
@@ -255,6 +1171,7 @@ namespace GakumasPilotBridge
                 seen[index] = true;
                 var team = teams[index];
                 var slots = stage.Slots;
+                if (team == null || slots == null) return false;
                 int count = Count(team), savedCount = slots.Count;
                 bool populated = false;
                 for (int j = 0; j < Math.Max(count, savedCount); j++)
@@ -277,7 +1194,8 @@ namespace GakumasPilotBridge
             if (selected == null) return string.IsNullOrEmpty(id);
             if (string.IsNullOrEmpty(id)) return false;
             var current = UserDataManager.UserMemoryList?.FindById(id);
-            return current != null && current.Equals(selected.Cast<UserMemory>());
+            var selectedUser = selected.TryCast<UserMemory>();
+            return current != null && selectedUser != null && current.Equals(selectedUser);
         }
 
         internal static bool MatchesLineup(ReadOnlyPvpRateUnit unit, PvpRateRival rival, string expected)

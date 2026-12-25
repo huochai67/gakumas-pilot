@@ -197,6 +197,38 @@ async fn contest(
 }
 
 #[tauri::command]
+async fn contest_optimize(
+    state: State<'_, AppState>,
+    request_id: String,
+    revision: String,
+    options: Value,
+) -> Result<Value, String> {
+    let _guard = state.task_lock.try_lock().map_err(|_| "another task is already running")?;
+    let _task = state
+        .engine
+        .begin_contest_optimize_task(request_id)
+        .map_err(|e| e.to_string())?;
+    state
+        .engine
+        .optimize_contest_in_task(Some(&revision), options)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn contest_apply_formation(
+    state: State<'_, AppState>,
+    request: Value,
+) -> Result<Value, String> {
+    let _guard = state.task_lock.try_lock().map_err(|_| "another task is already running")?;
+    state
+        .engine
+        .contest_apply_formation(request)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn cancel_contest(state: State<'_, AppState>, request_id: String) -> bool {
     state.engine.cancel_contest(&request_id)
 }
@@ -538,6 +570,34 @@ fn build_control_handler(
                         Err(e) => ControlResponse::err(e.code(), e.to_string()),
                     }
                 }
+                ControlRequest::ContestOptimizeLive { options } => {
+                    let Ok(_guard) = task_lock.try_lock() else {
+                        return ControlResponse::err("BUSY", "another task is already running");
+                    };
+                    if !engine.backend().is_connected() {
+                        if let Err(e) = engine.connect().await {
+                            return ControlResponse::err(e.code(), e.to_string());
+                        }
+                    }
+                    match engine.contest_optimize_live(options).await {
+                        Ok(result) => ControlResponse::ok(result),
+                        Err(e) => ControlResponse::err(e.code(), e.to_string()),
+                    }
+                }
+                ControlRequest::ContestApplyFormation { request } => {
+                    let Ok(_guard) = task_lock.try_lock() else {
+                        return ControlResponse::err("BUSY", "another task is already running");
+                    };
+                    if !engine.backend().is_connected() {
+                        if let Err(e) = engine.connect().await {
+                            return ControlResponse::err(e.code(), e.to_string());
+                        }
+                    }
+                    match engine.contest_apply_formation(request).await {
+                        Ok(result) => ControlResponse::ok(result),
+                        Err(e) => ControlResponse::err(e.code(), e.to_string()),
+                    }
+                }
                 ControlRequest::MasterSync { force } => {
                     if !engine.backend().is_connected() {
                         if let Err(e) = engine.connect().await {
@@ -802,6 +862,8 @@ fn main() {
             eval_lua,
             contest_state,
             contest,
+            contest_optimize,
+            contest_apply_formation,
             cancel_contest,
             stop_task,
             resume_handoff,

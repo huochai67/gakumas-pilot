@@ -89,6 +89,10 @@ enum Commands {
     },
     /// Simulate, audit or optimize a saved contest with the cached pack. No game connection.
     Contest(ContestArgs),
+    /// Compute the optimal multi-stage contest formation from live game inventory.
+    ContestOptimize(ContestOptimizeArgs),
+    /// Apply a calculated contest formation JSON to the live game and verify the saved lineup.
+    ContestApply(ContestApplyArgs),
     /// Read live produce progress snapshot.
     ProduceState,
     /// Read live exam snapshot (hand, playability, drinks, turn targets, buffs).
@@ -123,7 +127,7 @@ struct ContestArgs {
     /// Captured pvp_state JSON, including gkpilot call output.
     #[serde(skip)]
     input: PathBuf,
-    #[arg(long, default_value = "simulate", value_parser = ["simulate", "play", "replay", "predict", "verify", "optimize"])]
+    #[arg(long, default_value = "simulate", value_parser = ["simulate", "play", "replay", "predict", "verify", "optimize", "optimize_formation"])]
     mode: String,
     /// Actual pre-match snapshot for verify, paired with --rival.
     #[arg(long, requires = "rival", conflicts_with = "rules")]
@@ -133,6 +137,10 @@ struct ContestArgs {
     #[arg(long)]
     #[serde(skip)]
     rules: Option<PathBuf>,
+    /// Objective for optimize_formation (`season_score` or `rival_win_rate`).
+    #[arg(long, value_parser = ["season_score", "rival_win_rate"])]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    objective: Option<String>,
     #[arg(long)]
     #[serde(skip_serializing_if = "Option::is_none")]
     seed: Option<u32>,
@@ -151,6 +159,96 @@ struct ContestArgs {
     #[arg(long)]
     #[serde(skip_serializing_if = "Option::is_none")]
     candidate_limit: Option<usize>,
+    /// Per-stage candidate pair shortlist cap for optimize_formation (4..=1024).
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pair_limit: Option<usize>,
+    /// Captured `pvp_resolve_pairs` JSON file (or raw pairStrategies array) for offline optimize_formation.
+    #[arg(long)]
+    #[serde(skip)]
+    pair_strategies: Option<PathBuf>,
+    /// Allow inferring (main, sub) strategy from main memory when offline snapshot omits pairStrategies.
+    #[arg(long, default_value_t = false)]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    allow_inferred_strategy: bool,
+}
+
+#[derive(clap::Args, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ContestOptimizeArgs {
+    /// Optimization objective (`season_score` or `rival_win_rate`).
+    #[arg(long, default_value = "season_score", value_parser = ["season_score", "rival_win_rate"])]
+    objective: String,
+    /// Target rival slot when `--objective rival_win_rate`.
+    #[arg(long, value_parser = ["high", "middle", "low"])]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rival: Option<String>,
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    seed: Option<u32>,
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    samples: Option<usize>,
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    threads: Option<usize>,
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    budget_ms: Option<u64>,
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pair_limit: Option<usize>,
+    /// Fallback to main-memory standalone strategy if the live bridge lacks `pvp_resolve_pairs`.
+    #[arg(long, default_value_t = false)]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    allow_inferred_strategy: bool,
+}
+
+#[derive(clap::Args, Debug)]
+struct ContestApplyArgs {
+    /// Saved `gkpilot contest-optimize` or `optimize_formation` JSON file (or `{stages:[...]}`).
+    input: PathBuf,
+    /// Optional 1-based alternative index (`alternatives[index - 1]`) instead of `recommended`.
+    #[arg(long)]
+    alternative: Option<usize>,
+}
+
+impl ContestApplyArgs {
+    fn request(&self) -> Result<Value, PilotError> {
+        let data = std::fs::read(&self.input)?;
+        let mut raw: Value =
+            serde_json::from_slice(data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&data))?;
+        if raw["ok"] == false || raw["data"]["ok"] == false {
+            return Err(PilotError::Solver(
+                "cannot apply a failed contest optimization result".into(),
+            ));
+        }
+        if let Some(d) = raw.get_mut("data") {
+            raw = d.get_mut("result").map(Value::take).unwrap_or_else(|| d.take());
+        }
+        if let Some(alt_idx) = self.alternative {
+            if alt_idx == 0 {
+                return Err(PilotError::Solver("--alternative must be >= 1".into()));
+            }
+            let alt = raw
+                .get("alternatives")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.get(alt_idx - 1))
+                .cloned()
+                .ok_or_else(|| {
+                    PilotError::Solver(format!("alternative #{alt_idx} not found in input file"))
+                })?;
+            let mut out = json!({ "formation": alt });
+            if let Some(cid) = raw.get("configId").cloned() {
+                out["expectedConfigId"] = cid;
+            }
+            if let Some(mh) = raw.get("masterHash").cloned() {
+                out["expectedMasterHash"] = mh;
+            }
+            return Ok(out);
+        }
+        Ok(raw)
+    }
 }
 
 impl ContestArgs {
@@ -169,6 +267,28 @@ impl ContestArgs {
         }
         if let Some(path) = &self.preview {
             request["preview"] = capture(path)?;
+        }
+        if let Some(path) = &self.pair_strategies {
+            let mut raw = capture(path)?;
+            if raw["ok"] == false || raw["data"]["ok"] == false {
+                return Err(PilotError::Solver("cannot import a failed pvp_resolve_pairs response".into()));
+            }
+            if let Some(data) = raw.get_mut("data") {
+                raw = data
+                    .get_mut("result")
+                    .map(Value::take)
+                    .unwrap_or_else(|| data.take());
+            }
+            let pairs = if raw.is_array() {
+                raw
+            } else if let Some(arr) = raw.get_mut("pairs").filter(|v| v.is_array()) {
+                arr.take()
+            } else {
+                return Err(PilotError::Solver(
+                    "pairStrategies file must be a JSON array or {pairs:[...]}".into(),
+                ));
+            };
+            request["pairStrategies"] = pairs;
         }
         Ok(request)
     }
@@ -222,7 +342,7 @@ async fn main() -> ExitCode {
         if ctrl.is_gui_online().await {
             match to_control_request(&cli.cmd) {
                 Ok(Some(req)) => match ctrl.send(req).await {
-                    Ok(resp) if resp.ok && matches!(&cli.cmd, Commands::Contest(_)) => return print_contest(resp.data),
+                    Ok(resp) if resp.ok && matches!(&cli.cmd, Commands::Contest(_) | Commands::ContestOptimize(_)) => return print_contest(resp.data),
                     Ok(resp) if resp.ok && matches!(&cli.cmd, Commands::Run { .. }) => return print_task(resp.data),
                     Ok(resp) => return print_control_response(resp),
                     Err(e) => return print_err(&e),
@@ -382,6 +502,32 @@ async fn main() -> ExitCode {
                 Err(e) => print_err(&e),
             }
         }
+        Commands::ContestOptimize(args) => {
+            if let Err(e) = engine.connect().await {
+                return print_err(&e);
+            }
+            let options = match serde_json::to_value(&args) {
+                Ok(v) => v,
+                Err(e) => return print_err(&PilotError::Json(e)),
+            };
+            match engine.contest_optimize_live(options).await {
+                Ok(result) => print_contest(result),
+                Err(e) => print_err(&e),
+            }
+        }
+        Commands::ContestApply(args) => {
+            let request = match args.request() {
+                Ok(v) => v,
+                Err(e) => return print_err(&e),
+            };
+            if let Err(e) = engine.connect().await {
+                return print_err(&e);
+            }
+            match engine.contest_apply_formation(request).await {
+                Ok(result) => print_ok(result),
+                Err(e) => print_err(&e),
+            }
+        }
         Commands::MasterSync { force } => {
             if let Err(e) = engine.connect().await {
                 return print_err(&e);
@@ -454,6 +600,12 @@ fn to_control_request(cmd: &Commands) -> Result<Option<ControlRequest>, PilotErr
         Commands::ExamSession => Some(ControlRequest::ExamSessionInfo),
         Commands::MasterSync { force } => Some(ControlRequest::MasterSync { force: *force }),
         Commands::Contest(args) => Some(ControlRequest::Contest { request: args.request()? }),
+        Commands::ContestOptimize(args) => Some(ControlRequest::ContestOptimizeLive {
+            options: serde_json::to_value(args)?,
+        }),
+        Commands::ContestApply(args) => Some(ControlRequest::ContestApplyFormation {
+            request: args.request()?,
+        }),
         Commands::ExamSolve {
             mode,
             budget_ms,
@@ -546,6 +698,97 @@ mod tests {
             "gkpilot", "run", "daily/shop.lua", "--args", r#"{"syncCatalog":true"#,
         ]).unwrap().cmd;
         assert!(matches!(to_control_request(&cmd), Err(PilotError::Json(_))));
+    }
+
+    #[test]
+    fn contest_optimize_cli_preserves_strict_simulate_schema_and_forwards_live_options() {
+        let dir = std::env::temp_dir().join(format!("gkpilot-opt-cli-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("inv.json");
+        std::fs::write(&input, br#"{"rules":{"masterHash":"h1"}}"#).unwrap();
+
+        // Standard `simulate` must NOT serialize optimize-only fields (`allowInferredStrategy`, etc.)
+        // because `engine_contest::model::Request` uses `#[serde(deny_unknown_fields)]`.
+        let sim_cmd = Cli::try_parse_from([
+            "gkpilot", "contest", input.to_str().unwrap(), "--mode", "simulate", "--samples", "16",
+        ]).unwrap().cmd;
+        let Some(ControlRequest::Contest { request: sim_req }) = to_control_request(&sim_cmd).unwrap() else {
+            panic!("expected ControlRequest::Contest");
+        };
+        assert!(sim_req.get("allowInferredStrategy").is_none());
+        assert!(sim_req.get("objective").is_none());
+        assert!(sim_req.get("pairLimit").is_none());
+
+        // Offline `optimize_formation` forwards all optimization parameters cleanly, including captured `--pair-strategies`.
+        let pairs_file = dir.join("pairs.json");
+        std::fs::write(
+            &pairs_file,
+            br#"{"ok":true,"data":{"pairs":[{"mainMemoryId":"m1","subMemoryId":"m2","examEffectType":"ExamLessonBuff","power":3100}]}}"#,
+        )
+        .unwrap();
+        let opt_cmd = Cli::try_parse_from([
+            "gkpilot", "contest", input.to_str().unwrap(),
+            "--mode", "optimize_formation", "--objective", "rival_win_rate",
+            "--rival", "high", "--samples", "64", "--pair-limit", "128",
+            "--pair-strategies", pairs_file.to_str().unwrap(), "--allow-inferred-strategy",
+        ]).unwrap().cmd;
+        let Some(ControlRequest::Contest { request: opt_req }) = to_control_request(&opt_cmd).unwrap() else {
+            panic!("expected ControlRequest::Contest");
+        };
+        assert_eq!(opt_req["mode"], "optimize_formation");
+        assert_eq!(opt_req["objective"], "rival_win_rate");
+        assert_eq!(opt_req["rival"], "high");
+        assert_eq!(opt_req["samples"], 64);
+        assert_eq!(opt_req["pairLimit"], 128);
+        assert_eq!(opt_req["allowInferredStrategy"], true);
+        assert_eq!(opt_req["pairStrategies"][0]["mainMemoryId"], "m1");
+        assert_eq!(opt_req["pairStrategies"][0]["subMemoryId"], "m2");
+        assert_eq!(opt_req["pairStrategies"][0]["power"], 3100);
+
+        // Live `contest-optimize` attaches via ControlRequest::ContestOptimizeLive.
+        let live_cmd = Cli::try_parse_from([
+            "gkpilot", "contest-optimize", "--objective", "season_score", "--samples", "32", "--pair-limit", "64",
+        ]).unwrap().cmd;
+        let Some(ControlRequest::ContestOptimizeLive { options }) = to_control_request(&live_cmd).unwrap() else {
+            panic!("expected ControlRequest::ContestOptimizeLive");
+        };
+        assert_eq!(options["objective"], "season_score");
+        assert_eq!(options["samples"], 32);
+        assert_eq!(options["pairLimit"], 64);
+
+        // `contest-apply` unpacks saved CLI `{ok, data}` wrapper and supports `--alternative`.
+        let saved_opt = dir.join("opt.json");
+        std::fs::write(
+            &saved_opt,
+            br#"{"ok":true,"data":{"configId":"c1","masterHash":"h1","recommended":{"stages":[{"stage":1,"slots":[{"main":{"memoryId":"m1"}}]}]},"alternatives":[{"stages":[{"stage":1,"slots":[{"main":{"memoryId":"m2"}}]}]}]}}"#,
+        )
+        .unwrap();
+        let apply_cmd = Cli::try_parse_from(["gkpilot", "contest-apply", saved_opt.to_str().unwrap()])
+            .unwrap()
+            .cmd;
+        let Some(ControlRequest::ContestApplyFormation { request: apply_req }) =
+            to_control_request(&apply_cmd).unwrap()
+        else {
+            panic!("expected ControlRequest::ContestApplyFormation");
+        };
+        assert_eq!(apply_req["configId"], "c1");
+        assert_eq!(apply_req["recommended"]["stages"][0]["slots"][0]["main"]["memoryId"], "m1");
+
+        let alt_cmd = Cli::try_parse_from([
+            "gkpilot", "contest-apply", saved_opt.to_str().unwrap(), "--alternative", "1",
+        ])
+        .unwrap()
+        .cmd;
+        let Some(ControlRequest::ContestApplyFormation { request: alt_req }) =
+            to_control_request(&alt_cmd).unwrap()
+        else {
+            panic!("expected ControlRequest::ContestApplyFormation");
+        };
+        assert_eq!(alt_req["expectedConfigId"], "c1");
+        assert_eq!(alt_req["expectedMasterHash"], "h1");
+        assert_eq!(alt_req["formation"]["stages"][0]["slots"][0]["main"]["memoryId"], "m2");
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
 

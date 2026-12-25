@@ -226,16 +226,20 @@
 ---@field own? PvpUnit
 
 ---@class ContestRequest
----@field mode "simulate"|"play"|"predict"|"replay"|"verify"|"optimize"
+---@field mode "simulate"|"play"|"predict"|"replay"|"verify"|"optimize"|"optimize_formation"
 ---@field snapshot PvpSnapshot
 ---@field preview? PvpSnapshot Required with rival for verify. snapshot is the completed battle.
 ---@field rules? PvpRules Matching rules for imported results.
+---@field objective? "season_score"|"rival_win_rate" Only for optimize_formation.
 ---@field rival? PvpRivalSlot Omit to simulate all rivals; play and optimize default to high.
 ---@field seed? integer Unsigned 32-bit simulation seed.
 ---@field samples? integer
 ---@field threads? integer
 ---@field budgetMs? integer
 ---@field candidateLimit? integer
+---@field pairLimit? integer Per-stage candidate pair shortlist cap for optimize_formation.
+---@field pairStrategies? {mainMemoryId: string, subMemoryId?: string, examEffectType: string, power?: integer}[]
+---@field allowInferredStrategy? boolean Offline opt-in when pairStrategies is omitted.
 
 ---@class ContestDistribution
 ---@field mean number
@@ -504,6 +508,7 @@
 ---@field achievement_list fun(params?: { category?: "Idol"|"Produce"|"Other", characterId?: string, id?: string }): { items: AchievementItem[], count: integer, completedCount: integer }
 ---@field gift_list fun(): table
 ---@field pvp_state fun(params?: {includeLineups?: boolean, includeMemories?: boolean, includeResult?: boolean}): PvpSnapshot
+---@field pvp_resolve_pairs fun(params: {pairs: {mainMemoryId: string, subMemoryId?: string}[]}): {pairs: {mainMemoryId: string, subMemoryId?: string, examEffectType: string, power: integer}[]}
 ---@field club_state fun(): {inClub:boolean, requestReceivable:boolean, requestActive:boolean, requestState?:string, requestItemId?:string, remainingDonations:integer, pickerReady:boolean, pickerId?:integer, selectedItemId:string, requestItems:{index:integer, itemId:string, name:string, selected:boolean}[]}
 ---@field capsule_state fun(): {machines: {kind: string, unlocked: boolean, coinBalance: integer, drawCost: integer, maxDrawCount: integer}[]}
 ---@field support_list fun(): table
@@ -548,6 +553,7 @@
 ---@field exchange_buy fun(params: ExchangeQuote): ActionResult
 ---@field pvp_enter fun(): ActionResult
 ---@field pvp_auto_set fun(): ActionResult
+---@field pvp_apply_formation fun(params: { stages: { stage: integer, slots: ({ mainMemoryId: string, subMemoryId?: string }|nil)[] }[], expectedLayer?: string, expectedConfigId?: string, expectedMasterHash?: string }): ActionResult
 ---@field pvp_challenge fun(params: { rival: PvpRivalSlot, lineupGuard?: string }): ActionResult
 ---@field pvp_start fun(params: { rival: PvpRivalSlot, lineupGuard: string }): ActionResult
 ---@field club_enter fun(): ActionResult
@@ -690,6 +696,7 @@
 ---@field effort_estimate fun(req: {effort: SolverEffort, effortPhase: EffortPhase}): EffortEstimate Read-only, also available offline.
 ---@field require_master fun() Raises if the local rules cannot be loaded.
 ---@field contest_simulate fun(req: ContestRequest): ContestResult
+---@field contest_optimize fun(req?: {snapshot?: PvpSnapshot, objective?: "season_score"|"rival_win_rate", rival?: PvpRivalSlot, seed?: integer, samples?: integer, threads?: integer, budgetMs?: integer, pairLimit?: integer, pairStrategies?: {mainMemoryId: string, subMemoryId?: string, examEffectType: string, power?: integer}[], allowInferredStrategy?: boolean}): table
 ---@field choose_card fun(req: { state: table, offer: table, options?: table }): PilotCardChoice
 ---@field choose_deck_mutation fun(req: { kind: "reward"|"upgrade"|"delete"|"change"|"customize"|"shop", state: table, offer?: table, overlay?: table, shop?: table, cardNumber?: integer, cardNumbers?: integer[], card?: table, customizeOptions?: table[], allowSkip?: boolean, availablePP?: integer, reservePP?: integer, ppPenaltyPerPoint?: number, includeServices?: boolean, refreshCount?: integer, maxShopRefreshes?: integer, options?: table }): PilotDeckMutationChoice
 ---@field evaluate_memory_loadouts fun(req: { produceId: string, idolCardId: string, producerLevel?: integer, isSelectionMemory?: boolean, baseStats?: table, idolStats?: table, finalExam: table, baseDeck?: table[], items?: table[], baseItems?: table[], supportCards?: table[], drinks?: table[], future?: string[], blocked?: string[], maxMemories?: integer, poolSize?: integer, maxLoadouts?: integer, baselineMemoryIds?: string[], recommendedMemoryIds?: string[], equippedMemoryIds?: string[], ratingWeight?: number, options?: table, loadouts?: table[], memories?: ProduceMemoryCandidate[] }): PilotMemoryEvaluation

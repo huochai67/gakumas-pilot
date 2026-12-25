@@ -134,7 +134,7 @@ impl SafetyGuard {
 /// Side-effect-free bridge calls. Also the complete set exposed by `pilot.read`.
 pub const READ_METHODS: &[&str] = &[
     "state", "account", "ap_recovery_state", "daily_state", "shop_list", "exchange_items", "mission_list", "achievement_list",
-    "gift_list", "pvp_state", "tower_state", "tower_progress", "club_state", "capsule_state", "support_list", "layout",
+    "gift_list", "pvp_state", "pvp_resolve_pairs", "tower_state", "tower_progress", "club_state", "capsule_state", "support_list", "layout",
     "find", "screenshot", "produce_state", "produce_catalog", "produce_prepare_state",
     "produce_memory_candidates",
     "produce_schedule", "produce_options", "produce_event", "produce_reward", "produce_shop",
@@ -245,6 +245,8 @@ mod tests {
     fn blocks_writes_during_error_sheet_unless_recovery() {
         assert!(is_read_only_method("tower_state"));
         assert!(is_read_only_method("tower_progress"));
+        assert!(is_read_only_method("pvp_resolve_pairs"));
+        assert!(!is_read_only_method("pvp_apply_formation"));
         assert!(is_read_only_method("achievement_list"));
         assert!(is_read_only_method("ap_recovery_state"));
         assert!(!is_read_only_method("ap_recover_item"));

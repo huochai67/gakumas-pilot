@@ -94,6 +94,7 @@ export default function App() {
   const [stopping, setStopping] = useState(false);
   const [resuming, setResuming] = useState(false);
   const [runningName, setRunningName] = useState("");
+  const [contestTab, setContestTab] = useState<"match" | "formation">("match");
   const main = useRef<HTMLElement>(null);
   const [challenge, setChallenge] = useState<ChallengeReport | "running">();
   const contest = manifests.find((m) => m.id === "daily.contest");
@@ -351,7 +352,23 @@ export default function App() {
   const task = TaskView && manifests.find((m) => m.id === nav);
   const running = manifests.find((entry) => entry.relPath === status?.runningTask || entry.id === status?.runningTask);
   const estimating = status?.runningTask === "contest";
-  const activeName = runningName || running?.name || (estimating ? "胜率估算" : status?.runningTask);
+  const optimizingContest = status?.runningTask === "contest_optimize";
+  const applyingContest = status?.runningTask === "contest_apply";
+  const contestInlineActive =
+    nav === "daily.contest" &&
+    !status?.pausedHandoff &&
+    ((estimating && contestTab === "match") ||
+      ((optimizingContest || applyingContest) && contestTab === "formation"));
+  const activeName =
+    runningName ||
+    running?.name ||
+    (estimating
+      ? "胜率估算"
+      : optimizingContest
+      ? "最优编成计算"
+      : applyingContest
+      ? "应用竞技场编成"
+      : status?.runningTask);
   const connected = !!status?.connected;
   const button = "inline-flex shrink-0 items-center justify-center gap-2 rounded-lg border border-white/10 bg-white/[0.035] px-3 py-2 text-xs font-medium text-zinc-200 enabled:hover:bg-white/[0.08] disabled:opacity-45";
 
@@ -422,15 +439,15 @@ export default function App() {
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
         <header className="flex h-16 shrink-0 items-center gap-4 border-b border-white/[0.07] px-5 xl:px-6">
           <h1 className="mr-auto shrink-0 text-lg font-semibold">{currentNavMeta.label}</h1>
-          {(activeName || status?.pausedHandoff) && !(estimating && nav === "daily.contest") && <div className="flex min-w-0 items-center gap-2">
+          {(activeName || status?.pausedHandoff) && !contestInlineActive && <div className="flex min-w-0 items-center gap-2">
             <div role="status" className="flex min-w-0 items-center gap-2 text-[13px] text-rose-200">
               {!status?.pausedHandoff && <Loader2 className="size-4 shrink-0 animate-spin" />}
               <span className="truncate">{activeName || "执行中"}</span>
             </div>
-            <button disabled={stopping || resuming} onClick={handleStop}
+            {!applyingContest && <button disabled={stopping || resuming} onClick={handleStop}
               className="flex shrink-0 items-center gap-2 rounded-lg border border-amber-400/30 bg-amber-400/10 px-3 py-2 text-xs font-semibold text-amber-200 enabled:hover:bg-amber-400/20">
               <Square className="size-3 fill-current" />{stopping ? "正在停止…" : "停止任务"}
-            </button>
+            </button>}
           </div>}
           {connected ? (
             <div className="flex shrink-0 items-center gap-3">
@@ -522,11 +539,17 @@ export default function App() {
 
           <ContestView
             active={nav === "daily.contest"}
+            tab={contestTab}
+            onTabChange={setContestTab}
             game={status?.connected ? status.state : undefined}
             manifest={contest}
             challenge={challenge}
+            runningTask={status?.runningTask}
+            taskProgress={status?.taskProgress}
+            stoppingTask={stopping}
             busy={taskBusy}
             onRunScript={handleRunScript}
+            onStopTask={handleStop}
             onRefreshStatus={refreshStatus}
             notify={notify}
           />

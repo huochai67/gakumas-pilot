@@ -663,3 +663,82 @@ async fn a_failed_second_dispatch_keeps_the_first_receipt_and_propagates_cancell
         assert(#starts==3 and #jumps==0 and recoveries==0)
     "#).await;
 }
+
+#[tokio::test]
+async fn lua_exposes_pvp_resolve_pairs_and_offline_contest_optimize_guards() {
+    let tmp = std::env::temp_dir().join(format!("pilot_contest_opt_lua_{}", std::process::id()));
+    fs::create_dir_all(&tmp).unwrap();
+    let cfg = PilotConfig {
+        config_dir: tmp.join("config"),
+        runs_dir: tmp.join("runs"),
+        data_dir: tmp.join("data"),
+        master_pack_path: tmp.join("missing.gkmp"),
+        ..PilotConfig::default()
+    };
+    let backend = Arc::new(MockBackend::new());
+    let engine = PilotEngine::new(cfg, backend.clone(), HandoffMode::CliFailFast).unwrap();
+    let runner = LuaRunner::new(
+        Arc::clone(&engine),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts"),
+    );
+
+    // Offline eval must expose contest_optimize and refuse calls without snapshot (never touch bridge
+    // and never claim the engine task lock before validation).
+    let out = runner
+        .eval_offline(
+            r#"
+            assert(type(pilot.solver.contest_optimize) == "function")
+            local ok, err = pcall(pilot.solver.contest_optimize, { objective = "season_score" })
+            assert(not ok and tostring(err):find("requires snapshot", 1, true), tostring(err))
+            local ok2, err2 = pcall(pilot.solver.contest_optimize, {})
+            assert(not ok2 and tostring(err2):find("requires snapshot", 1, true), tostring(err2))
+            return true
+            "#,
+            &serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.result, serde_json::json!(true));
+    assert!(backend.recorded_calls().await.is_empty());
+
+    // Connected live VM on PvpRateUnitEdit: calling `pilot.solver.contest_optimize({})` must
+    // normalize empty Lua table `{}` to JSON `{}` (not `[]`) and proceed to read `pvp_state`.
+    engine.connect().await.unwrap();
+    let mut snap = engine.state_store().current();
+    snap.screen = Some("pvp".into());
+    snap.screen_state = Some("PvpRateUnitEdit".into());
+    snap.loading = Some(false);
+    snap.layers_active = Some(false);
+    engine.state_store().update(snap);
+    backend
+        .set_response("pvp_state", serde_json::json!({"rules": null, "own": null, "rivals": []}))
+        .await;
+
+    let live = runner
+        .eval_snippet(
+            r#"
+            assert(type(pilot.read.pvp_resolve_pairs) == "function")
+            assert(type(pilot.solver.contest_optimize) == "function")
+            local ok, err = pcall(pilot.solver.contest_optimize, {})
+            assert(not ok, "expected missing masterHash/rules error on empty mock pvp_state")
+            assert(not tostring(err):find("must be a JSON object", 1, true),
+              "empty Lua table {} must normalize to object, got: " .. tostring(err))
+            return true
+            "#,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(live.result, serde_json::json!(true));
+    assert!(
+        backend
+            .recorded_calls()
+            .await
+            .iter()
+            .any(|(m, _)| m == "pvp_state"),
+        "expected normalized {{}} options to pass validation and call pvp_state"
+    );
+
+    drop(runner);
+    fs::remove_dir_all(tmp).unwrap();
+}

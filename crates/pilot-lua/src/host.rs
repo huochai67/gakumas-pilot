@@ -408,6 +408,49 @@ fn shared_solvers(lua: &Lua, engine: &Arc<PilotEngine>, offline: bool) -> LuaRes
     }
     {
         let engine = Arc::clone(engine);
+        solver.set("contest_optimize", lua.create_async_function(move |lua, req: Option<Table>| {
+            let engine = Arc::clone(&engine);
+            async move {
+                let mut request = match req {
+                    Some(tbl) => serde_json::to_value(&tbl).map_err(mlua::Error::external)?,
+                    None => json!({}),
+                };
+                // mlua serializes an empty Lua table `{}` as JSON `[]`; normalize to `{}`.
+                if request.as_array().is_some_and(Vec::is_empty) {
+                    request = json!({});
+                }
+                let has_snapshot = request
+                    .get("snapshot")
+                    .is_some_and(|v| !v.is_null());
+                if !has_snapshot && offline {
+                    return Err(mlua::Error::external(PilotError::Solver(
+                        "contest_optimize requires snapshot in offline mode".into(),
+                    )));
+                }
+                if offline && lua.app_data_ref::<pilot_core::engine::RunningTask>().is_none() {
+                    let task = engine.begin_local_task("offline").map_err(mlua::Error::external)?;
+                    lua.set_app_data(task);
+                }
+                if engine.is_cancelled() {
+                    return Err(mlua::Error::external(PilotError::Cancelled));
+                }
+                let result = if has_snapshot {
+                    if let Some(map) = request.as_object_mut() {
+                        map.insert("mode".into(), json!("optimize_formation"));
+                    }
+                    engine.contest_in_task(request).await.map_err(mlua::Error::external)?
+                } else {
+                    engine
+                        .optimize_contest_in_task(None, request)
+                        .await
+                        .map_err(mlua::Error::external)?
+                };
+                lua.to_value(&result)
+            }
+        })?)?;
+    }
+    {
+        let engine = Arc::clone(engine);
         solver.set("evaluate_memory_loadouts", lua.create_async_function(move |lua, req: Table| {
             let engine = Arc::clone(&engine);
             async move {
@@ -730,6 +773,7 @@ fn build_pilot_module(
         "exchange_buy",
         "pvp_enter",
         "pvp_auto_set",
+        "pvp_apply_formation",
         "pvp_challenge",
         "pvp_start",
         "tower_action",

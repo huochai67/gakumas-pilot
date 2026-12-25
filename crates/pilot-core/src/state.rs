@@ -93,7 +93,9 @@ pub fn apply_event(prev: &GameSnapshot, ev: &BridgeEvent) -> GameSnapshot {
         BridgeEventKind::AdvChanged => {
             patch.adv_active = p.get("active").and_then(|v| v.as_bool());
         }
-        BridgeEventKind::ExamTurnReady | BridgeEventKind::Heartbeat => {
+        BridgeEventKind::ExamTurnReady
+        | BridgeEventKind::PvpFormationApplied
+        | BridgeEventKind::Heartbeat => {
             patch.frame_count = p.get("frameCount").and_then(|v| v.as_u64());
         }
     }

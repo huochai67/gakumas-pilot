@@ -73,6 +73,7 @@ pub enum BridgeEventKind {
     ErrorSheet,
     AdvChanged,
     ExamTurnReady,
+    PvpFormationApplied,
     Heartbeat,
 }
 

@@ -155,7 +155,9 @@ gkpilot run events/tower.lua --args '{"characterId":"hski","maxFloors":1,"autoRe
 
 ## 竞技场
 
-「竞技场」页面提供胜率估算和自动挑战。连接游戏，打开游戏中的竞技场对手列表并关闭弹窗，页面会自动同步双方阵容、排名、积分和剩余挑战次数。点击「估算胜率」只在本机比较各舞台及整场胜率，不发起挑战或修改编队。断开连接或离开对手列表后暂停同步，阵容、对手或规则变化后原胜率失效。
+「竞技场」页面提供胜率估算、最优编成计算和自动挑战。连接游戏，打开游戏中的竞技场对手列表或编成页面并关闭弹窗，页面会自动同步当前赛季规则、阵容、排名、积分和剩余挑战次数。点击「估算胜率」或「计算最优编成」只在本机模拟，不修改游戏编队也不消耗挑战次数。断开连接或离开页面后暂停同步，阵容、对手或规则变化后原结果失效。
+
+「最优编成计算」会读取自有竞技场记忆库，先按舞台规则、属性倍率曲线和技能卡去重质量初筛各角色的主副记忆组合，再通过游戏桥只读接口 `pvp_resolve_pairs` 解析每个候选主副组合的原生出牌策略与合算战力，随后使用原生自动出牌引擎并行多阶段筛选，并在满足全部编成约束（物理记忆唯一、主位偶像卡唯一、同舞台角色唯一、跨舞台同角色限制及舞台流派限制）的前提下全局求解三舞台编成，最后用独立种子复评并输出与当前编成的分数、战力及对手胜率对比。支持「赛季总分最优（通用编成）」与「针对上位/中位/下位对手最高胜率」两种目标；在编成页面（`PvpRateUnitEdit`）也可直接计算赛季总分最优。计算完成后可在确认后一键「应用推荐编成」（或应用任意备选方案），游戏桥在写入前会重新核验全部记忆、赛季规则与编成约束，保存后自动重读实机编队核验所有槽位。旧版游戏桥缺少 `pvp_resolve_pairs` 或 `pvp_apply_formation` 时默认拒绝执行，需更新并重启游戏桥。
 
 「自动挑战」使用日常竞技场脚本，确认开始后会消耗游戏内挑战次数。每场重新读取阵容和次数，按所选策略决定对手，不直接使用上次估算结果。场次上限为 0 表示使用全部剩余次数。面板启动的任务正常结束后停留在对手列表，显示已核实的胜负和剩余次数。若提示需要人工核对，请先检查游戏现场，不要重复提交。
 
@@ -173,6 +175,12 @@ gkpilot run events/tower.lua --args '{"characterId":"hski","maxFloors":1,"autoRe
 gkpilot contest preview.json --mode simulate --seed 42 --samples 128
 gkpilot contest preview.json --mode play --seed 42 --rival middle
 gkpilot contest inventory.json --mode optimize --rival high --samples 32 --candidate-limit 64
+gkpilot contest inventory.json --mode optimize_formation --objective season_score --samples 64 --pair-limit 96 --pair-strategies pairs.json
+gkpilot contest inventory.json --mode optimize_formation --objective season_score --samples 64 --pair-limit 96 --allow-inferred-strategy
+gkpilot contest-optimize --objective season_score --samples 64 --pair-limit 256
+gkpilot contest-optimize --objective rival_win_rate --rival high --samples 64
+gkpilot contest-apply opt_result.json
+gkpilot contest-apply opt_result.json --alternative 1
 gkpilot contest battle.json --mode replay
 gkpilot contest battle.json --mode predict --rules preview.json
 ```

@@ -37,6 +37,13 @@ pub enum ControlRequest {
     Contest {
         request: Value,
     },
+    ContestOptimizeLive {
+        #[serde(default)]
+        options: Value,
+    },
+    ContestApplyFormation {
+        request: Value,
+    },
     MasterSync {
         #[serde(default)]
         force: bool,
@@ -78,12 +85,27 @@ pub struct RunStatusDto {
 #[serde(rename_all = "camelCase")]
 pub struct ContestStateDto {
     pub revision: String,
+    pub screen_state: String,
     pub remaining_challenges: i32,
     pub rank: Option<i64>,
     pub rate: Option<i64>,
     pub own_power: i64,
+    pub allow_same_character: bool,
     pub stages: Vec<i32>,
+    pub stage_details: Vec<ContestStageDto>,
     pub rivals: Vec<ContestRivalDto>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContestStageDto {
+    pub stage: i32,
+    pub unlocked_slots: i32,
+    pub plan_type: String,
+    pub turn: i32,
+    pub vocal: i32,
+    pub dance: i32,
+    pub visual: i32,
 }
 
 #[derive(Debug, Serialize)]

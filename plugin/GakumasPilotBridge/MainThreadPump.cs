@@ -43,6 +43,15 @@ namespace GakumasPilotBridge
             Interlocked.Increment(ref FrameCounter);
             Interlocked.Exchange(ref LastFrameUtcTicks, DateTime.UtcNow.Ticks);
             ProduceFormation.PollRecommendation();
+            try
+            {
+                PvpBridge.PollApply();
+            }
+            catch (Exception e)
+            {
+                BridgePlugin.SharedLog?.LogWarning(
+                    "PvpBridge.PollApply failed: " + (e.InnerException?.Message ?? e.Message));
+            }
 
             if (string.IsNullOrEmpty(CachedAppVersion))
             {

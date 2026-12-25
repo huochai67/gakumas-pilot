@@ -1,5 +1,12 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { ContestResult, ContestState } from "./contest";
+import type {
+  ContestApplyFormationRequest,
+  ContestApplyFormationResult,
+  ContestOptimizeOptions,
+  ContestOptimizeResult,
+  ContestResult,
+  ContestState,
+} from "./contest";
 
 export interface GameSnapshot {
   source: string;
@@ -214,6 +221,10 @@ export const api = {
   contestState: () => invoke<ContestState>("contest_state"),
   contest: (requestId: string, revision: string, samples: number) =>
     invoke<ContestResult>("contest", { requestId, revision, samples }),
+  contestOptimize: (requestId: string, revision: string, options: ContestOptimizeOptions) =>
+    invoke<ContestOptimizeResult>("contest_optimize", { requestId, revision, options }),
+  contestApplyFormation: (request: ContestApplyFormationRequest) =>
+    invoke<ContestApplyFormationResult>("contest_apply_formation", { request }),
   cancelContest: (requestId: string) => invoke<boolean>("cancel_contest", { requestId }),
   listRuns: (limit?: number) => invoke<RunEntryDto[]>("list_runs", { limit }),
   readRunSteps: (runId: string, tail?: number) =>
