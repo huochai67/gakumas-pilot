@@ -239,3 +239,13 @@ return {
 ```
 
 检查器支持采集控件、复制 Lua 代码和对比两次状态。在 Lua 编辑器中，「执行选段」只运行选中的代码。没有选中代码时，「执行全文」运行整个文件，不会自动调用 `run`。要执行已保存的任务，请点「运行任务」。在线操作用 `lib.nav.goto_screen`、`lib.ui.wait_until`、`lib.dialog.dismiss_rewards` 等标准库能力。`status = "requested"` 仅表示输入已发出，不代表已到账。失败时在「运行记录」查看 Lua 行号、画面、顶层弹窗和前序操作。
+
+## Lua 脚本与接口文档
+
+完整的 Lua 5.4 脚本开发规范、运行时与桥接 API 参考位于 `docs/lua/`：
+
+- [总览、脚本规范与核心运行时 API](docs/lua/README.md)（目录布局、热重载、`configSchema` 与 `pilot.config.*`、`pilot.wait.*`、`pilot.nav.*` 及安全/投递模型）
+- [只读桥接接口与快照模型](docs/lua/read-api.md)（`pilot.read.*`、`GameSnapshot` 与 `BridgeEvent`）
+- [操作桥接接口与安全护栏](docs/lua/act-api.md)（`pilot.act.*`、`SafetyGuard` 与 `ActionResult`）
+- [原生求解器接口](docs/lua/solver-api.md)（`pilot.solver.*` 在线与离线求解 API）
+- [内置工具库与开发实战](docs/lua/stdlib.md)（`scripts/lib/*.lua` 全部标准模块参考与脚本示例）
